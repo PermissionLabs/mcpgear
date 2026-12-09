@@ -1,0 +1,86 @@
+//! Modular per-agent adapters (`AgentAdapter` trait) for Claude Code, Codex CLI,
+//! and Antigravity, plus flat per-server `SKILL.md` / `TOOLS.md` materialization.
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+pub mod skills;
+
+use mcpgear_core::config::{AgentKind, MachineConfig};
+use mcpgear_core::merge::{ManagedState, MergeChange, MergeConflict};
+use mcpgear_core::policy::ResolvedServer;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TargetSyncReport {
+    pub agent: AgentKind,
+    pub target_path: PathBuf,
+    pub dry_run: bool,
+    pub changes: Vec<MergeChange>,
+    pub conflicts: Vec<MergeConflict>,
+    pub wrote: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterError {
+    #[error("I/O error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("JSON parse error on {path}: {source}")]
+    Json {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("TOML parse error on {path}: {source}")]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml_edit::TomlError,
+    },
+    #[error("invalid target file structure in {path}: {reason}")]
+    InvalidStructure { path: PathBuf, reason: String },
+}
+
+pub trait AgentAdapter {
+    fn kind(&self) -> AgentKind;
+
+    /// Primary and optional extra config paths for this agent on the current host.
+    fn target_paths(&self, machine: &MachineConfig) -> Vec<PathBuf>;
+
+    /// Directory where flat `mcpgear-<server>/SKILL.md` directories are copied.
+    fn skills_dir(&self, machine: &MachineConfig) -> PathBuf;
+
+    /// Syncs enabled Native servers into the given config file using semantic 3-way merge.
+    fn sync_target(
+        &self,
+        target_path: &Path,
+        mcpgear_bin: &Path,
+        servers: &BTreeMap<String, ResolvedServer>,
+        state: &mut ManagedState,
+        force_ids: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> Result<TargetSyncReport, AdapterError>;
+
+    /// v0.1 rollback: cleanly removes all `mcpgear`-owned entries from `target_path`
+    /// without touching unmanaged user or orchestrator entries.
+    fn rollback_target(
+        &self,
+        target_path: &Path,
+        state: &mut ManagedState,
+        dry_run: bool,
+    ) -> Result<TargetSyncReport, AdapterError>;
+}
+
+pub fn default_adapters() -> Vec<Box<dyn AgentAdapter>> {
+    vec![
+        Box::new(claude::ClaudeAdapter),
+        Box::new(codex::CodexAdapter),
+        Box::new(antigravity::AntigravityAdapter),
+    ]
+}

@@ -1,0 +1,27 @@
+[package]
+name = "mcpgear-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Phase 3 opt-in Tailnet Dev Gateway (explicitly excluded from v0.1 default builds)
+tailnet-gateway = []
+
+[dependencies]
+chrono.workspace = true
+libc.workspace = true
+mcpgear-auth = { path = "../auth" }
+mcpgear-core = { path = "../core" }
+mcpgear-transports = { path = "../transports" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

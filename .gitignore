@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.env
+.env.*
+local.override.yaml
+machine.toml
+managed-state.json
+approvals.json
+audit.jsonl
+*.sock

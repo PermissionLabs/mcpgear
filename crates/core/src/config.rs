@@ -1,0 +1,510 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Monotonic credential-class lattice: `Public < Dev < Personal < Prod`.
+/// Git overlays may only raise a server's credential class, never lower it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Default)]
+pub enum CredentialClass {
+    Public = 0,
+    Dev = 1,
+    #[default]
+    Personal = 2,
+    Prod = 3,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustTier {
+    Personal,
+    DevHeadless,
+    Ci,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Default)]
+pub enum ExposeMode {
+    #[default]
+    Native,
+    Folder,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[derive(Default)]
+pub enum ProxyMode {
+    #[default]
+    Uds,
+    LoopbackHttp,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Default)]
+pub enum StdioLifecycle {
+    #[default]
+    Stateful,
+    Stateless,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Default)]
+pub enum CatalogIntegrityMode {
+    Off,
+    #[default]
+    Warn,
+    Enforce,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl AgentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+}
+
+/// Machine-local non-Git trust root (`machine.toml`).
+/// For `dev-headless` and `ci`, MUST reside at `/etc/mcpgear/machine.toml` owned by root.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineConfig {
+    pub schema_version: u32,
+    pub machine_id: String,
+    pub trust_tier: TrustTier,
+    pub max_credential_classes: BTreeSet<CredentialClass>,
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub lock_write: bool,
+    #[serde(default)]
+    pub approver_keys: Vec<String>,
+    #[serde(default)]
+    pub secret_brokers: BTreeMap<String, SecretBrokerConfig>,
+    #[serde(default)]
+    pub env_allowlist: EnvAllowlist,
+    #[serde(default)]
+    pub adapters: AdapterMachineConfigs,
+    #[serde(default)]
+    pub bindings: BTreeMap<String, ServerBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBrokerConfig {
+    /// Fixed argv template (no shell invocation). `{key}` is replaced as a single element.
+    pub argv: Vec<String>,
+    pub key_pattern: String,
+    #[serde(default = "default_broker_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_broker_max_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
+}
+
+fn default_broker_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_broker_max_bytes() -> usize {
+    8192
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvAllowlist {
+    #[serde(default)]
+    pub vars: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterMachineConfigs {
+    #[serde(default)]
+    pub claude: ProviderMachineConfig,
+    #[serde(default)]
+    pub codex: ProviderMachineConfig,
+    #[serde(default)]
+    pub antigravity: ProviderMachineConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderMachineConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub skills_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_config_paths: Vec<PathBuf>,
+}
+
+impl Default for ProviderMachineConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            config_path: None,
+            skills_dir: None,
+            extra_config_paths: Vec::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Mandatory machine-local binding pinning every credential-bearing or stdio server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerBinding {
+    pub credential_class: CredentialClass,
+    #[serde(default)]
+    pub canonical_origin: Option<String>,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub expected_identity: Option<ExpectedIdentity>,
+    #[serde(default)]
+    pub allowed_secret_refs: BTreeSet<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    #[serde(default)]
+    pub command_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedIdentity {
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub email_domain: Option<String>,
+}
+
+/// Git-synced declarative catalog (`~/.config/mcpgear/mcpgear.yaml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogConfig {
+    #[serde(rename = "apiVersion")]
+    pub api_version: String,
+    #[serde(default)]
+    pub defaults: CatalogDefaults,
+    #[serde(default)]
+    pub servers: BTreeMap<String, ServerSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogDefaults {
+    #[serde(default)]
+    pub expose: ExposeMode,
+    #[serde(default)]
+    pub proxy: ProxyMode,
+    #[serde(default)]
+    pub credential_class: CredentialClass,
+    #[serde(default)]
+    pub catalog_integrity: CatalogIntegrityMode,
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for CatalogDefaults {
+    fn default() -> Self {
+        Self {
+            expose: ExposeMode::Native,
+            proxy: ProxyMode::Uds,
+            credential_class: CredentialClass::Personal,
+            catalog_integrity: CatalogIntegrityMode::Warn,
+            idle_timeout_secs: default_idle_timeout_secs(),
+        }
+    }
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    300
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSpec {
+    pub description: String,
+    pub transport: TransportSpec,
+    #[serde(default)]
+    pub auth: AuthSpec,
+    #[serde(default)]
+    pub credential_class: Option<CredentialClass>,
+    #[serde(default)]
+    pub expose: Option<ExposeMode>,
+    #[serde(default)]
+    pub proxy: Option<ProxyMode>,
+    #[serde(default)]
+    pub providers: ProviderFilter,
+    #[serde(default)]
+    pub tools: ToolPolicySpec,
+    #[serde(default)]
+    pub idle_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum TransportSpec {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env_refs: BTreeMap<String, String>,
+        #[serde(default)]
+        lifecycle: StdioLifecycle,
+    },
+    Http {
+        url: String,
+        #[serde(default)]
+        header_refs: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AuthSpec {
+    #[default]
+    None,
+    Bearer {
+        secret_ref: String,
+    },
+    Oauth2 {
+        #[serde(default)]
+        scopes: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderFilter {
+    #[serde(default)]
+    pub include: Vec<AgentKind>,
+    #[serde(default)]
+    pub exclude: Vec<AgentKind>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolPolicySpec {
+    /// v0.1 Mode B is allowlist-only: only listed tools may be invoked via `mcpgear call`.
+    #[serde(default)]
+    pub allow: BTreeSet<String>,
+    #[serde(default)]
+    pub deny: BTreeSet<String>,
+}
+
+/// Composable Git profile (`~/.config/mcpgear/profiles/<name>.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    #[serde(default)]
+    pub servers: BTreeSet<String>,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, NarrowOverride>,
+}
+
+/// Machine Git overlay (`~/.config/mcpgear/machines/<id>.yaml`) — narrow-only!
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MachineGitOverlay {
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, NarrowOverride>,
+}
+
+/// Gitignored machine-local ephemeral toggles (`local.override.yaml`) — narrow-only!
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalOverride {
+    #[serde(default)]
+    pub disabled: BTreeSet<String>,
+    #[serde(default)]
+    pub enabled: BTreeSet<String>,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, NarrowOverride>,
+}
+
+/// Workspace-local `.mcpgear.yaml` — v0.1 supports ONLY narrowing!
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceOverlay {
+    #[serde(default)]
+    pub profiles: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub disable: BTreeSet<String>,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, NarrowOverride>,
+}
+
+/// Narrow-only server override (cannot change transport, URL, binary, args, or secret_ref).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NarrowOverride {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub credential_class: Option<CredentialClass>,
+    #[serde(default)]
+    pub expose: Option<ExposeMode>,
+    #[serde(default)]
+    pub deny_tools: BTreeSet<String>,
+    #[serde(default)]
+    pub allow_tools_intersect: Option<BTreeSet<String>>,
+}
+
+/// Canonical runtime and config paths for `mcpgear`.
+#[derive(Debug, Clone)]
+pub struct McpgearPaths {
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub materialized_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub machine_toml: PathBuf,
+}
+
+impl McpgearPaths {
+    pub fn discover() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let config_dir = std::env::var_os("MCPGEAR_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config").join("mcpgear"));
+        let state_dir = std::env::var_os("MCPGEAR_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("state").join("mcpgear"));
+        let materialized_dir = std::env::var_os("MCPGEAR_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".mcpgear"));
+        let run_dir = std::env::var_os("MCPGEAR_RUN_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.join("run"));
+
+        let etc_machine = PathBuf::from("/etc/mcpgear/machine.toml");
+        let machine_toml = std::env::var_os("MCPGEAR_MACHINE_TOML")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if etc_machine.exists() {
+                    etc_machine
+                } else {
+                    state_dir.join("machine.toml")
+                }
+            });
+
+        Self {
+            config_dir,
+            state_dir,
+            materialized_dir,
+            run_dir,
+            machine_toml,
+        }
+    }
+
+    pub fn data_socket(&self) -> PathBuf {
+        self.run_dir.join("data.sock")
+    }
+
+    pub fn catalog_path(&self) -> PathBuf {
+        self.config_dir.join("mcpgear.yaml")
+    }
+
+    pub fn local_override_path(&self) -> PathBuf {
+        self.config_dir.join("local.override.yaml")
+    }
+
+    pub fn managed_state_path(&self) -> PathBuf {
+        self.state_dir.join("managed-state.json")
+    }
+
+    pub fn approvals_path(&self) -> PathBuf {
+        self.state_dir.join("approvals.json")
+    }
+
+    pub fn audit_log_path(&self) -> PathBuf {
+        self.state_dir.join("audit.jsonl")
+    }
+
+    pub fn load_machine_config(&self) -> Result<MachineConfig, ConfigError> {
+        load_toml(&self.machine_toml)
+    }
+
+    pub fn load_catalog(&self) -> Result<CatalogConfig, ConfigError> {
+        load_yaml(&self.catalog_path())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML {path}: {source}")]
+    Toml {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error("failed to parse YAML {path}: {source}")]
+    Yaml {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml::Error,
+    },
+}
+
+pub fn load_toml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, ConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    toml::from_str(&raw).map_err(|source| ConfigError::Toml {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+pub fn load_yaml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, ConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_yaml::from_str(&raw).map_err(|source| ConfigError::Yaml {
+        path: path.to_path_buf(),
+        source,
+    })
+}

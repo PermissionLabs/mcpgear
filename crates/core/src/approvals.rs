@@ -1,0 +1,66 @@
+//! Machine-local catalog cache & approved descriptor hash store (`~/.local/state/mcpgear/approvals.json`).
+//!
+//! Used in v0.1 to serve cached tool catalogs during circuit-breaker degraded mode
+//! and to track locally approved server descriptors outside Git.
+
+use crate::merge::atomic_write_preserving_symlink;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApprovalsStore {
+    pub schema_version: u32,
+    pub servers: BTreeMap<String, CachedServerCatalog>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedServerCatalog {
+    pub descriptor_sha256: String,
+    pub updated_at: DateTime<Utc>,
+    pub tools: Vec<CachedTool>,
+    #[serde(default)]
+    pub last_health: Option<CachedHealth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTool {
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedHealth {
+    pub state: String,
+    pub since: DateTime<Utc>,
+    pub message: String,
+}
+
+impl ApprovalsStore {
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        if !path.exists() {
+            return Ok(Self {
+                schema_version: 1,
+                servers: BTreeMap::new(),
+            });
+        }
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(std::io::Error::other)
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        atomic_write_preserving_symlink(path, &bytes)?;
+        Ok(())
+    }
+}

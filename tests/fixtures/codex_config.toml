@@ -1,0 +1,8 @@
+# User Codex CLI configuration — comments and unrelated settings MUST survive mcpgear sync!
+model = "gpt-5.4"
+approval_policy = "on-request"
+
+[mcp_servers.t3-code]
+command = "/usr/local/bin/t3-mcp"
+args = []
+enabled = true

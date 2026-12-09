@@ -1,0 +1,14 @@
+//! `mcpgeard` — Local Rust daemon over sandbox-safe `data.sock` (`0600` + peer UID).
+//!
+//! Owns per-connection native MCP sessions, circuit-breaker degraded-mode serving,
+//! Mode B stateless stdio session pool + idle reaper, allowlist & binding enforcement,
+//! egress `core::redact` Secret Scrubber, and redacted `audit.jsonl`.
+
+pub mod audit;
+pub mod breaker;
+pub mod ipc;
+pub mod pool;
+pub mod server;
+
+pub use ipc::{DaemonRequest, DaemonResponse, send_daemon_request};
+pub use server::{DaemonConfig, run_daemon};

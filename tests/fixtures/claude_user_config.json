@@ -1,0 +1,18 @@
+{
+  "numStartups": 42,
+  "claudeAiMcpEverConnected": true,
+  "mcpServers": {
+    "t3-code": {
+      "type": "stdio",
+      "command": "/usr/local/bin/t3-mcp",
+      "args": []
+    }
+  },
+  "projects": {
+    "/example/workspace": {
+      "disabledMcpjsonServers": ["legacy-tool"],
+      "enabledMcpjsonServers": [],
+      "mcpServers": {}
+    }
+  }
+}
