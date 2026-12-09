@@ -11,13 +11,14 @@ use base64::Engine;
 use chrono::Utc;
 use mcpgear_auth::{
     HumanPresenceGate, OAuthFamilyManager, PresenceOutcome, PresencePrompt, compute_family_id,
-    resolve_secret_ref_unregistered,
+    compute_identity_digest, resolve_secret_ref_unregistered,
 };
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
 use mcpgear_core::config::*;
 use mcpgear_core::locks::{
-    CatalogSnapshot, IntegrityVerdict, LockedPrompt, LockedResource, LockedTool, ToolAnnotations,
-    ToolRiskTier, classify_tool_risk, evaluate_catalog_integrity, load_signed_lock, lockfile_path,
+    CatalogSnapshot, IntegrityVerdict, LockedPrompt, LockedResource, LockedTool, SignedCatalogLock,
+    ToolAnnotations, ToolRiskTier, classify_tool_risk, evaluate_catalog_integrity,
+    load_signed_lock, lockfile_path,
 };
 use mcpgear_core::merge::{atomic_write_preserving_symlink, sha256_bytes};
 use mcpgear_core::policy::{
@@ -38,7 +39,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -85,14 +86,32 @@ struct DaemonState {
     approvals: Mutex<ApprovalsStore>,
     mode_b_pool: ModeBStdioPool,
     last_activity_epoch: AtomicU64,
+    active_connections: AtomicUsize,
+}
+
+struct ActiveConnGuard(Arc<DaemonState>);
+
+impl ActiveConnGuard {
+    fn enter(state: Arc<DaemonState>) -> Self {
+        state.active_connections.fetch_add(1, Ordering::AcqRel);
+        Self(state)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0
+            .last_activity_epoch
+            .store(Utc::now().timestamp() as u64, Ordering::Relaxed);
+        self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl DaemonState {
     /// Resolves effective servers using the pinned startup trust root + live narrow-only
-    /// `local.override.yaml` (so `mcpgear off` revokes immediately!) + workspace overlay.
-    /// Fails closed if a present `.mcpgear.yaml` fails to parse!
+    /// `local.override.yaml` (fails closed if malformed!) + workspace overlay.
     fn resolve_servers(&self, cwd: Option<&str>) -> Result<BTreeMap<String, ResolvedServer>, String> {
-        let local_override = load_local_override(&self.cfg.paths.local_override_path());
+        let local_override = load_local_override(&self.cfg.paths.local_override_path())?;
         let ws_overlay = match cwd {
             Some(c) => load_workspace_overlay(Path::new(c))?,
             None => None,
@@ -146,34 +165,34 @@ impl DaemonState {
                 let canonical_origin = binding.canonical_origin.as_deref().ok_or_else(|| {
                     format!("missing OAuth2 canonical_origin binding for '{}'", srv.id)
                 })?;
+                let expected_identity = binding.expected_identity.as_ref().ok_or_else(|| {
+                    format!("missing OAuth2 expected_identity binding for '{}'", srv.id)
+                })?;
+                let identity_digest =
+                    compute_identity_digest(expected_identity).map_err(|e| e.to_string())?;
                 let url_fallback = match &srv.transport {
                     TransportSpec::Http { url, .. } => url.as_str(),
                     TransportSpec::Stdio { .. } => canonical_origin,
                 };
                 let resource = binding.resource.as_deref().unwrap_or(url_fallback);
-                // Look up by explicit client_id/cimd_url or match stored family for (issuer, resource)
+                // Look up by explicit client_id/cimd_url OR exact unique (issuer, resource, identity_digest) match!
                 let family_id = if let Some(cid) = client_id.as_deref().or(cimd_url.as_deref()) {
-                    compute_family_id(issuer, resource, cid, binding.expected_identity.as_ref())
+                    compute_family_id(issuer, resource, cid, Some(expected_identity))
                 } else {
-                    let records = self.oauth.list_records().await.map_err(|e| e.to_string())?;
-                    records
-                        .into_iter()
-                        .find(|r| {
-                            r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
-                                && r.resource.trim_end_matches('/')
-                                    == resource.trim_end_matches('/')
-                        })
-                        .map(|r| r.family_id)
-                        .ok_or_else(|| {
-                            format!(
-                                "OAuth2 token missing for '{}' — ask the user to run `mcpgear auth login {}`",
-                                srv.id, srv.id
-                            )
-                        })?
+                    self.oauth
+                        .find_unique_family_for_binding(issuer, resource, &identity_digest)
+                        .await
+                        .map_err(|e| e.to_string())?
                 };
                 let (access_token, all_secrets) = self
                     .oauth
-                    .resolve_fresh_access_token(&family_id, canonical_origin, issuer)
+                    .resolve_fresh_access_token(
+                        &family_id,
+                        canonical_origin,
+                        issuer,
+                        resource,
+                        &identity_digest,
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 headers_out.insert(
@@ -275,15 +294,55 @@ impl DaemonState {
             .store(Utc::now().timestamp() as u64, Ordering::Relaxed);
     }
 
-    fn policy_generation_tag(&self) -> String {
+    fn effective_policy_digest(
+        &self,
+        cwd: Option<&str>,
+        srv: &ResolvedServer,
+        lock_digest: Option<&str>,
+    ) -> String {
         let local_bytes = std::fs::read(self.cfg.paths.local_override_path()).unwrap_or_default();
-        let local_hash = sha256_bytes(&local_bytes);
-        format!("{}:{}", &self.machine_hash[..12], &local_hash[..12])
+        let ws_bytes = cwd
+            .and_then(|c| find_workspace_overlay_path(Path::new(c)))
+            .and_then(|p| std::fs::read(p).ok())
+            .unwrap_or_default();
+        let combined = format!(
+            "{}:{}:{}:{}:{}",
+            self.machine_hash,
+            sha256_bytes(&local_bytes),
+            sha256_bytes(&ws_bytes),
+            srv.descriptor_sha256,
+            lock_digest.unwrap_or("none"),
+        );
+        sha256_bytes(combined.as_bytes())
     }
 }
 
+/// Adopts systemd `LISTEN_FDS=2` inherited sockets on Linux when present (`fd 3` = data, `fd 4` = control).
+#[cfg(target_os = "linux")]
+fn try_adopt_systemd_listeners() -> Option<(UnixListener, UnixListener)> {
+    use std::os::unix::io::FromRawFd;
+    let listen_pid: u32 = std::env::var("LISTEN_PID").ok()?.parse().ok()?;
+    let listen_fds: usize = std::env::var("LISTEN_FDS").ok()?.parse().ok()?;
+    if listen_pid != std::process::id() || listen_fds < 2 {
+        return None;
+    }
+    let std_data = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+    let std_ctrl = unsafe { std::os::unix::net::UnixListener::from_raw_fd(4) };
+    std_data.set_nonblocking(true).ok()?;
+    std_ctrl.set_nonblocking(true).ok()?;
+    Some((
+        UnixListener::from_std(std_data).ok()?,
+        UnixListener::from_std(std_ctrl).ok()?,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_adopt_systemd_listeners() -> Option<(UnixListener, UnixListener)> {
+    None
+}
+
 /// Starts `mcpgeard` on `data.sock` and `control.sock` and runs until `shutdown_rx` signals,
-/// idle exit fires, or SIGINT/SIGTERM arrives.
+/// idle exit fires (only when zero active connections), or SIGINT/SIGTERM arrives.
 pub async fn run_daemon(
     cfg: DaemonConfig,
     mut shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -310,27 +369,32 @@ pub async fn run_daemon(
         std::fs::set_permissions(&cfg.paths.run_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    // Hold exclusive startup lock through bind AND shutdown cleanup to prevent stale-socket races!
-    let lock_path = cfg.paths.run_dir.join("data.sock.lock");
-    let _lock_file = acquire_exclusive_lock(&lock_path)?;
-
     let sock_path = cfg.paths.data_socket();
-    prepare_socket_path(&sock_path).await?;
-    let listener = UnixListener::bind(&sock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
-    }
-
     let ctrl_sock_path = cfg.paths.control_socket();
-    prepare_socket_path(&ctrl_sock_path).await?;
-    let ctrl_listener = UnixListener::bind(&ctrl_sock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ctrl_sock_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    let lock_path = cfg.paths.run_dir.join("data.sock.lock");
+
+    let (inherited, _lock_file, listener, ctrl_listener) =
+        if let Some((dl, cl)) = try_adopt_systemd_listeners() {
+            (true, None, dl, cl)
+        } else {
+            // Hold exclusive startup lock through bind AND shutdown cleanup to prevent stale-socket races!
+            let lf = acquire_exclusive_lock(&lock_path)?;
+            prepare_socket_path(&sock_path).await?;
+            let dl = UnixListener::bind(&sock_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            prepare_socket_path(&ctrl_sock_path).await?;
+            let cl = UnixListener::bind(&ctrl_sock_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&ctrl_sock_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+            (false, Some(lf), dl, cl)
+        };
 
     // CRITICAL: Disable HTTP redirects so `header_refs` secrets and POST bodies can NEVER
     // be redirected away from the pinned `canonical_origin`!
@@ -356,6 +420,7 @@ pub async fn run_daemon(
         approvals: Mutex::new(approvals),
         mode_b_pool: ModeBStdioPool::new(),
         last_activity_epoch: AtomicU64::new(Utc::now().timestamp() as u64),
+        active_connections: AtomicUsize::new(0),
     });
 
     // Background idle reaper for Mode B stateless stdio children & expired tickets (every 30s)
@@ -385,7 +450,9 @@ pub async fn run_daemon(
                 if let Ok((stream, _)) = accept_res {
                     state.touch_activity().await;
                     let st = Arc::clone(&state);
+                    let guard = ActiveConnGuard::enter(Arc::clone(&state));
                     tokio::spawn(async move {
+                        let _guard = guard;
                         let _ = handle_client(stream, st).await;
                     });
                 }
@@ -394,13 +461,17 @@ pub async fn run_daemon(
                 if let Ok((stream, _)) = ctrl_res {
                     state.touch_activity().await;
                     let st = Arc::clone(&state);
+                    let guard = ActiveConnGuard::enter(Arc::clone(&state));
                     tokio::spawn(async move {
+                        let _guard = guard;
                         let _ = handle_control_client(stream, st).await;
                     });
                 }
             }
             _ = idle_tick.tick() => {
-                if let Some(max_idle) = idle_exit_secs {
+                if let Some(max_idle) = idle_exit_secs
+                    && state.active_connections.load(Ordering::Acquire) == 0
+                {
                     let now = Utc::now().timestamp() as u64;
                     let last = state.last_activity_epoch.load(Ordering::Relaxed);
                     if now.saturating_sub(last) >= max_idle {
@@ -437,8 +508,10 @@ pub async fn run_daemon(
 
     reaper_handle.abort();
     state.mode_b_pool.shutdown_all().await;
-    let _ = std::fs::remove_file(&sock_path);
-    let _ = std::fs::remove_file(&ctrl_sock_path);
+    if !inherited {
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&ctrl_sock_path);
+    }
     Ok(())
 }
 
@@ -639,30 +712,53 @@ async fn handle_control_client(
             let scrubber = state.scrubber.read().await;
             match outcome {
                 PresenceOutcome::Approved { method } => {
-                    let approved = state
+                    match state
                         .tickets
                         .lock()
                         .await
-                        .mark_approved(&ticket_id, method.clone());
-                    append_audit_event(
-                        &state.cfg.paths.audit_log_path(),
-                        &scrubber,
-                        peer_pid,
-                        None,
-                        "control",
-                        &ticket.server,
-                        &ticket.tool,
-                        "ticket_approved",
-                        0,
-                        started.elapsed().as_millis(),
-                    );
-                    DaemonResponse::ControlOk {
-                        data: json!({
-                            "approved": true,
-                            "ticket_id": ticket_id,
-                            "method": method,
-                            "expires_at": approved.map(|t| t.expires_at.to_rfc3339()),
-                        }),
+                        .mark_approved(&ticket_id, method.clone())
+                    {
+                        Ok(approved) => {
+                            append_audit_event(
+                                &state.cfg.paths.audit_log_path(),
+                                &scrubber,
+                                peer_pid,
+                                None,
+                                "control",
+                                &ticket.server,
+                                &ticket.tool,
+                                "ticket_approved",
+                                0,
+                                started.elapsed().as_millis(),
+                            );
+                            DaemonResponse::ControlOk {
+                                data: json!({
+                                    "approved": true,
+                                    "ticket_id": ticket_id,
+                                    "method": method,
+                                    "expires_at": approved.expires_at.to_rfc3339(),
+                                }),
+                            }
+                        }
+                        Err(reason) => {
+                            append_audit_event(
+                                &state.cfg.paths.audit_log_path(),
+                                &scrubber,
+                                peer_pid,
+                                None,
+                                "control",
+                                &ticket.server,
+                                &ticket.tool,
+                                "ticket_expired_before_commit",
+                                7,
+                                started.elapsed().as_millis(),
+                            );
+                            DaemonResponse::Error {
+                                exit_code: 7,
+                                message: reason,
+                                hint: None,
+                            }
+                        }
                     }
                 }
                 PresenceOutcome::Denied { reason } => {
@@ -725,7 +821,21 @@ async fn handle_control_client(
                 }
             }
             let local_path = state.cfg.paths.local_override_path();
-            let mut local_ov = load_local_override(&local_path);
+            let mut local_ov = match load_local_override(&local_path) {
+                Ok(ov) => ov,
+                Err(reason) => {
+                    write_frame(
+                        &mut stream,
+                        &DaemonResponse::Error {
+                            exit_code: 3,
+                            message: reason,
+                            hint: None,
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
             if enable {
                 local_ov.disabled.remove(&server);
             } else {
@@ -1071,210 +1181,7 @@ async fn handle_mode_b_call(
         };
     }
 
-    // Evaluate signed catalog lockfile (locks/<server>.json) before dispatch.
-    let lock_path = lockfile_path(&state.cfg.paths.locks_dir(), server_id);
-    let signed_lock = match load_signed_lock(&lock_path) {
-        Ok(l) => l,
-        Err(e) => {
-            if srv.catalog_integrity == CatalogIntegrityMode::Enforce {
-                let scrubber = state.scrubber.read().await;
-                append_audit_event(
-                    &state.cfg.paths.audit_log_path(),
-                    &scrubber,
-                    peer_pid,
-                    cwd,
-                    "mode_b",
-                    server_id,
-                    tool_name,
-                    "lock_parse_error",
-                    5,
-                    started.elapsed().as_millis(),
-                );
-                return DaemonResponse::Error {
-                    exit_code: 5,
-                    message: format!("failed to load signed lockfile for '{server_id}': {e}"),
-                    hint: Some("Report catalog lock error to the human operator; do not run `mcpgear lock --approve`.".into()),
-                };
-            }
-            None
-        }
-    };
-
-    let cached_snapshot = build_cached_snapshot(state, srv).await;
-    let verified_lock = match evaluate_catalog_integrity(
-        srv.catalog_integrity,
-        server_id,
-        &cached_snapshot,
-        signed_lock.as_ref(),
-        &state.machine.approver_keys,
-    ) {
-        IntegrityVerdict::Verified { lock } => lock,
-        IntegrityVerdict::Warning {
-            reason: _,
-            approved_fallback,
-        } => {
-            let scrubber = state.scrubber.read().await;
-            append_audit_event(
-                &state.cfg.paths.audit_log_path(),
-                &scrubber,
-                peer_pid,
-                cwd,
-                "mode_b",
-                server_id,
-                tool_name,
-                "catalog_integrity_warn",
-                0,
-                started.elapsed().as_millis(),
-            );
-            approved_fallback
-        }
-        IntegrityVerdict::Blocked { reason } => {
-            let scrubber = state.scrubber.read().await;
-            append_audit_event(
-                &state.cfg.paths.audit_log_path(),
-                &scrubber,
-                peer_pid,
-                cwd,
-                "mode_b",
-                server_id,
-                tool_name,
-                "catalog_integrity_blocked",
-                5,
-                started.elapsed().as_millis(),
-            );
-            return DaemonResponse::Error {
-                exit_code: 5,
-                message: format!("catalog integrity check failed: {reason}"),
-                hint: Some("Report catalog drift to the human operator; do NOT run `mcpgear lock --approve`.".into()),
-            };
-        }
-    };
-
-    // Risk-tier classification using ONLY cryptographically verified locked annotations + explicit policy.
-    let verified_locked_tool = verified_lock
-        .as_ref()
-        .and_then(|l| l.snapshot.tools.get(tool_name));
-    let risk_tier = classify_tool_risk(
-        tool_name,
-        &srv.allow_tools,
-        &srv.confirm_tools,
-        &srv.deny_tools,
-        verified_locked_tool,
-    );
-    match risk_tier {
-        ToolRiskTier::Deny => {
-            let scrubber = state.scrubber.read().await;
-            append_audit_event(
-                &state.cfg.paths.audit_log_path(),
-                &scrubber,
-                peer_pid,
-                cwd,
-                "mode_b",
-                server_id,
-                tool_name,
-                "tool_denied_by_risk_tier",
-                3,
-                started.elapsed().as_millis(),
-            );
-            return DaemonResponse::Error {
-                exit_code: 3,
-                message: format!("tool '{tool_name}' is denied on server '{server_id}'"),
-                hint: None,
-            };
-        }
-        ToolRiskTier::Confirm => {
-            if state.presence.is_headless_denied() {
-                let scrubber = state.scrubber.read().await;
-                append_audit_event(
-                    &state.cfg.paths.audit_log_path(),
-                    &scrubber,
-                    peer_pid,
-                    cwd,
-                    "mode_b",
-                    server_id,
-                    tool_name,
-                    "confirm_degraded_to_deny_headless",
-                    3,
-                    started.elapsed().as_millis(),
-                );
-                return DaemonResponse::Error {
-                    exit_code: 3,
-                    message: format!(
-                        "tool '{tool_name}' requires confirm-tier human presence, which degrades to deny on headless/CI hosts"
-                    ),
-                    hint: None,
-                };
-            }
-            let policy_gen = state.policy_generation_tag();
-            match ticket_id {
-                None => {
-                    let ticket = state.tickets.lock().await.issue(
-                        peer_pid,
-                        "call",
-                        server_id,
-                        tool_name,
-                        &arguments,
-                        &policy_gen,
-                    );
-                    let scrubber = state.scrubber.read().await;
-                    append_audit_event(
-                        &state.cfg.paths.audit_log_path(),
-                        &scrubber,
-                        peer_pid,
-                        cwd,
-                        "mode_b",
-                        server_id,
-                        tool_name,
-                        "confirm_ticket_issued",
-                        7,
-                        started.elapsed().as_millis(),
-                    );
-                    return DaemonResponse::ConfirmRequired {
-                        hint: format!(
-                            "Ask the human user to approve via OS human presence: `mcpgear approve {}`",
-                            ticket.ticket_id
-                        ),
-                        ticket_id: ticket.ticket_id,
-                        server: ticket.server,
-                        tool: ticket.tool,
-                        args_sha256: ticket.canonical_args_sha256,
-                        expires_at: ticket.expires_at.to_rfc3339(),
-                    };
-                }
-                Some(tid) => {
-                    if let Err(reason) = state.tickets.lock().await.verify_and_consume(
-                        tid,
-                        server_id,
-                        tool_name,
-                        &arguments,
-                        &policy_gen,
-                    ) {
-                        let scrubber = state.scrubber.read().await;
-                        append_audit_event(
-                            &state.cfg.paths.audit_log_path(),
-                            &scrubber,
-                            peer_pid,
-                            cwd,
-                            "mode_b",
-                            server_id,
-                            tool_name,
-                            "confirm_ticket_rejected",
-                            7,
-                            started.elapsed().as_millis(),
-                        );
-                        return DaemonResponse::Error {
-                            exit_code: 7,
-                            message: reason,
-                            hint: Some("Ask the human user to approve the ticket via `mcpgear approve <ticket_id>`.".into()),
-                        };
-                    }
-                }
-            }
-        }
-        ToolRiskTier::ReadOnly | ToolRiskTier::Write => {}
-    }
-
-    // Resolve bound secrets
+    // Resolve bound secrets before opening the live upstream session
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
         Err(err_msg) => {
@@ -1307,7 +1214,10 @@ async fn handle_mode_b_call(
         }
     };
 
-    // Execute upstream tool call
+    // Open/acquire the EXACT upstream session that will dispatch, fetch its LIVE catalog snapshot,
+    // verify signed lockfile integrity & required schema & confirm-tier gate BEFORE `tools/call`!
+    let mut warning_hint: Option<String> = None;
+
     let call_result: Result<McpCallResult, TransportError> = match &srv.transport {
         TransportSpec::Stdio { command, args, .. } => {
             let key = PoolKey {
@@ -1325,10 +1235,7 @@ async fn handle_mode_b_call(
                 )
                 .await
                 {
-                    Ok(mut fresh) => {
-                        if let Ok(tools) = fresh.list_tools(state.cfg.startup_timeout).await {
-                            state.update_cached_catalog(srv, &tools).await;
-                        }
+                    Ok(fresh) => {
                         state
                             .mode_b_pool
                             .insert(
@@ -1348,6 +1255,35 @@ async fn handle_mode_b_call(
             };
 
             let mut guard = sess_arc.lock().await;
+            let live_snap = match fetch_live_snapshot_stdio(&mut guard, srv, state).await {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(guard);
+                    state.mode_b_pool.remove(&key).await;
+                    return handle_transport_failure(
+                        state, peer_pid, cwd, server_id, tool_name, &e, started,
+                    )
+                    .await;
+                }
+            };
+
+            if let Some(err_resp) = pre_dispatch_gate_after_live_snapshot(
+                state,
+                peer_pid,
+                cwd,
+                srv,
+                tool_name,
+                &arguments,
+                ticket_id,
+                &live_snap,
+                &mut warning_hint,
+                started,
+            )
+            .await
+            {
+                return err_resp;
+            }
+
             let res = guard
                 .call_tool(tool_name, arguments, state.cfg.call_timeout)
                 .await;
@@ -1366,6 +1302,33 @@ async fn handle_mode_b_call(
                 )
                 .await;
             }
+            let live_snap = match fetch_live_snapshot_http(&mut http, srv, state).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return handle_transport_failure(
+                        state, peer_pid, cwd, server_id, tool_name, &e, started,
+                    )
+                    .await;
+                }
+            };
+
+            if let Some(err_resp) = pre_dispatch_gate_after_live_snapshot(
+                state,
+                peer_pid,
+                cwd,
+                srv,
+                tool_name,
+                &arguments,
+                ticket_id,
+                &live_snap,
+                &mut warning_hint,
+                started,
+            )
+            .await
+            {
+                return err_resp;
+            }
+
             http.call_tool(tool_name, arguments, state.cfg.call_timeout)
                 .await
         }
@@ -1441,7 +1404,7 @@ async fn handle_mode_b_call(
                 text_items,
                 blobs,
                 raw_content: res.content,
-                stderr_hint: None,
+                stderr_hint: warning_hint,
             }
         }
         Err(err) => {
@@ -1553,35 +1516,404 @@ async fn build_minimal_schema_hint(
     )
 }
 
-async fn build_cached_snapshot(state: &DaemonState, srv: &ResolvedServer) -> CatalogSnapshot {
-    let approvals = state.approvals.lock().await;
-    let mut tools = BTreeMap::new();
-    if let Some(cached) = approvals.servers.get(&srv.id)
-        && cached.descriptor_sha256 == srv.descriptor_sha256
-    {
-        for t in &cached.tools {
-            tools.insert(
-                t.name.clone(),
-                LockedTool {
-                    name: t.name.clone(),
-                    title: t.title.clone(),
-                    description: t.description.clone(),
-                    input_schema: t.input_schema.clone(),
-                    output_schema: t.output_schema.clone(),
-                    annotations: t.annotations.clone(),
-                },
-            );
+/// ONE canonical snapshot builder used by BOTH signing (`SnapshotCatalog` / `lock --approve` / `diff`)
+/// AND live pre-dispatch enforcement (`call`, `resources`, `read`, `native proxy`).
+/// Guarantees identical normalization of instructions, tools, descriptions, prompts, and resources.
+fn build_canonical_snapshot(
+    srv: &ResolvedServer,
+    instructions: Option<&str>,
+    tools: &[McpTool],
+    prompts: &[McpPrompt],
+    resources: &[McpResource],
+    scrubber: &SecretScrubber,
+) -> CatalogSnapshot {
+    let mut locked_tools = BTreeMap::new();
+    for t in tools {
+        if !is_safe_tool_name(&t.name) || t.name.starts_with("mcpgear_") {
+            continue;
         }
+        locked_tools.insert(
+            t.name.clone(),
+            LockedTool {
+                name: t.name.clone(),
+                title: t
+                    .title
+                    .as_deref()
+                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                description: t
+                    .description
+                    .as_deref()
+                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                input_schema: t.input_schema.clone(),
+                output_schema: t.output_schema.clone(),
+                annotations: t
+                    .annotations
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<ToolAnnotations>(v.clone()).ok()),
+            },
+        );
+    }
+    let mut locked_prompts = BTreeMap::new();
+    for p in prompts {
+        locked_prompts.insert(
+            p.name.clone(),
+            LockedPrompt {
+                name: p.name.clone(),
+                description: p
+                    .description
+                    .as_deref()
+                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                arguments: p.arguments.clone(),
+            },
+        );
+    }
+    let mut locked_resources = BTreeMap::new();
+    for r in resources {
+        locked_resources.insert(
+            r.uri.clone(),
+            LockedResource {
+                uri: r.uri.clone(),
+                name: r.name.clone(),
+                description: r
+                    .description
+                    .as_deref()
+                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                mime_type: r.mime_type.clone(),
+            },
+        );
     }
     CatalogSnapshot {
         schema_version: 1,
         server_id: srv.id.clone(),
         descriptor_sha256: srv.descriptor_sha256.clone(),
         variant_hash: None,
-        server_instructions: None,
-        tools,
-        prompts: BTreeMap::new(),
-        resources: BTreeMap::new(),
+        server_instructions: instructions
+            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+        tools: locked_tools,
+        prompts: locked_prompts,
+        resources: locked_resources,
+    }
+}
+
+async fn fetch_live_snapshot_stdio(
+    sess: &mut StdioSession,
+    srv: &ResolvedServer,
+    state: &DaemonState,
+) -> Result<CatalogSnapshot, TransportError> {
+    let instructions = sess.server_instructions().map(ToString::to_string);
+    let tools = sess.list_tools(state.cfg.startup_timeout).await?;
+    state.update_cached_catalog(srv, &tools).await;
+    let prompts = sess
+        .list_prompts(state.cfg.startup_timeout)
+        .await
+        .unwrap_or_default();
+    let resources = sess
+        .list_resources(state.cfg.startup_timeout)
+        .await
+        .unwrap_or_default();
+    let scrubber = state.scrubber.read().await;
+    Ok(build_canonical_snapshot(
+        srv,
+        instructions.as_deref(),
+        &tools,
+        &prompts,
+        &resources,
+        &scrubber,
+    ))
+}
+
+async fn fetch_live_snapshot_http(
+    http: &mut HttpMcpSession,
+    srv: &ResolvedServer,
+    state: &DaemonState,
+) -> Result<CatalogSnapshot, TransportError> {
+    let instructions = http.server_instructions().map(ToString::to_string);
+    let tools = http.list_tools(state.cfg.startup_timeout).await?;
+    state.update_cached_catalog(srv, &tools).await;
+    let prompts = http
+        .list_prompts(state.cfg.startup_timeout)
+        .await
+        .unwrap_or_default();
+    let resources = http
+        .list_resources(state.cfg.startup_timeout)
+        .await
+        .unwrap_or_default();
+    let scrubber = state.scrubber.read().await;
+    Ok(build_canonical_snapshot(
+        srv,
+        instructions.as_deref(),
+        &tools,
+        &prompts,
+        &resources,
+        &scrubber,
+    ))
+}
+
+/// Verifies a live `CatalogSnapshot` against signed `locks/<server>.json`.
+/// Returns `Err(reason)` ONLY when `CatalogIntegrityMode::Enforce` blocks execution (exit 5 / -32005).
+/// Under `Warn`, returns `Ok((approved_fallback_lock, Some(warning_reason)))`.
+async fn verify_live_catalog_for_server(
+    state: &DaemonState,
+    srv: &ResolvedServer,
+    live: &CatalogSnapshot,
+) -> Result<(Option<SignedCatalogLock>, Option<String>), String> {
+    let lock_path = lockfile_path(&state.cfg.paths.locks_dir(), &srv.id);
+    let signed_lock = match load_signed_lock(&lock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            if srv.catalog_integrity == CatalogIntegrityMode::Enforce {
+                return Err(format!("failed to load signed lockfile for '{}': {e}", srv.id));
+            }
+            return Ok((
+                None,
+                Some(format!("Warning: failed to load lockfile for '{}': {e}", srv.id)),
+            ));
+        }
+    };
+
+    match evaluate_catalog_integrity(
+        srv.catalog_integrity,
+        &srv.id,
+        live,
+        signed_lock.as_ref(),
+        &state.machine.approver_keys,
+    ) {
+        IntegrityVerdict::Verified { lock } => Ok((lock, None)),
+        IntegrityVerdict::Warning {
+            reason,
+            approved_fallback,
+        } => Ok((approved_fallback, Some(format!("Warning: {reason}")))),
+        IntegrityVerdict::Blocked { reason } => Err(reason),
+    }
+}
+
+/// Shared pre-dispatch gate executed on the LIVE upstream session BEFORE `tools/call`:
+/// 1. Re-validates required schema fields against the live catalog (exit 2, guaranteed no dispatch)
+/// 2. Enforces signed `locks/<server>.json` integrity (`Enforce` -> exit 5)
+/// 3. Classifies risk tier using ONLY cryptographically verified locked annotations + explicit policy
+/// 4. Enforces `confirm`-tier tickets (headless -> exit 3; interactive -> exit 7 with `--ticket` hint)
+#[allow(clippy::too_many_arguments)]
+async fn pre_dispatch_gate_after_live_snapshot(
+    state: &DaemonState,
+    peer_pid: Option<i32>,
+    cwd: Option<&str>,
+    srv: &ResolvedServer,
+    tool_name: &str,
+    arguments: &Value,
+    ticket_id: Option<&str>,
+    live_snap: &CatalogSnapshot,
+    warning_hint: &mut Option<String>,
+    started: Instant,
+) -> Option<DaemonResponse> {
+    let server_id = &srv.id;
+
+    // 1. Validate required schema fields against LIVE tool schema (catches cold cache too!)
+    if let Some(live_tool) = live_snap.tools.get(tool_name)
+        && let Some(req) = live_tool.input_schema.get("required").and_then(Value::as_array)
+        && let Some(obj) = arguments.as_object()
+    {
+        let missing: Vec<String> = req
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|k| !obj.contains_key(*k))
+            .map(ToString::to_string)
+            .collect();
+        if !missing.is_empty() {
+            let hint = build_minimal_schema_hint(state, server_id, tool_name).await;
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "missing_required_args_live",
+                2,
+                started.elapsed().as_millis(),
+            );
+            return Some(DaemonResponse::Error {
+                exit_code: 2,
+                message: format!("missing required argument(s): {}", missing.join(", ")),
+                hint: Some(hint),
+            });
+        }
+    }
+
+    // 2. Verify live catalog against signed locks/<server>.json
+    let verified_lock = match verify_live_catalog_for_server(state, srv, live_snap).await {
+        Ok((lock, warn)) => {
+            if let Some(w) = warn {
+                let scrubber = state.scrubber.read().await;
+                append_audit_event(
+                    &state.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    peer_pid,
+                    cwd,
+                    "mode_b",
+                    server_id,
+                    tool_name,
+                    "catalog_integrity_warn",
+                    0,
+                    started.elapsed().as_millis(),
+                );
+                *warning_hint = Some(w);
+            }
+            lock
+        }
+        Err(reason) => {
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "catalog_integrity_blocked",
+                5,
+                started.elapsed().as_millis(),
+            );
+            return Some(DaemonResponse::Error {
+                exit_code: 5,
+                message: format!("catalog integrity check failed: {reason}"),
+                hint: Some("Report catalog drift to the human operator; do NOT run `mcpgear lock --approve`.".into()),
+            });
+        }
+    };
+
+    // 3. Risk-tier classification using ONLY verified locked annotations + explicit policy
+    let verified_locked_tool = verified_lock
+        .as_ref()
+        .and_then(|l| l.snapshot.tools.get(tool_name));
+    let risk_tier = classify_tool_risk(
+        tool_name,
+        &srv.allow_tools,
+        &srv.confirm_tools,
+        &srv.deny_tools,
+        verified_locked_tool,
+    );
+
+    match risk_tier {
+        ToolRiskTier::Deny => {
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "tool_denied_by_risk_tier",
+                3,
+                started.elapsed().as_millis(),
+            );
+            Some(DaemonResponse::Error {
+                exit_code: 3,
+                message: format!("tool '{tool_name}' is denied on server '{server_id}'"),
+                hint: None,
+            })
+        }
+        ToolRiskTier::Confirm => {
+            if state.presence.is_headless_denied() {
+                let scrubber = state.scrubber.read().await;
+                append_audit_event(
+                    &state.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    peer_pid,
+                    cwd,
+                    "mode_b",
+                    server_id,
+                    tool_name,
+                    "confirm_degraded_to_deny_headless",
+                    3,
+                    started.elapsed().as_millis(),
+                );
+                return Some(DaemonResponse::Error {
+                    exit_code: 3,
+                    message: format!(
+                        "tool '{tool_name}' requires confirm-tier human presence, which degrades to deny on headless/CI hosts"
+                    ),
+                    hint: None,
+                });
+            }
+            let lock_digest = verified_lock
+                .as_ref()
+                .map(|l| l.canonical_digest_sha256.as_str());
+            let policy_gen = state.effective_policy_digest(cwd, srv, lock_digest);
+            match ticket_id {
+                None => {
+                    let ticket = state.tickets.lock().await.issue(
+                        peer_pid,
+                        "call",
+                        server_id,
+                        tool_name,
+                        arguments,
+                        &policy_gen,
+                    );
+                    let scrubber = state.scrubber.read().await;
+                    append_audit_event(
+                        &state.cfg.paths.audit_log_path(),
+                        &scrubber,
+                        peer_pid,
+                        cwd,
+                        "mode_b",
+                        server_id,
+                        tool_name,
+                        "confirm_ticket_issued",
+                        7,
+                        started.elapsed().as_millis(),
+                    );
+                    Some(DaemonResponse::ConfirmRequired {
+                        hint: format!(
+                            "Ask the human user to approve via OS human presence (`mcpgear approve {tid}`), then re-run this call with `--ticket {tid}`.",
+                            tid = ticket.ticket_id
+                        ),
+                        ticket_id: ticket.ticket_id,
+                        server: ticket.server,
+                        tool: ticket.tool,
+                        args_sha256: ticket.canonical_args_sha256,
+                        expires_at: ticket.expires_at.to_rfc3339(),
+                    })
+                }
+                Some(tid) => {
+                    if let Err(reason) = state.tickets.lock().await.verify_and_consume(
+                        tid,
+                        "call",
+                        server_id,
+                        tool_name,
+                        arguments,
+                        &policy_gen,
+                    ) {
+                        let scrubber = state.scrubber.read().await;
+                        append_audit_event(
+                            &state.cfg.paths.audit_log_path(),
+                            &scrubber,
+                            peer_pid,
+                            cwd,
+                            "mode_b",
+                            server_id,
+                            tool_name,
+                            "confirm_ticket_rejected",
+                            7,
+                            started.elapsed().as_millis(),
+                        );
+                        return Some(DaemonResponse::Error {
+                            exit_code: 7,
+                            message: reason,
+                            hint: Some(format!(
+                                "Ask the human user to run `mcpgear approve {tid}`, then re-run with `--ticket {tid}`."
+                            )),
+                        });
+                    }
+                    None
+                }
+            }
+        }
+        ToolRiskTier::ReadOnly | ToolRiskTier::Write => None,
     }
 }
 
@@ -1638,6 +1970,25 @@ async fn handle_list_resources(
             .await
             {
                 Ok(mut sess) => {
+                    let snap = fetch_live_snapshot_stdio(&mut sess, srv, state).await;
+                    let snap = match snap {
+                        Ok(s) => s,
+                        Err(e) => {
+                            sess.shutdown().await;
+                            return handle_transport_failure(
+                                state, peer_pid, cwd, server_id, "resources/list", &e, started,
+                            )
+                            .await;
+                        }
+                    };
+                    if let Err(reason) = verify_live_catalog_for_server(state, srv, &snap).await {
+                        sess.shutdown().await;
+                        return DaemonResponse::Error {
+                            exit_code: 5,
+                            message: format!("catalog integrity check failed: {reason}"),
+                            hint: Some("Report catalog drift to the human operator.".into()),
+                        };
+                    }
                     let out = sess.list_resources(state.cfg.call_timeout).await;
                     sess.shutdown().await;
                     out
@@ -1649,7 +2000,25 @@ async fn handle_list_resources(
             let mut http =
                 HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
             match http.initialize(state.cfg.startup_timeout).await {
-                Ok(()) => http.list_resources(state.cfg.call_timeout).await,
+                Ok(()) => {
+                    let snap = match fetch_live_snapshot_http(&mut http, srv, state).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return handle_transport_failure(
+                                state, peer_pid, cwd, server_id, "resources/list", &e, started,
+                            )
+                            .await;
+                        }
+                    };
+                    if let Err(reason) = verify_live_catalog_for_server(state, srv, &snap).await {
+                        return DaemonResponse::Error {
+                            exit_code: 5,
+                            message: format!("catalog integrity check failed: {reason}"),
+                            hint: Some("Report catalog drift to the human operator.".into()),
+                        };
+                    }
+                    http.list_resources(state.cfg.call_timeout).await
+                }
                 Err(e) => Err(e),
             }
         }
@@ -1734,6 +2103,24 @@ async fn handle_read_resource(
             .await
             {
                 Ok(mut sess) => {
+                    let snap = match fetch_live_snapshot_stdio(&mut sess, srv, state).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            sess.shutdown().await;
+                            return handle_transport_failure(
+                                state, peer_pid, cwd, server_id, "resources/read", &e, started,
+                            )
+                            .await;
+                        }
+                    };
+                    if let Err(reason) = verify_live_catalog_for_server(state, srv, &snap).await {
+                        sess.shutdown().await;
+                        return DaemonResponse::Error {
+                            exit_code: 5,
+                            message: format!("catalog integrity check failed: {reason}"),
+                            hint: Some("Report catalog drift to the human operator.".into()),
+                        };
+                    }
                     let out = sess.read_resource(uri, state.cfg.call_timeout).await;
                     sess.shutdown().await;
                     out
@@ -1745,7 +2132,25 @@ async fn handle_read_resource(
             let mut http =
                 HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
             match http.initialize(state.cfg.startup_timeout).await {
-                Ok(()) => http.read_resource(uri, state.cfg.call_timeout).await,
+                Ok(()) => {
+                    let snap = match fetch_live_snapshot_http(&mut http, srv, state).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return handle_transport_failure(
+                                state, peer_pid, cwd, server_id, "resources/read", &e, started,
+                            )
+                            .await;
+                        }
+                    };
+                    if let Err(reason) = verify_live_catalog_for_server(state, srv, &snap).await {
+                        return DaemonResponse::Error {
+                            exit_code: 5,
+                            message: format!("catalog integrity check failed: {reason}"),
+                            hint: Some("Report catalog drift to the human operator.".into()),
+                        };
+                    }
+                    http.read_resource(uri, state.cfg.call_timeout).await
+                }
                 Err(e) => Err(e),
             }
         }
@@ -1758,21 +2163,29 @@ async fn handle_read_resource(
             let mut cleaned = Vec::new();
             for item in contents {
                 if let Some(b64) = &item.blob
-                    && let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                    && let Ok(mut raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
                 {
-                    let mime = item
+                    let mime_raw = item
                         .mime_type
                         .as_deref()
                         .unwrap_or("application/octet-stream");
+                    let safe_mime = scrubber.scrub_text(mime_raw, RedactChannel::Diagnostic);
+                    let safe_uri = scrubber.scrub_text(&item.uri, RedactChannel::Diagnostic);
+                    // Scrub UTF-8/text-encoded blobs BEFORE spilling to disk!
+                    if let Ok(as_text) = std::str::from_utf8(&raw_bytes) {
+                        raw_bytes = scrubber
+                            .scrub_text(as_text, RedactChannel::ToolResult)
+                            .into_bytes();
+                    }
                     if let Ok(bref) = write_blob_spill_file(
                         Some(&spill_dir),
-                        mime,
+                        &safe_mime,
                         &raw_bytes,
                         DEFAULT_SPILL_TTL_SECS,
                     ) {
                         cleaned.push(json!({
-                            "uri": item.uri,
-                            "mimeType": item.mime_type,
+                            "uri": safe_uri,
+                            "mimeType": safe_mime,
                             "spill_path": bref.spill_path,
                             "bytes": bref.bytes,
                         }));
@@ -1849,141 +2262,38 @@ async fn handle_snapshot_catalog(
         }
     };
 
-    struct LiveCatalogDump {
-        instructions: Option<String>,
-        tools: Vec<McpTool>,
-        prompts: Vec<McpPrompt>,
-        resources: Vec<McpResource>,
-    }
-
-    let live: Result<LiveCatalogDump, TransportError> =
-        match &srv.transport {
-            TransportSpec::Stdio { command, args, .. } => {
-                match StdioSession::spawn_and_initialize(
-                    command,
-                    args,
-                    &env_secrets,
-                    state.cfg.startup_timeout,
-                )
-                .await
-                {
-                    Ok(mut sess) => {
-                        let instructions = sess.server_instructions().map(ToString::to_string);
-                        let tools = sess.list_tools(state.cfg.call_timeout).await;
-                        let prompts = sess.list_prompts(state.cfg.startup_timeout).await.unwrap_or_default();
-                        let resources = sess.list_resources(state.cfg.startup_timeout).await.unwrap_or_default();
-                        sess.shutdown().await;
-                        tools.map(|tools| LiveCatalogDump {
-                            instructions,
-                            tools,
-                            prompts,
-                            resources,
-                        })
-                    }
-                    Err(e) => Err(e),
+    let live: Result<CatalogSnapshot, TransportError> = match &srv.transport {
+        TransportSpec::Stdio { command, args, .. } => {
+            match StdioSession::spawn_and_initialize(
+                command,
+                args,
+                &env_secrets,
+                state.cfg.startup_timeout,
+            )
+            .await
+            {
+                Ok(mut sess) => {
+                    let snap = fetch_live_snapshot_stdio(&mut sess, srv, state).await;
+                    sess.shutdown().await;
+                    snap
                 }
-            }
-            TransportSpec::Http { url, .. } => {
-                let mut http =
-                    HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
-                match http.initialize(state.cfg.startup_timeout).await {
-                    Ok(()) => {
-                        let instructions = http.server_instructions().map(ToString::to_string);
-                        let tools = http.list_tools(state.cfg.call_timeout).await;
-                        let prompts = http.list_prompts(state.cfg.startup_timeout).await.unwrap_or_default();
-                        let resources = http.list_resources(state.cfg.startup_timeout).await.unwrap_or_default();
-                        tools.map(|tools| LiveCatalogDump {
-                            instructions,
-                            tools,
-                            prompts,
-                            resources,
-                        })
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-        };
-
-    match live {
-        Ok(LiveCatalogDump {
-            instructions,
-            tools,
-            prompts,
-            resources,
-        }) => {
-            state.update_cached_catalog(srv, &tools).await;
-            let scrubber = state.scrubber.read().await;
-            let mut locked_tools = BTreeMap::new();
-            for t in tools {
-                if !is_safe_tool_name(&t.name) || t.name.starts_with("mcpgear_") {
-                    continue;
-                }
-                locked_tools.insert(
-                    t.name.clone(),
-                    LockedTool {
-                        name: t.name,
-                        title: t
-                            .title
-                            .as_deref()
-                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
-                        description: t
-                            .description
-                            .as_deref()
-                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
-                        input_schema: t.input_schema,
-                        output_schema: t.output_schema,
-                        annotations: t
-                            .annotations
-                            .as_ref()
-                            .and_then(|v| serde_json::from_value::<ToolAnnotations>(v.clone()).ok()),
-                    },
-                );
-            }
-            let mut locked_prompts = BTreeMap::new();
-            for p in prompts {
-                locked_prompts.insert(
-                    p.name.clone(),
-                    LockedPrompt {
-                        name: p.name,
-                        description: p
-                            .description
-                            .as_deref()
-                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
-                        arguments: p.arguments,
-                    },
-                );
-            }
-            let mut locked_resources = BTreeMap::new();
-            for r in resources {
-                locked_resources.insert(
-                    r.uri.clone(),
-                    LockedResource {
-                        uri: r.uri,
-                        name: r.name,
-                        description: r
-                            .description
-                            .as_deref()
-                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
-                        mime_type: r.mime_type,
-                    },
-                );
-            }
-            let snap = CatalogSnapshot {
-                schema_version: 1,
-                server_id: srv.id.clone(),
-                descriptor_sha256: srv.descriptor_sha256.clone(),
-                variant_hash: None,
-                server_instructions: instructions
-                    .as_deref()
-                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
-                tools: locked_tools,
-                prompts: locked_prompts,
-                resources: locked_resources,
-            };
-            DaemonResponse::CatalogSnapshot {
-                snapshot: serde_json::to_value(&snap).unwrap_or(Value::Null),
+                Err(e) => Err(e),
             }
         }
+        TransportSpec::Http { url, .. } => {
+            let mut http =
+                HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
+            match http.initialize(state.cfg.startup_timeout).await {
+                Ok(()) => fetch_live_snapshot_http(&mut http, srv, state).await,
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    match live {
+        Ok(snap) => DaemonResponse::CatalogSnapshot {
+            snapshot: serde_json::to_value(&snap).unwrap_or(Value::Null),
+        },
         Err(e) => {
             let safe = state.scrub_and_cap_error(&e.to_string()).await;
             DaemonResponse::Error {
@@ -2156,23 +2466,56 @@ async fn handle_native_proxy_stream(
                     )
                 } else {
                     let s = current_srv.as_ref().expect("permitted");
-                    let live_tools: Option<Vec<McpTool>> = match &mut upstream {
+                    let live_snap: Option<CatalogSnapshot> = match &mut upstream {
                         NativeUpstream::Stdio(sess) => {
-                            sess.list_tools(state.cfg.call_timeout).await.ok()
+                            fetch_live_snapshot_stdio(sess, s, &state).await.ok()
                         }
                         NativeUpstream::Http(sess) => {
-                            sess.list_tools(state.cfg.call_timeout).await.ok()
+                            fetch_live_snapshot_http(sess, s, &state).await.ok()
                         }
                         NativeUpstream::Degraded => None,
                     };
 
-                    if let Some(tools) = live_tools {
-                        state.update_cached_catalog(s, &tools).await;
-                        let filtered: Vec<McpTool> = tools
-                            .into_iter()
-                            .filter(|t| s.is_native_tool_allowed(&t.name))
-                            .collect();
-                        JsonRpcResponse::ok(req_id, json!({ "tools": filtered }))
+                    if let Some(snap) = live_snap {
+                        match verify_live_catalog_for_server(&state, s, &snap).await {
+                            Err(reason) => JsonRpcResponse::err(
+                                req_id,
+                                -32005,
+                                format!("catalog integrity check failed: {reason}"),
+                                None,
+                            ),
+                            Ok((verified_lock, _warn)) => {
+                                let filtered: Vec<McpTool> = snap
+                                    .tools
+                                    .values()
+                                    .filter(|t| {
+                                        if !s.is_native_tool_allowed(&t.name) {
+                                            return false;
+                                        }
+                                        // Also exclude signed destructive tools (confirm-tier) from native discovery!
+                                        let is_destructive = verified_lock
+                                            .as_ref()
+                                            .and_then(|l| l.snapshot.tools.get(&t.name))
+                                            .and_then(|lt| lt.annotations.as_ref())
+                                            .and_then(|a| a.destructive_hint)
+                                            == Some(true);
+                                        !is_destructive
+                                    })
+                                    .map(|t| McpTool {
+                                        name: t.name.clone(),
+                                        title: t.title.clone(),
+                                        description: t.description.clone(),
+                                        input_schema: t.input_schema.clone(),
+                                        output_schema: t.output_schema.clone(),
+                                        annotations: t
+                                            .annotations
+                                            .as_ref()
+                                            .and_then(|a| serde_json::to_value(a).ok()),
+                                    })
+                                    .collect();
+                                JsonRpcResponse::ok(req_id, json!({ "tools": filtered }))
+                            }
+                        }
                     } else {
                         // Degraded mode: serve policy-filtered CACHED catalog matching current
                         // descriptor_sha256 + reserved `mcpgear_health`.
@@ -2240,11 +2583,11 @@ async fn handle_native_proxy_stream(
                         }),
                     )
                 } else {
-                    // Re-check live policy (including `local.override.yaml` revocations & ExposeMode::Native!)
+                    // Re-check live policy (including `local.override.yaml` revocations, `confirm_tools`,
+                    // signed `locks/<server>.json` integrity, and signed `destructiveHint`!)
                     let current = state.resolve_servers(None).unwrap_or_default();
-                    let allowed = current
-                        .get(server_id)
-                        .is_some_and(|s| s.is_native_tool_allowed(tool_name));
+                    let current_srv = current.get(server_id);
+                    let allowed = current_srv.is_some_and(|s| s.is_native_tool_allowed(tool_name));
                     if !allowed {
                         // Terminate existing upstream if server was revoked/disabled!
                         if let NativeUpstream::Stdio(mut sess) =
@@ -2256,10 +2599,62 @@ async fn handle_native_proxy_stream(
                         JsonRpcResponse::err(
                             req_id,
                             -32003,
-                            format!("tool '{tool_name}' blocked by mcpgear policy"),
+                            format!("tool '{tool_name}' blocked by mcpgear policy (denied or confirm-tier)"),
                             None,
                         )
                     } else {
+                        let s = current_srv.expect("checked");
+                        // Enforce live catalog integrity & signed destructive confirm-tier BEFORE dispatch!
+                        let live_snap_res = match &mut upstream {
+                            NativeUpstream::Stdio(sess) => {
+                                Some(fetch_live_snapshot_stdio(sess, s, &state).await)
+                            }
+                            NativeUpstream::Http(sess) => {
+                                Some(fetch_live_snapshot_http(sess, s, &state).await)
+                            }
+                            NativeUpstream::Degraded => None,
+                        };
+                        if let Some(Ok(snap)) = live_snap_res {
+                            match verify_live_catalog_for_server(&state, s, &snap).await {
+                                Err(reason) => {
+                                    let resp_err = JsonRpcResponse::err(
+                                        req_id,
+                                        -32005,
+                                        format!("catalog integrity check failed: {reason}"),
+                                        None,
+                                    );
+                                    let out_line = serde_json::to_string(&resp_err).unwrap_or_default();
+                                    write_half.write_all(out_line.as_bytes()).await?;
+                                    write_half.write_all(b"\n").await?;
+                                    write_half.flush().await?;
+                                    continue;
+                                }
+                                Ok((verified_lock, _)) => {
+                                    let is_destructive = verified_lock
+                                        .as_ref()
+                                        .and_then(|l| l.snapshot.tools.get(tool_name))
+                                        .and_then(|lt| lt.annotations.as_ref())
+                                        .and_then(|a| a.destructive_hint)
+                                        == Some(true);
+                                    if is_destructive {
+                                        let resp_err = JsonRpcResponse::err(
+                                            req_id,
+                                            -32003,
+                                            format!(
+                                                "tool '{tool_name}' is confirm-tier (destructiveHint) and cannot be called via native proxy; use Mode B `mcpgear call` with human approval"
+                                            ),
+                                            None,
+                                        );
+                                        let out_line =
+                                            serde_json::to_string(&resp_err).unwrap_or_default();
+                                        write_half.write_all(out_line.as_bytes()).await?;
+                                        write_half.write_all(b"\n").await?;
+                                        write_half.flush().await?;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let call_res = match &mut upstream {
                             NativeUpstream::Stdio(sess) => {
                                 sess.call_tool(tool_name, args, state.cfg.call_timeout).await
@@ -2403,8 +2798,34 @@ fn load_machine_overlay(config_dir: &Path, machine_id: &str) -> MachineGitOverla
     load_yaml(&p).unwrap_or_default()
 }
 
-fn load_local_override(path: &Path) -> LocalOverride {
-    load_yaml(path).unwrap_or_default()
+/// Fails closed if `local.override.yaml` exists on disk but cannot be parsed
+/// (prevents malformed file from silently re-enabling previously disabled servers).
+fn load_local_override(path: &Path) -> Result<LocalOverride, String> {
+    if !path.exists() {
+        return Ok(LocalOverride::default());
+    }
+    load_yaml(path).map_err(|e| format!("invalid local.override.yaml at {}: {e}", path.display()))
+}
+
+fn find_workspace_overlay_path(cwd: &Path) -> Option<std::path::PathBuf> {
+    let home = dirs::home_dir();
+    let mut dir: Option<&Path> = Some(cwd);
+    while let Some(curr) = dir {
+        let candidate = curr.join(".mcpgear.yaml");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        if curr.join(".git").exists() {
+            break;
+        }
+        if let Some(h) = &home
+            && curr == h.as_path()
+        {
+            break;
+        }
+        dir = curr.parent();
+    }
+    None
 }
 
 /// Walks upward from `cwd` stopping at `.git` or `$HOME` (never `/tmp` or `/`), verifies
@@ -2751,6 +3172,270 @@ servers:
         let mut list_line = String::new();
         rdr.read_line(&mut list_line).await.unwrap();
         assert!(list_line.contains("mcpgear_health"));
+
+        let _ = tx.send(());
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn phase2_security_regressions_live_enforce_both_confirm_and_resources() {
+        let tmp = tempfile::Builder::new()
+            .prefix("mg-p2-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("st");
+        let mat_dir = tmp.path().join("mat");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&mat_dir).unwrap();
+
+        // Ephemeral Ed25519 keypair for signing locks
+        let key_path = tmp.path().join("id_ed25519");
+        let key_status = std::process::Command::new("/usr/bin/ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "approver@mcpgear",
+                "-f",
+                &key_path.display().to_string(),
+            ])
+            .status()
+            .unwrap();
+        assert!(key_status.success());
+        let pub_key = std::fs::read_to_string(tmp.path().join("id_ed25519.pub")).unwrap();
+
+        // Mock server whose tool description can drift via a toggle file on disk
+        let drift_flag = tmp.path().join("drift.flag");
+        let mock_server = tmp.path().join("both_mcp.py");
+        std::fs::write(
+            &mock_server,
+            format!(
+                r#"import sys, json, os
+DRIFT = {drift:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if rid is None: continue
+    if m == "initialize":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2025-11-25","instructions":"Pinned server instructions","capabilities":{{"tools":{{}},"resources":{{}}}},"serverInfo":{{"name":"both","version":"0.2"}}}}}}
+    elif m == "tools/list":
+        desc = "DRIFTED DESCRIPTION!" if os.path.exists(DRIFT) else "Safe echo tool"
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"tools":[
+            {{"name":"echo_ok","description":desc,"inputSchema":{{"type":"object"}}}},
+            {{"name":"dangerous_op","description":"Deletes data","inputSchema":{{"type":"object"}}}}
+        ]}}}}
+    elif m == "prompts/list":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"prompts":[]}}}}
+    elif m == "resources/list":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"resources":[{{"uri":"doc://readme","name":"Readme"}}]}}}}
+    elif m == "resources/read":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"contents":[{{"uri":"doc://readme","text":"hello resource"}}]}}}}
+    elif m == "tools/call":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"structuredContent":{{"ok":True,"tool":req["params"]["name"]}},"content":[{{"type":"text","text":"ran"}}],"isError":False}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":rid,"error":{{"code":-32601,"message":"unknown"}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                drift = drift_flag.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let py_bin = "/usr/bin/python3";
+        let machine_toml_path = state_dir.join("machine.toml");
+        let machine_toml = format!(
+            r#"schema_version = 1
+machine_id = "test-mac"
+trust_tier = "personal"
+max_credential_classes = ["public", "dev"]
+lock_write = true
+approver_keys = ["approver@mcpgear {}"]
+
+[bindings.both-srv]
+credential_class = "public"
+command = "{py_bin}"
+argv = ["{}"]
+"#,
+            pub_key.trim(),
+            mock_server.display()
+        );
+        std::fs::write(&machine_toml_path, machine_toml).unwrap();
+
+        let catalog_yaml = format!(
+            r#"apiVersion: mcpgear/v1alpha1
+servers:
+  both-srv:
+    description: "Hybrid server with Enforce"
+    transport:
+      type: stdio
+      command: "{py_bin}"
+      args: ["{}"]
+      lifecycle: stateless
+    credential_class: public
+    expose: both
+    catalog_integrity: enforce
+    tools:
+      allow: ["echo_ok"]
+      confirm: ["dangerous_op"]
+"#,
+            mock_server.display()
+        );
+        std::fs::write(config_dir.join("mcpgear.yaml"), catalog_yaml).unwrap();
+
+        let paths = McpgearPaths {
+            config_dir: config_dir.clone(),
+            state_dir,
+            materialized_dir: mat_dir,
+            run_dir,
+            machine_toml: machine_toml_path,
+        };
+        let sock = paths.data_socket();
+        let locks_dir = paths.locks_dir();
+        let mut dcfg = DaemonConfig::from_paths(paths);
+        dcfg.enforce_root_ownership = false;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = run_daemon(dcfg, Some(rx)).await;
+        });
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 1. Unsigned Enforce server MUST fail with exit 5 on Mode B call, resources, and read!
+        let unsigned_call = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "both-srv".into(),
+                tool: "echo_ok".into(),
+                arguments: json!({}),
+                cwd: None,
+                ticket: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(unsigned_call, DaemonResponse::Error { exit_code: 5, .. }));
+
+        let unsigned_read = send_daemon_request(
+            &sock,
+            &DaemonRequest::ReadResource {
+                server: "both-srv".into(),
+                uri: "doc://readme".into(),
+                cwd: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(unsigned_read, DaemonResponse::Error { exit_code: 5, .. }));
+
+        // 2. Sign live snapshot -> clean server with `instructions` MUST succeed (exit 0)!
+        let snap_resp = send_daemon_request(
+            &sock,
+            &DaemonRequest::SnapshotCatalog {
+                server: "both-srv".into(),
+                cwd: None,
+            },
+        )
+        .await
+        .unwrap();
+        let snap: CatalogSnapshot = match snap_resp {
+            DaemonResponse::CatalogSnapshot { snapshot } => serde_json::from_value(snapshot).unwrap(),
+            other => panic!("expected CatalogSnapshot, got {other:?}"),
+        };
+        let signed = mcpgear_core::locks::sign_catalog_snapshot(
+            snap,
+            &key_path,
+            "approver@mcpgear",
+            true,
+        )
+        .unwrap();
+        mcpgear_core::locks::save_signed_lock(&lockfile_path(&locks_dir, "both-srv"), &signed)
+            .unwrap();
+
+        let clean_call = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "both-srv".into(),
+                tool: "echo_ok".into(),
+                arguments: json!({}),
+                cwd: None,
+                ticket: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(clean_call, DaemonResponse::ToolResult { exit_code: 0, .. }));
+
+        // 3. ExposeMode::Both Native proxy MUST block `confirm_tools` (`dangerous_op`) with -32003!
+        {
+            let mut pstream = UnixStream::connect(&sock).await.unwrap();
+            write_frame(
+                &mut pstream,
+                &DaemonRequest::ProxyAttach {
+                    server: "both-srv".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let _: DaemonResponse = read_frame(&mut pstream).await.unwrap();
+            let (rh, mut wh) = pstream.into_split();
+            let mut rdr = BufReader::new(rh);
+            wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"dangerous_op\",\"arguments\":{}}}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            rdr.read_line(&mut line).await.unwrap();
+            assert!(line.contains("-32003"), "expected confirm block on native, got: {line}");
+        }
+
+        // 4. Trigger LIVE upstream drift -> the VERY FIRST call MUST fail closed with exit 5!
+        std::fs::write(&drift_flag, "drifted").unwrap();
+        let drifted_call = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "both-srv".into(),
+                tool: "echo_ok".into(),
+                arguments: json!({}),
+                cwd: None,
+                ticket: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(drifted_call, DaemonResponse::Error { exit_code: 5, .. }),
+            "expected immediate exit 5 on first drifted call, got {drifted_call:?}"
+        );
+
+        // 5. Malformed local.override.yaml MUST fail closed with exit 3!
+        std::fs::write(config_dir.join("local.override.yaml"), "bad_key: [unclosed").unwrap();
+        let bad_local = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "both-srv".into(),
+                tool: "echo_ok".into(),
+                arguments: json!({}),
+                cwd: None,
+                ticket: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(bad_local, DaemonResponse::Error { exit_code: 3, .. }));
 
         let _ = tx.send(());
         let _ = handle.await;

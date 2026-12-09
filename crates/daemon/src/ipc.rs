@@ -161,6 +161,29 @@ pub fn verify_peer_uid(stream: &UnixStream) -> std::io::Result<Option<i32>> {
     Ok(cred.pid())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum IpcError {
+    #[error("failed to connect to mcpgeard socket: {0}")]
+    ConnectFailed(std::io::Error),
+    #[error("IPC transport error after connecting (execution outcome unknown): {0}")]
+    PostConnect(std::io::Error),
+}
+
+pub async fn send_daemon_request_checked(
+    socket_path: &Path,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse, IpcError> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(IpcError::ConnectFailed)?;
+    write_frame(&mut stream, req)
+        .await
+        .map_err(IpcError::PostConnect)?;
+    read_frame(&mut stream)
+        .await
+        .map_err(IpcError::PostConnect)
+}
+
 pub async fn send_daemon_request(
     socket_path: &Path,
     req: &DaemonRequest,

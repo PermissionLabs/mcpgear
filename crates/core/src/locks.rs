@@ -298,12 +298,25 @@ pub fn is_valid_principal(p: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
 }
 
-fn resolve_ssh_keygen() -> &'static str {
-    if Path::new(SSH_KEYGEN_BIN).exists() {
-        SSH_KEYGEN_BIN
-    } else {
-        "ssh-keygen"
+fn resolve_ssh_keygen() -> Result<&'static str, LockError> {
+    for candidate in [SSH_KEYGEN_BIN, "/bin/ssh-keygen", "/usr/local/bin/ssh-keygen"] {
+        if Path::new(candidate).exists() {
+            return Ok(candidate);
+        }
     }
+    Err(LockError::SigningFailed(
+        "absolute ssh-keygen binary not found at /usr/bin/ssh-keygen (refusing PATH lookup)"
+            .into(),
+    ))
+}
+
+fn lock_signing_payload(server_id: &str, digest: &str, signed_at: &DateTime<Utc>) -> String {
+    format!(
+        "mcpgear-lock-v1:{}:{}:{}\n",
+        server_id,
+        digest,
+        signed_at.to_rfc3339()
+    )
 }
 
 /// Signs a `CatalogSnapshot` with an SSH private key using `ssh-keygen -Y sign`.
@@ -320,8 +333,10 @@ pub fn sign_catalog_snapshot(
         return Err(LockError::InvalidPrincipal(signer_principal.to_string()));
     }
 
+    let ssh_keygen = resolve_ssh_keygen()?;
     let digest = snapshot.canonical_digest_sha256();
-    let payload = format!("mcpgear-lock-v1:{}:{}\n", snapshot.server_id, digest);
+    let signed_at = Utc::now();
+    let payload = lock_signing_payload(&snapshot.server_id, &digest, &signed_at);
 
     let tmp = tempfile::Builder::new().prefix("mg-sign-").tempdir()?;
     #[cfg(unix)]
@@ -332,7 +347,7 @@ pub fn sign_catalog_snapshot(
     let payload_path = tmp.path().join("payload");
     std::fs::write(&payload_path, payload.as_bytes())?;
 
-    let output = Command::new(resolve_ssh_keygen())
+    let output = Command::new(ssh_keygen)
         .args([
             "-Y",
             "sign",
@@ -356,14 +371,14 @@ pub fn sign_catalog_snapshot(
     Ok(SignedCatalogLock {
         snapshot,
         canonical_digest_sha256: digest,
-        signed_at: Utc::now(),
+        signed_at,
         signer_principal: signer_principal.to_string(),
         ssh_signature,
     })
 }
 
 /// Verifies a `SignedCatalogLock`'s internal canonical digest AND its SSH signature
-/// against `machine.toml`'s `approver_keys`.
+/// (covering `server_id`, `canonical_digest_sha256`, and `signed_at`) against `approver_keys`.
 pub fn verify_signed_lock(
     lock: &SignedCatalogLock,
     approver_keys: &[String],
@@ -383,9 +398,11 @@ pub fn verify_signed_lock(
         });
     }
 
-    let payload = format!(
-        "mcpgear-lock-v1:{}:{}\n",
-        lock.snapshot.server_id, lock.canonical_digest_sha256
+    let ssh_keygen = resolve_ssh_keygen()?;
+    let payload = lock_signing_payload(
+        &lock.snapshot.server_id,
+        &lock.canonical_digest_sha256,
+        &lock.signed_at,
     );
 
     let tmp = tempfile::Builder::new().prefix("mg-verify-").tempdir()?;
@@ -426,7 +443,7 @@ pub fn verify_signed_lock(
     let sig_path = tmp.path().join("payload.sig");
     std::fs::write(&sig_path, lock.ssh_signature.as_bytes())?;
 
-    let mut child = Command::new(resolve_ssh_keygen())
+    let mut child = Command::new(ssh_keygen)
         .args([
             "-Y",
             "verify",
@@ -641,7 +658,7 @@ mod tests {
     fn ssh_sign_verify_and_tamper_detection_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
         let key_path = tmp.path().join("id_ed25519");
-        let status = Command::new(resolve_ssh_keygen())
+        let status = Command::new(resolve_ssh_keygen().unwrap())
             .args([
                 "-q",
                 "-t",

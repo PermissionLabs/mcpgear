@@ -12,6 +12,7 @@ pub mod pool;
 pub mod server;
 
 pub use ipc::{
-    ControlRequest, DaemonRequest, DaemonResponse, send_control_request, send_daemon_request,
+    ControlRequest, DaemonRequest, DaemonResponse, IpcError, send_control_request,
+    send_daemon_request, send_daemon_request_checked,
 };
 pub use server::{DaemonConfig, run_daemon};

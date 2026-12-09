@@ -92,19 +92,28 @@ impl ConfirmTicketStore {
         self.tickets.get(ticket_id).cloned()
     }
 
-    pub fn mark_approved(&mut self, ticket_id: &str, method: String) -> Option<ConfirmTicket> {
+    pub fn mark_approved(
+        &mut self,
+        ticket_id: &str,
+        method: String,
+    ) -> Result<ConfirmTicket, String> {
         self.prune_expired();
-        let t = self.tickets.get_mut(ticket_id)?;
+        let Some(t) = self.tickets.get_mut(ticket_id) else {
+            return Err(format!(
+                "ticket '{ticket_id}' expired or was already consumed before approval committed"
+            ));
+        };
         t.approved = true;
         t.approval_method = Some(method);
-        Some(t.clone())
+        Ok(t.clone())
     }
 
-    /// Atomically verifies exact binding `(server, tool, canonical_args_sha256, policy_generation)`
+    /// Atomically verifies exact binding `(operation, server, tool, canonical_args_sha256, policy_generation)`
     /// and consumes the single-use ticket.
     pub fn verify_and_consume(
         &mut self,
         ticket_id: &str,
+        operation: &str,
         server: &str,
         tool: &str,
         args: &Value,
@@ -120,12 +129,13 @@ impl ConfirmTicketStore {
             ));
         }
         let args_sha = hash_canonical_args(args);
-        if t.server != server
+        if t.operation != operation
+            || t.server != server
             || t.tool != tool
             || t.canonical_args_sha256 != args_sha
             || t.policy_generation != policy_generation
         {
-            return Err("ticket binding mismatch (server, tool, arguments, or policy changed)".into());
+            return Err("ticket binding mismatch (operation, server, tool, arguments, or policy changed)".into());
         }
         Ok(self.tickets.remove(ticket_id).expect("checked present"))
     }
@@ -145,38 +155,45 @@ mod tests {
         // Unapproved ticket fails
         assert!(
             store
-                .verify_and_consume(&t.ticket_id, "sentry-dev", "delete_issue", &args, "gen1")
+                .verify_and_consume(&t.ticket_id, "call", "sentry-dev", "delete_issue", &args, "gen1")
                 .is_err()
         );
 
         store.mark_approved(&t.ticket_id, "test_mock".into()).unwrap();
 
+        // Wrong operation fails
+        assert!(
+            store
+                .verify_and_consume(&t.ticket_id, "read", "sentry-dev", "delete_issue", &args, "gen1")
+                .is_err()
+        );
+
         // Tampered args fail
         let bad_args = json!({"id": "ENG-2", "force": true});
         assert!(
             store
-                .verify_and_consume(&t.ticket_id, "sentry-dev", "delete_issue", &bad_args, "gen1")
+                .verify_and_consume(&t.ticket_id, "call", "sentry-dev", "delete_issue", &bad_args, "gen1")
                 .is_err()
         );
 
         // Changed policy generation fails
         assert!(
             store
-                .verify_and_consume(&t.ticket_id, "sentry-dev", "delete_issue", &args, "gen2")
+                .verify_and_consume(&t.ticket_id, "call", "sentry-dev", "delete_issue", &args, "gen2")
                 .is_err()
         );
 
         // Exact match succeeds once
         assert!(
             store
-                .verify_and_consume(&t.ticket_id, "sentry-dev", "delete_issue", &args, "gen1")
+                .verify_and_consume(&t.ticket_id, "call", "sentry-dev", "delete_issue", &args, "gen1")
                 .is_ok()
         );
 
         // Replay fails (single-use)
         assert!(
             store
-                .verify_and_consume(&t.ticket_id, "sentry-dev", "delete_issue", &args, "gen1")
+                .verify_and_consume(&t.ticket_id, "call", "sentry-dev", "delete_issue", &args, "gen1")
                 .is_err()
         );
     }

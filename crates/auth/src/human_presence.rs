@@ -1,12 +1,17 @@
 //! OS human-presence verification for `confirm`-tier tools and human-gated
 //! control operations (`v0.2`).
 //!
-//! Security invariant: NEVER rely on TTY presence or Unix socket separation alone.
+//! Security invariants:
+//! - NEVER rely on TTY presence or Unix socket separation alone.
 //! - On headless / CI hosts (`machine.headless == true` or `DevHeadless | Ci`):
 //!   interactive human presence is unavailable and ALWAYS degrades to `Denied`.
-//! - On macOS desktop: invokes native OS SecurityAgent (`security authorize -u`)
-//!   which triggers Touch ID / system password outside the agent's PTY.
-//! - On Linux desktop: invokes `pkcheck` (polkit) if present, else fails closed.
+//! - On macOS desktop: invokes native `LocalAuthentication` (`LAContext`) via
+//!   `/usr/bin/osascript -l JavaScript` with `touchIDAuthenticationAllowableReuseDuration = 0`
+//!   (forcing fresh biometric/password authentication) and an operation-specific
+//!   `localizedReason` showing the exact operation, server, summary, and `args_sha256`
+//!   (passed via environment variable to prevent any script injection).
+//! - On Linux desktop: invokes `/usr/bin/pkcheck` with dedicated action
+//!   `dev.mcpgear.human-presence` and explicit `--detail` fields (never generic `policykit.exec`).
 
 use mcpgear_core::config::{MachineConfig, TrustTier};
 use std::path::Path;
@@ -25,6 +30,16 @@ pub struct PresencePrompt {
     pub server: String,
     pub summary: String,
     pub args_sha256: String,
+}
+
+impl PresencePrompt {
+    pub fn format_reason(&self) -> String {
+        let short_hash: String = self.args_sha256.chars().take(16).collect();
+        format!(
+            "mcpgear approve {} on '{}' — {} (digest: {})",
+            self.operation, self.server, self.summary, short_hash
+        )
+    }
 }
 
 /// Concrete OS human-presence gate.
@@ -108,42 +123,68 @@ async fn verify_macos(prompt: &PresencePrompt) -> PresenceOutcome {
         };
     }
 
-    // Use macOS SecurityAgent (`/usr/bin/security authorize -u`) for real OS-backed
-    // authentication (system password / Touch ID) that a same-UID PTY cannot spoof.
-    let security_bin = "/usr/bin/security";
-    if !Path::new(security_bin).exists() {
+    let osascript_bin = "/usr/bin/osascript";
+    if !Path::new(osascript_bin).exists() {
         return PresenceOutcome::Denied {
-            reason: "macOS /usr/bin/security binary unavailable".into(),
+            reason: "macOS /usr/bin/osascript unavailable for LocalAuthentication".into(),
         };
     }
 
-    let _summary = format!(
-        "mcpgear {}: {} ({})",
-        prompt.operation, prompt.server, prompt.args_sha256
-    );
-    let mut cmd = Command::new(security_bin);
-    cmd.args(["authorize", "-u", "system.login.console"])
+    // Native macOS LocalAuthentication (`LAContext`) via JXA:
+    // - `touchIDAuthenticationAllowableReuseDuration = 0` forces FRESH auth every time!
+    // - Displays exact operation-specific `localizedReason` read from env (no string interpolation).
+    const JXA_LOCAL_AUTH: &str = r#"
+ObjC.import('Foundation');
+ObjC.import('LocalAuthentication');
+ObjC.import('stdlib');
+
+var reason = $.NSProcessInfo.processInfo.environment.objectForKey('MCPGEAR_AUTH_REASON');
+if (!reason || reason.isNil()) { $.exit(2); }
+
+var ctx = $.LAContext.alloc.init;
+ctx.touchIDAuthenticationAllowableReuseDuration = 0;
+
+var policy = 2; // LAPolicyDeviceOwnerAuthentication (Touch ID / system password)
+var canErr = Ref();
+if (!ctx.canEvaluatePolicyError(policy, canErr)) {
+    $.exit(3);
+}
+
+var sem = $.dispatch_semaphore_create(0);
+var approved = false;
+ctx.evaluatePolicyLocalizedReasonReply(policy, reason, function(success, err) {
+    approved = Boolean(success);
+    $.dispatch_semaphore_signal(sem);
+});
+$.dispatch_semaphore_wait(sem, $.dispatch_time(0, 60 * 1000000000));
+$.exit(approved ? 0 : 1);
+"#;
+
+    let reason = prompt.format_reason();
+    let mut cmd = Command::new(osascript_bin);
+    cmd.args(["-l", "JavaScript", "-e", JXA_LOCAL_AUTH])
+        .env("MCPGEAR_AUTH_REASON", reason)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    match tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(65), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => PresenceOutcome::Approved {
-            method: "macos_security_agent".into(),
+            method: "macos_local_authentication".into(),
         },
         Ok(Ok(out)) => PresenceOutcome::Denied {
             reason: format!(
-                "OS authentication failed (exit {:?}): {}",
+                "macOS LocalAuthentication rejected (exit {:?}): {}",
                 out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         },
         Ok(Err(e)) => PresenceOutcome::Denied {
-            reason: format!("failed to launch macOS security dialog: {e}"),
+            reason: format!("failed to invoke LocalAuthentication: {e}"),
         },
         Err(_) => PresenceOutcome::Denied {
-            reason: "OS human-presence prompt timed out".into(),
+            reason: "macOS LocalAuthentication prompt timed out".into(),
         },
     }
 }
@@ -160,23 +201,34 @@ async fn verify_linux(prompt: &PresencePrompt) -> PresenceOutcome {
     let mut cmd = Command::new(pkcheck);
     cmd.args([
         "--action-id",
-        "org.freedesktop.policykit.exec",
+        "dev.mcpgear.human-presence",
         "--process",
         &pid,
         "--allow-user-interaction",
+        "--detail",
+        "operation",
+        &prompt.operation,
+        "--detail",
+        "server",
+        &prompt.server,
+        "--detail",
+        "summary",
+        &prompt.summary,
+        "--detail",
+        "args_sha256",
+        &prompt.args_sha256,
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
 
-    let _ = prompt;
     match tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => PresenceOutcome::Approved {
-            method: "linux_polkit".into(),
+            method: "linux_polkit_mcpgear".into(),
         },
         Ok(Ok(_)) => PresenceOutcome::Denied {
-            reason: "polkit human-presence check denied".into(),
+            reason: "polkit dev.mcpgear.human-presence check denied".into(),
         },
         Ok(Err(e)) => PresenceOutcome::Denied {
             reason: format!("failed to invoke pkcheck: {e}"),
@@ -210,14 +262,16 @@ mod tests {
         };
         let gate = HumanPresenceGate::from_machine(&machine);
         assert!(gate.is_headless_denied());
-        let res = gate
-            .verify(&PresencePrompt {
-                operation: "call".into(),
-                server: "sentry-dev".into(),
-                summary: "delete_issue".into(),
-                args_sha256: "abc".into(),
-            })
-            .await;
+        let prompt = PresencePrompt {
+            operation: "call".into(),
+            server: "sentry-dev".into(),
+            summary: "delete_issue".into(),
+            args_sha256: "abcdef0123456789".into(),
+        };
+        assert!(prompt.format_reason().contains("sentry-dev"));
+        assert!(prompt.format_reason().contains("delete_issue"));
+        assert!(prompt.format_reason().contains("abcdef0123456789"));
+        let res = gate.verify(&prompt).await;
         assert!(matches!(res, PresenceOutcome::Denied { .. }));
     }
 }

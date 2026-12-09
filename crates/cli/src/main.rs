@@ -9,7 +9,7 @@ use mcpgear_agent_adapters::hooks::{
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
     HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome, PresencePrompt,
-    compute_family_id, run_oauth_login,
+    compute_family_id, compute_identity_digest, run_oauth_login,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -27,8 +27,8 @@ use mcpgear_core::shaping::{
 };
 use mcpgear_daemon::ipc::{read_frame, write_frame};
 use mcpgear_daemon::{
-    ControlRequest, DaemonConfig, DaemonRequest, DaemonResponse, run_daemon, send_control_request,
-    send_daemon_request,
+    ControlRequest, DaemonConfig, DaemonRequest, DaemonResponse, IpcError, run_daemon,
+    send_control_request, send_daemon_request, send_daemon_request_checked,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -377,7 +377,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             dry_run,
             force_ids,
             json: as_json,
-        } => cmd_sync(&paths, dry_run, force_ids, as_json),
+        } => cmd_sync(&paths, dry_run, force_ids, as_json).await,
         Commands::Adopt { server, agent } => cmd_adopt(&paths, &server, agent.into()),
         Commands::Status { json: as_json } => cmd_status(&paths, as_json).await,
         Commands::Brief {
@@ -445,7 +445,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 write_hook,
             } => cmd_permissions_export(&paths, for_agent.into(), write_hook.as_deref()),
         },
-        Commands::Profile { action } => cmd_profile(&paths, action),
+        Commands::Profile { action } => cmd_profile(&paths, action).await,
         Commands::Trust { repo_path } => cmd_trust(&paths, &repo_path).await,
         Commands::Rollback { dry_run } => cmd_rollback(&paths, dry_run, false),
         Commands::Uninstall { dry_run } => cmd_rollback(&paths, dry_run, true),
@@ -655,7 +655,7 @@ async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_sync(
+async fn cmd_sync(
     paths: &McpgearPaths,
     dry_run: bool,
     force_ids: Vec<String>,
@@ -663,6 +663,21 @@ fn cmd_sync(
 ) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    if !dry_run && !force_ids.is_empty() {
+        let gate = HumanPresenceGate::from_machine(&machine);
+        let outcome = gate
+            .verify(&PresencePrompt {
+                operation: "sync.force".into(),
+                server: force_ids.join(","),
+                summary: format!("force 3-way merge overwrite for {:?}", force_ids),
+                args_sha256: force_ids.join(","),
+            })
+            .await;
+        if let PresenceOutcome::Denied { reason } = outcome {
+            eprintln!("OS human presence denied `sync --force`: {reason}");
+            return Ok(ExitCode::from(3));
+        }
+    }
     let catalog = paths.load_catalog()?;
     let profiles = load_profiles_map(&paths.config_dir);
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
@@ -880,14 +895,22 @@ async fn cmd_brief(
 async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
+    let profiles = load_profiles_map(&paths.config_dir);
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
 
     if enable {
-        let cc = catalog
-            .servers
+        // Compute EFFECTIVE credential class (incorporating machine.toml [bindings] & overlays,
+        // NOT raw Git catalog!) so a `public` Git entry bound as `dev` NEVER skips OS human presence!
+        let mut probe_ov = local_ov.clone();
+        probe_ov.disabled.remove(server);
+        let resolved =
+            resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &probe_ov, None)?;
+        let effective_cc = resolved
             .get(server)
-            .and_then(|s| s.credential_class)
-            .unwrap_or(catalog.defaults.credential_class);
-        if cc != CredentialClass::Public {
+            .map(|s| s.credential_class)
+            .unwrap_or(CredentialClass::Personal);
+        if effective_cc != CredentialClass::Public {
             // Non-public server enable MUST go through control.sock + OS human presence!
             let ctrl = paths.control_socket();
             match send_control_request(
@@ -914,7 +937,7 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
                 }
                 Err(e) => {
                     eprintln!(
-                        "Cannot reach mcpgeard control socket at {} ({e}). Enabling non-public server '{server}' requires a running daemon with OS human presence.",
+                        "Cannot reach mcpgeard control socket at {} ({e}). Enabling non-public server '{server}' ({effective_cc:?}) requires a running daemon with OS human presence.",
                         ctrl.display()
                     );
                     return Ok(ExitCode::from(3));
@@ -927,7 +950,6 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
         }
     }
 
-    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
     if enable {
         local_ov.disabled.remove(server);
         local_ov.enabled.insert(server.to_string());
@@ -955,15 +977,57 @@ fn parse_scalar_value(raw: &str) -> Value {
         Value::Bool(false)
     } else if raw == "null" {
         Value::Null
-    } else if let Ok(i) = raw.parse::<i64>() {
-        Value::Number(i.into())
-    } else if let Ok(f) = raw.parse::<f64>()
-        && let Some(n) = serde_json::Number::from_f64(f)
-    {
-        Value::Number(n)
+    } else if !raw.starts_with('0') || raw == "0" {
+        // Avoid stripping leading zeros (e.g. "0012") or rounding >i64 integers via f64!
+        if let Ok(i) = raw.parse::<i64>() {
+            Value::Number(i.into())
+        } else if (raw.contains('.') || raw.contains('e') || raw.contains('E'))
+            && let Ok(f) = raw.parse::<f64>()
+            && let Some(n) = serde_json::Number::from_f64(f)
+        {
+            Value::Number(n)
+        } else {
+            Value::String(raw.to_string())
+        }
     } else {
         Value::String(raw.to_string())
     }
+}
+
+fn emit_call_error(
+    envelope: bool,
+    exit_code: i32,
+    server: &str,
+    tool: &str,
+    outcome: ExecutionOutcome,
+    message: String,
+    hint: Option<String>,
+) -> ExitCode {
+    if envelope {
+        let env = CallEnvelope {
+            schema_version: CALL_ENVELOPE_SCHEMA.into(),
+            ok: false,
+            exit_code,
+            server: server.into(),
+            tool: tool.into(),
+            execution_outcome: outcome,
+            truncated: false,
+            original_bytes: None,
+            spill_path: None,
+            data: None,
+            text: None,
+            blobs: Vec::new(),
+            error: Some(message),
+            hint,
+        };
+        println!("{}", serde_json::to_string(&env).unwrap_or_default());
+    } else {
+        eprintln!("{message}");
+        if let Some(h) = hint {
+            eprintln!("Hint: {h}");
+        }
+    }
+    ExitCode::from(exit_code as u8)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -982,37 +1046,113 @@ async fn cmd_call(
     ticket: Option<String>,
 ) -> Result<ExitCode> {
     if json_arg.is_some() && use_stdin {
-        eprintln!("Invalid arguments (exit 2, no dispatch): --json and --stdin are mutually exclusive");
-        return Ok(ExitCode::from(2));
+        return Ok(emit_call_error(
+            envelope,
+            2,
+            server,
+            tool,
+            ExecutionOutcome::NotExecuted,
+            "Invalid arguments (exit 2, no dispatch): --json and --stdin are mutually exclusive"
+                .into(),
+            None,
+        ));
     }
     if !scalar_args.is_empty() && (json_arg.is_some() || use_stdin) {
-        eprintln!("Invalid arguments (exit 2, no dispatch): --arg cannot be combined with --json or --stdin");
-        return Ok(ExitCode::from(2));
+        return Ok(emit_call_error(
+            envelope,
+            2,
+            server,
+            tool,
+            ExecutionOutcome::NotExecuted,
+            "Invalid arguments (exit 2, no dispatch): --arg cannot be combined with --json or --stdin"
+                .into(),
+            None,
+        ));
     }
     if let Some(mb) = max_bytes
         && mb < mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
     {
-        eprintln!(
-            "Invalid arguments (exit 2, no dispatch): --max-bytes must be at least {} bytes (got {mb})",
-            mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
-        );
-        return Ok(ExitCode::from(2));
+        return Ok(emit_call_error(
+            envelope,
+            2,
+            server,
+            tool,
+            ExecutionOutcome::NotExecuted,
+            format!(
+                "Invalid arguments (exit 2, no dispatch): --max-bytes must be at least {} bytes (got {mb})",
+                mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
+            ),
+            None,
+        ));
     }
 
     let arguments: Value = if !scalar_args.is_empty() {
         let mut map = serde_json::Map::new();
         for kv in scalar_args {
             let Some((k, v)) = kv.split_once('=') else {
-                eprintln!("Invalid --arg '{kv}' (exit 2, no dispatch): expected key=value");
-                return Ok(ExitCode::from(2));
+                return Ok(emit_call_error(
+                    envelope,
+                    2,
+                    server,
+                    tool,
+                    ExecutionOutcome::NotExecuted,
+                    format!("Invalid --arg '{kv}' (exit 2, no dispatch): expected key=value"),
+                    None,
+                ));
             };
+            if k.is_empty() {
+                return Ok(emit_call_error(
+                    envelope,
+                    2,
+                    server,
+                    tool,
+                    ExecutionOutcome::NotExecuted,
+                    "Invalid --arg (exit 2, no dispatch): argument key cannot be empty".into(),
+                    None,
+                ));
+            }
+            if map.contains_key(k) {
+                return Ok(emit_call_error(
+                    envelope,
+                    2,
+                    server,
+                    tool,
+                    ExecutionOutcome::NotExecuted,
+                    format!("Duplicate --arg key '{k}' (exit 2, no dispatch)"),
+                    None,
+                ));
+            }
             map.insert(k.to_string(), parse_scalar_value(v));
         }
         Value::Object(map)
     } else {
         let raw_args = if use_stdin {
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
+            let mut bytes = Vec::new();
+            if let Err(e) = std::io::stdin().read_to_end(&mut bytes) {
+                return Ok(emit_call_error(
+                    envelope,
+                    2,
+                    server,
+                    tool,
+                    ExecutionOutcome::NotExecuted,
+                    format!("Failed to read --stdin (exit 2, no dispatch): {e}"),
+                    None,
+                ));
+            }
+            let buf = match String::from_utf8(bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(emit_call_error(
+                        envelope,
+                        2,
+                        server,
+                        tool,
+                        ExecutionOutcome::NotExecuted,
+                        format!("Invalid UTF-8 on --stdin (exit 2, no dispatch): {e}"),
+                        None,
+                    ));
+                }
+            };
             if buf.trim().is_empty() {
                 "{}".to_string()
             } else {
@@ -1027,8 +1167,15 @@ async fn cmd_call(
         match serde_json::from_str(&raw_args) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("Invalid JSON arguments (exit 2, no dispatch): {e}");
-                return Ok(ExitCode::from(2));
+                return Ok(emit_call_error(
+                    envelope,
+                    2,
+                    server,
+                    tool,
+                    ExecutionOutcome::NotExecuted,
+                    format!("Invalid JSON arguments (exit 2, no dispatch): {e}"),
+                    None,
+                ));
             }
         }
     };
@@ -1037,7 +1184,7 @@ async fn cmd_call(
         .ok()
         .map(|p| p.display().to_string());
     let sock = paths.data_socket();
-    let resp = match send_daemon_request(
+    let resp = match send_daemon_request_checked(
         &sock,
         &DaemonRequest::CallTool {
             server: server.to_string(),
@@ -1050,32 +1197,29 @@ async fn cmd_call(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            if envelope {
-                let env = CallEnvelope {
-                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
-                    ok: false,
-                    exit_code: 6,
-                    server: server.into(),
-                    tool: tool.into(),
-                    execution_outcome: ExecutionOutcome::NotExecuted,
-                    truncated: false,
-                    original_bytes: None,
-                    spill_path: None,
-                    data: None,
-                    text: None,
-                    blobs: Vec::new(),
-                    error: Some(format!("Cannot reach mcpgeard at {}: {e}", sock.display())),
-                    hint: Some("Start daemon with `mcpgear daemon start`.".into()),
-                };
-                println!("{}", serde_json::to_string(&env).unwrap_or_default());
-            } else {
-                eprintln!(
-                    "Cannot reach mcpgeard at {} ({e}). Start with `mcpgear daemon start`.",
-                    sock.display()
-                );
-            }
-            return Ok(ExitCode::from(6));
+        Err(IpcError::ConnectFailed(e)) => {
+            return Ok(emit_call_error(
+                envelope,
+                6,
+                server,
+                tool,
+                ExecutionOutcome::NotExecuted,
+                format!("Cannot reach mcpgeard at {}: {e}", sock.display()),
+                Some("Start daemon with `mcpgear daemon start`.".into()),
+            ));
+        }
+        Err(IpcError::PostConnect(e)) => {
+            return Ok(emit_call_error(
+                envelope,
+                6,
+                server,
+                tool,
+                ExecutionOutcome::Unknown,
+                format!(
+                    "IPC error after sending request to mcpgeard (execution outcome unknown — do not blindly replay writes): {e}"
+                ),
+                None,
+            ));
         }
     };
 
@@ -1124,10 +1268,19 @@ async fn cmd_call(
                     error: None,
                     hint: stderr_hint,
                 };
-                match shape_envelope(env, &shape_opts) {
+                match shape_envelope(env.clone(), &shape_opts) {
                     Ok(out) => println!("{out}"),
                     Err(e) => {
+                        // ALWAYS emit valid versioned JSON envelope even if spill I/O fails!
                         eprintln!("Warning: envelope shaping failed after execution ({e})");
+                        let fallback = CallEnvelope {
+                            truncated: true,
+                            data: None,
+                            text: None,
+                            error: Some(format!("shaping/spill failed after execution: {e}")),
+                            ..env
+                        };
+                        println!("{}", serde_json::to_string(&fallback).unwrap_or_default());
                     }
                 }
             } else if raw_mode {
@@ -1181,17 +1334,45 @@ async fn cmd_call(
             expires_at,
             hint,
         } => {
-            let payload = json!({
+            let ticket_data = json!({
                 "confirm_required": true,
-                "exit_code": 7,
                 "ticket_id": ticket_id,
                 "server": srv_id,
                 "tool": t_name,
                 "args_sha256": args_sha256,
                 "expires_at": expires_at,
-                "hint": hint,
             });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
+            if envelope {
+                let env = CallEnvelope {
+                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
+                    ok: false,
+                    exit_code: 7,
+                    server: server.into(),
+                    tool: tool.into(),
+                    execution_outcome: ExecutionOutcome::NotExecuted,
+                    truncated: false,
+                    original_bytes: None,
+                    spill_path: None,
+                    data: Some(ticket_data),
+                    text: None,
+                    blobs: Vec::new(),
+                    error: Some("human confirmation required".into()),
+                    hint: Some(hint),
+                };
+                println!("{}", serde_json::to_string(&env).unwrap_or_default());
+            } else {
+                let payload = json!({
+                    "confirm_required": true,
+                    "exit_code": 7,
+                    "ticket_id": ticket_id,
+                    "server": srv_id,
+                    "tool": t_name,
+                    "args_sha256": args_sha256,
+                    "expires_at": expires_at,
+                    "hint": hint,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            }
             Ok(ExitCode::from(7))
         }
         DaemonResponse::Error {
@@ -1199,40 +1380,23 @@ async fn cmd_call(
             message,
             hint,
         } => {
-            if envelope {
-                let outcome = match exit_code {
-                    2 | 3 | 4 | 5 | 7 => ExecutionOutcome::NotExecuted,
-                    _ => ExecutionOutcome::Unknown,
-                };
-                let env = CallEnvelope {
-                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
-                    ok: false,
-                    exit_code,
-                    server: server.into(),
-                    tool: tool.into(),
-                    execution_outcome: outcome,
-                    truncated: false,
-                    original_bytes: None,
-                    spill_path: None,
-                    data: None,
-                    text: None,
-                    blobs: Vec::new(),
-                    error: Some(message),
-                    hint,
-                };
-                println!("{}", serde_json::to_string(&env).unwrap_or_default());
-            } else {
-                eprintln!("{message}");
-                if let Some(h) = hint {
-                    eprintln!("Hint: {h}");
-                }
-            }
-            Ok(ExitCode::from(exit_code as u8))
+            let outcome = match exit_code {
+                2 | 3 | 4 | 5 | 7 => ExecutionOutcome::NotExecuted,
+                _ => ExecutionOutcome::Unknown,
+            };
+            Ok(emit_call_error(
+                envelope, exit_code, server, tool, outcome, message, hint,
+            ))
         }
-        other => {
-            eprintln!("Unexpected daemon response: {other:?}");
-            Ok(ExitCode::from(6))
-        }
+        other => Ok(emit_call_error(
+            envelope,
+            6,
+            server,
+            tool,
+            ExecutionOutcome::Unknown,
+            format!("Unexpected daemon response: {other:?}"),
+            None,
+        )),
     }
 }
 
@@ -1288,14 +1452,22 @@ async fn cmd_read(
     raw_mode: bool,
     envelope: bool,
 ) -> Result<ExitCode> {
+    let tool_label = format!("resources/read:{uri}");
     if let Some(mb) = max_bytes
         && mb < mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
     {
-        eprintln!(
-            "Invalid arguments (exit 2, no dispatch): --max-bytes must be at least {}",
-            mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
-        );
-        return Ok(ExitCode::from(2));
+        return Ok(emit_call_error(
+            envelope,
+            2,
+            server,
+            &tool_label,
+            ExecutionOutcome::NotExecuted,
+            format!(
+                "Invalid arguments (exit 2, no dispatch): --max-bytes must be at least {}",
+                mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
+            ),
+            None,
+        ));
     }
     let cwd = std::env::current_dir()
         .ok()
@@ -1307,7 +1479,7 @@ async fn cmd_read(
         spill_dir: Some(paths.spill_dir()),
         spill_ttl_secs: None,
     };
-    match send_daemon_request(
+    match send_daemon_request_checked(
         &paths.data_socket(),
         &DaemonRequest::ReadResource {
             server: server.to_string(),
@@ -1324,7 +1496,7 @@ async fn cmd_read(
                     ok: true,
                     exit_code: 0,
                     server: server.into(),
-                    tool: format!("resources/read:{uri}"),
+                    tool: tool_label,
                     execution_outcome: ExecutionOutcome::Executed,
                     truncated: false,
                     original_bytes: None,
@@ -1352,19 +1524,45 @@ async fn cmd_read(
             Ok(ExitCode::SUCCESS)
         }
         Ok(DaemonResponse::Error {
-            exit_code, message, ..
+            exit_code,
+            message,
+            hint,
         }) => {
-            eprintln!("{message}");
-            Ok(ExitCode::from(exit_code as u8))
+            let outcome = match exit_code {
+                2 | 3 | 4 | 5 | 7 => ExecutionOutcome::NotExecuted,
+                _ => ExecutionOutcome::Unknown,
+            };
+            Ok(emit_call_error(
+                envelope, exit_code, server, &tool_label, outcome, message, hint,
+            ))
         }
-        Err(e) => {
-            eprintln!("Cannot reach mcpgeard ({e})");
-            Ok(ExitCode::from(6))
-        }
-        other => {
-            eprintln!("Unexpected response: {other:?}");
-            Ok(ExitCode::from(6))
-        }
+        Err(IpcError::ConnectFailed(e)) => Ok(emit_call_error(
+            envelope,
+            6,
+            server,
+            &tool_label,
+            ExecutionOutcome::NotExecuted,
+            format!("Cannot reach mcpgeard ({e})"),
+            None,
+        )),
+        Err(IpcError::PostConnect(e)) => Ok(emit_call_error(
+            envelope,
+            6,
+            server,
+            &tool_label,
+            ExecutionOutcome::Unknown,
+            format!("IPC error reading resource ({e})"),
+            None,
+        )),
+        other => Ok(emit_call_error(
+            envelope,
+            6,
+            server,
+            &tool_label,
+            ExecutionOutcome::Unknown,
+            format!("Unexpected response: {other:?}"),
+            None,
+        )),
     }
 }
 
@@ -1414,8 +1612,9 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             all,
             headless,
         } => {
-            let effective_headless = headless || machine.headless;
-            if !effective_headless {
+            // Security invariant: ONLY `machine.headless` affects OS human-presence gating!
+            // Caller-supplied `--headless` ONLY selects the relay transport and NEVER skips the gate!
+            if !machine.headless {
                 let gate = HumanPresenceGate::from_machine(&machine);
                 let outcome = gate
                     .verify(&PresencePrompt {
@@ -1430,6 +1629,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                     return Ok(ExitCode::from(3));
                 }
             }
+            let use_headless_relay = headless || machine.headless;
 
             let targets: Vec<String> = if all {
                 catalog
@@ -1478,7 +1678,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                     client_id.as_deref(),
                     cimd_url.as_deref(),
                     quirk,
-                    effective_headless,
+                    use_headless_relay,
                     &machine.machine_id,
                 )
                 .await?;
@@ -1500,34 +1700,45 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 .issuer
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("binding missing issuer"))?;
+            let expected_identity = binding
+                .expected_identity
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("binding missing expected_identity"))?;
+            let identity_digest = compute_identity_digest(expected_identity)?;
+            // Use the EXACT same resource fallback as `auth login`: binding.resource -> HTTP url -> canonical_origin!
+            let url_fallback = catalog.servers.get(&server).and_then(|spec| match &spec.transport {
+                TransportSpec::Http { url, .. } => Some(url.as_str()),
+                TransportSpec::Stdio { .. } => None,
+            });
             let resource = binding
                 .resource
                 .as_deref()
+                .or(url_fallback)
                 .or(binding.canonical_origin.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("binding missing resource/canonical_origin"))?;
+                .ok_or_else(|| anyhow::anyhow!("binding missing resource/url/canonical_origin"))?;
+
             let mut revoked = false;
-            for rec in oauth_mgr.list_records().await? {
-                if rec.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
-                    && rec.resource.trim_end_matches('/') == resource.trim_end_matches('/')
-                {
-                    revoked |= oauth_mgr.revoke_and_delete(&rec.family_id).await?;
-                }
+            if let Some(spec) = catalog.servers.get(&server)
+                && let AuthSpec::Oauth2 {
+                    client_id,
+                    cimd_url,
+                    ..
+                } = &spec.auth
+                && let Some(cid) = client_id.as_deref().or(cimd_url.as_deref())
+            {
+                let fid = compute_family_id(issuer, resource, cid, Some(expected_identity));
+                revoked = oauth_mgr.revoke_and_delete(&fid).await?;
             }
             if !revoked {
-                // Also try direct family computation if client_id was configured
-                if let Some(spec) = catalog.servers.get(&server)
-                    && let AuthSpec::Oauth2 {
-                        client_id: Some(cid),
-                        ..
-                    } = &spec.auth
-                {
-                    let fid = compute_family_id(
-                        issuer,
-                        resource,
-                        cid,
-                        binding.expected_identity.as_ref(),
-                    );
-                    revoked = oauth_mgr.revoke_and_delete(&fid).await?;
+                // Match ONLY records with exact (issuer, resource, identity_digest) so another account's
+                // family is NEVER deleted!
+                for rec in oauth_mgr.list_records().await? {
+                    if rec.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                        && rec.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                        && rec.identity_digest == identity_digest
+                    {
+                        revoked |= oauth_mgr.revoke_and_delete(&rec.family_id).await?;
+                    }
                 }
             }
             println!(
@@ -1624,6 +1835,12 @@ async fn cmd_lock_approve(
         );
         return Ok(ExitCode::from(3));
     }
+    if machine.approver_keys.is_empty() {
+        eprintln!(
+            "Lock write refused (exit 3): configure at least one public key in machine.toml `approver_keys` before signing locks."
+        );
+        return Ok(ExitCode::from(3));
+    }
 
     let cwd = std::env::current_dir()
         .ok()
@@ -1648,15 +1865,35 @@ async fn cmd_lock_approve(
         other => bail!("unexpected daemon response: {other:?}"),
     };
 
+    let lpath = lockfile_path(&paths.locks_dir(), server);
+    if let Ok(Some(prev)) = load_signed_lock(&lpath) {
+        let diff = diff_catalogs(&prev.snapshot, &live);
+        eprintln!("Catalog diff before signing '{server}': {}", serde_json::to_string(&diff)?);
+    } else {
+        eprintln!("Creating initial signed lockfile for '{server}' ({} tools, {} prompts, {} resources)", live.tools.len(), live.prompts.len(), live.resources.len());
+    }
+
+    let live_digest = live.canonical_digest_sha256();
+    let gate = HumanPresenceGate::from_machine(&machine);
+    let outcome = gate
+        .verify(&PresencePrompt {
+            operation: "lock.approve".into(),
+            server: server.to_string(),
+            summary: format!("sign catalog lock ({} tools)", live.tools.len()),
+            args_sha256: live_digest,
+        })
+        .await;
+    if let PresenceOutcome::Denied { reason } = outcome {
+        eprintln!("OS human presence denied `lock --approve`: {reason}");
+        return Ok(ExitCode::from(3));
+    }
+
     let signer = principal
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("{}@mcpgear", std::env::var("USER").unwrap_or_else(|_| "operator".into())));
     let signed = sign_catalog_snapshot(live, key_path, &signer, machine.lock_write)?;
-    if !machine.approver_keys.is_empty() {
-        verify_signed_lock(&signed, &machine.approver_keys)
-            .context("newly signed lock did not verify against machine.toml approver_keys")?;
-    }
-    let lpath = lockfile_path(&paths.locks_dir(), server);
+    verify_signed_lock(&signed, &machine.approver_keys)
+        .context("newly signed lock did not verify against machine.toml approver_keys")?;
     save_signed_lock(&lpath, &signed)?;
     println!(
         "Signed and wrote {} (digest={}, signer={})",
@@ -1726,6 +1963,12 @@ fn cmd_permissions_export(
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
         }
+    } else if !hook_path.exists() {
+        eprintln!(
+            "Note: guard script {} does not exist yet; re-run with `--write-hook {}` to materialize it (hooks are advisory; mcpgeard enforces all gates authoritatively).",
+            hook_path.display(),
+            hook_path.display()
+        );
     }
 
     let exported = export_permissions_for_agent(agent, &servers, paths, &hook_path);
@@ -1733,7 +1976,26 @@ fn cmd_permissions_export(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_profile(paths: &McpgearPaths, action: ProfileAction) -> Result<ExitCode> {
+async fn cmd_profile(paths: &McpgearPaths, action: ProfileAction) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    let gate = HumanPresenceGate::from_machine(&machine);
+    let summary = match &action {
+        ProfileAction::Use { profiles } => format!("set local active_profiles={profiles:?}"),
+        ProfileAction::Clear => "clear local active_profiles narrowing".into(),
+    };
+    let outcome = gate
+        .verify(&PresencePrompt {
+            operation: "profile.update".into(),
+            server: "local.override".into(),
+            summary: summary.clone(),
+            args_sha256: summary,
+        })
+        .await;
+    if let PresenceOutcome::Denied { reason } = outcome {
+        eprintln!("OS human presence denied profile update: {reason}");
+        return Ok(ExitCode::from(3));
+    }
+
     let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
     match action {
         ProfileAction::Use { profiles } => {

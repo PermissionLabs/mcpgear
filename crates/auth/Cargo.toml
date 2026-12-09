@@ -9,6 +9,7 @@ repository.workspace = true
 mcpgear-core = { path = "../core" }
 base64.workspace = true
 chrono.workspace = true
+libc.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

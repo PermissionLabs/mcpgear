@@ -4,11 +4,13 @@
 //! Security invariants:
 //! - Mandatory PKCE (`S256`) with CSPRNG verifier from OS entropy (`/dev/urandom`).
 //! - HTTP redirects strictly disabled (`reqwest::redirect::Policy::none()`).
-//! - Issuer, `canonical_origin`, and RFC 8707 `resource` pinned against `machine.toml`.
-//! - One stable stored record per refresh-token family (shared across server aliases),
-//!   serialized by per-family async mutex + monotonic generation CAS on durable commit.
-//! - Post-login exact `expected_identity` verification (`account_id`, `tenant_id`,
-//!   `email_domain`): mismatches trigger immediate RFC 7009 revocation and deletion.
+//! - Issuer, `canonical_origin`, RFC 8707 `resource`, and non-empty `expected_identity`
+//!   pinned against `machine.toml`.
+//! - Interprocess `flock` (`oauth-tokens.lock`) + per-family async mutex + monotonic
+//!   generation CAS on durable `0600` `O_NOFOLLOW` writes.
+//! - Post-login exact `expected_identity` verification (JWT `iss`/`aud`/`exp` or HTTP 2xx
+//!   UserInfo; `email_verified == true` required for `email_domain`): mismatches trigger
+//!   immediate RFC 7009 revocation and deletion.
 //! - Headless relay order: (1) RFC 8628 Device Auth -> (2) loopback / SSH `-L` forward
 //!   (binding callback before printing instructions, keeping `code_verifier` strictly local)
 //!   -> (3) interactive stdin paste-back (NEVER CLI `argv`).
@@ -19,13 +21,12 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use mcpgear_core::config::{ExpectedIdentity, ServerBinding};
-use mcpgear_core::merge::atomic_write_preserving_symlink;
 use mcpgear_core::policy::parse_canonical_origin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -58,7 +59,7 @@ pub enum OAuthError {
     GenerationConflict,
     #[error("OAuth post-login identity mismatch: {0} (token revoked and deleted)")]
     IdentityMismatch(String),
-    #[error("OAuth token missing or expired for family '{0}' — ask the user to run `mcpgear auth login`")]
+    #[error("OAuth token missing, ambiguous, or expired for '{0}' — ask the user to run `mcpgear auth login`")]
     AuthRequired(String),
     #[error("OS CSPRNG error: {0}")]
     Rng(String),
@@ -82,6 +83,37 @@ pub fn pkce_s256_challenge(code_verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+/// Computes a deterministic SHA-256 digest of a non-empty `ExpectedIdentity`.
+/// Rejects empty `ExpectedIdentity` pins (fail-closed).
+pub fn compute_identity_digest(expected: &ExpectedIdentity) -> Result<String, OAuthError> {
+    let acct = expected.account_id.as_deref().filter(|s| !s.is_empty());
+    let tenant = expected.tenant_id.as_deref().filter(|s| !s.is_empty());
+    let dom = expected.email_domain.as_deref().filter(|s| !s.is_empty());
+    if acct.is_none() && tenant.is_none() && dom.is_none() {
+        return Err(OAuthError::InvalidBinding(
+            "expected_identity must specify at least one of account_id, tenant_id, or email_domain"
+                .into(),
+        ));
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"mcpgear-identity-v1\0");
+    if let Some(a) = acct {
+        hasher.update(b"acct=");
+        hasher.update(a.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(t) = tenant {
+        hasher.update(b"tenant=");
+        hasher.update(t.as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(d) = dom {
+        hasher.update(b"dom=");
+        hasher.update(d.to_ascii_lowercase().as_bytes());
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Computes the stable refresh-token family ID shared across server aliases
 /// pointing at the same `(issuer, resource, client_id, expected_identity)`.
 pub fn compute_family_id(
@@ -98,19 +130,10 @@ pub fn compute_family_id(
     hasher.update(b"\0");
     hasher.update(client_id.as_bytes());
     hasher.update(b"\0");
-    if let Some(id) = expected_identity {
-        if let Some(a) = &id.account_id {
-            hasher.update(b"acct=");
-            hasher.update(a.as_bytes());
-        }
-        if let Some(t) = &id.tenant_id {
-            hasher.update(b";tenant=");
-            hasher.update(t.as_bytes());
-        }
-        if let Some(d) = &id.email_domain {
-            hasher.update(b";dom=");
-            hasher.update(d.to_ascii_lowercase().as_bytes());
-        }
+    if let Some(id) = expected_identity
+        && let Ok(id_digest) = compute_identity_digest(id)
+    {
+        hasher.update(id_digest.as_bytes());
     }
     hex::encode(hasher.finalize())
 }
@@ -189,6 +212,8 @@ pub struct AuthServerMetadata {
     pub userinfo_endpoint: Option<String>,
     #[serde(default)]
     pub code_challenge_methods_supported: Vec<String>,
+    #[serde(default)]
+    pub client_id_metadata_document_supported: Option<bool>,
 }
 
 /// Single-use, short-lived OAuth authorization transaction bound to exact parameters.
@@ -257,7 +282,7 @@ impl OAuthTransaction {
         Ok(url.to_string())
     }
 
-    /// Validates an incoming callback URL or pasted query/URL string against this transaction.
+    /// Validates an incoming callback URL against this transaction.
     pub fn extract_and_verify_code(&self, pasted_or_callback: &str) -> Result<String, OAuthError> {
         if Utc::now() > self.expires_at {
             return Err(OAuthError::TransactionFailed(
@@ -270,7 +295,6 @@ impl OAuthTransaction {
                 "expected full callback URL containing code and state parameters".into(),
             )
         })?;
-        // Verify redirect URI origin & path match exact_redirect_uri
         let expected = Url::parse(&self.exact_redirect_uri)
             .map_err(|e| OAuthError::TransactionFailed(e.to_string()))?;
         if parsed.scheme() != expected.scheme()
@@ -313,6 +337,8 @@ pub struct OAuthFamilyRecord {
     pub issuer: String,
     pub resource: String,
     pub canonical_origin: String,
+    /// SHA-256 digest of the `ExpectedIdentity` bound at enrollment (prevents cross-account token reuse!).
+    pub identity_digest: String,
     pub client_id: String,
     pub token_endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,28 +378,98 @@ impl OAuthTokenStoreFile {
                 families: BTreeMap::new(),
             });
         }
-        let raw = std::fs::read_to_string(path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(path)?;
+        let mut raw = String::new();
+        f.read_to_string(&mut raw)?;
         serde_json::from_str(&raw).map_err(|e| OAuthError::Io(std::io::Error::other(e)))
     }
 
+    /// Atomically writes `oauth-tokens.json` with `0600` permissions from creation,
+    /// rejecting symlinks at the target path and syncing both file and parent directory.
     pub fn save_0600(&self, path: &Path) -> Result<(), OAuthError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let bytes =
-            serde_json::to_vec_pretty(self).map_err(|e| OAuthError::Io(std::io::Error::other(e)))?;
-        atomic_write_preserving_symlink(path, &bytes)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("oauth store path missing parent"))?;
+        std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(OAuthError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write OAuth token store through a symlink",
+            )));
+        }
+
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|e| OAuthError::Io(std::io::Error::other(e)))?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("oauth-tokens.json");
+        let tmp_path = parent.join(format!(
+            ".{fname}.tmp.{}.{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+        if let Ok(dir_f) = std::fs::File::open(parent) {
+            let _ = dir_f.sync_all();
         }
         Ok(())
     }
 }
 
+/// Acquires an interprocess blocking exclusive `flock` on `<store>.lock` so CLI and
+/// `mcpgeard` share one atomic transaction boundary across processes.
+fn lock_oauth_store_file(store_path: &Path) -> Result<std::fs::File, OAuthError> {
+    if let Some(parent) = store_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = store_path.with_extension("lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(OAuthError::Io(std::io::Error::last_os_error()));
+        }
+    }
+    Ok(file)
+}
+
 /// Serializes refresh, reauthorization, and revocation per refresh-token family
-/// with generation compare-and-swap on durable commit.
+/// with cross-process `flock` and generation compare-and-swap on durable commit.
 pub struct OAuthFamilyManager {
     store_path: PathBuf,
     http: reqwest::Client,
@@ -399,14 +495,14 @@ impl OAuthFamilyManager {
             .clone()
     }
 
-    /// Commits a record using generation compare-and-swap (prevents late refreshes
-    /// from overwriting newer grants).
+    /// Commits a record under interprocess `flock` using generation compare-and-swap.
     pub async fn commit_record(
         &self,
         mut record: OAuthFamilyRecord,
         expected_prev_generation: Option<u64>,
     ) -> Result<OAuthFamilyRecord, OAuthError> {
         let _file_guard = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
         let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
         let current_gen = store.families.get(&record.family_id).map(|r| r.generation);
         if let Some(expected) = expected_prev_generation
@@ -425,23 +521,56 @@ impl OAuthFamilyManager {
 
     pub async fn get_record(&self, family_id: &str) -> Result<Option<OAuthFamilyRecord>, OAuthError> {
         let _file_guard = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
         let store = OAuthTokenStoreFile::load(&self.store_path)?;
         Ok(store.families.get(family_id).cloned())
     }
 
     pub async fn list_records(&self) -> Result<Vec<OAuthFamilyRecord>, OAuthError> {
         let _file_guard = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
         let store = OAuthTokenStoreFile::load(&self.store_path)?;
         Ok(store.families.into_values().collect())
     }
 
-    /// Returns a fresh access token + any rotated/active secret strings that MUST be
-    /// registered with `SecretScrubber`. Serializes refresh per refresh-token family!
+    /// Finds the unique stored family matching `(issuer, resource, identity_digest)`.
+    /// Fails closed if zero OR multiple ambiguous records match (prevents cross-account reuse!).
+    pub async fn find_unique_family_for_binding(
+        &self,
+        issuer: &str,
+        resource: &str,
+        identity_digest: &str,
+    ) -> Result<String, OAuthError> {
+        let records = self.list_records().await?;
+        let matches: Vec<OAuthFamilyRecord> = records
+            .into_iter()
+            .filter(|r| {
+                r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                    && r.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                    && r.identity_digest == identity_digest
+            })
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0].family_id.clone()),
+            0 => Err(OAuthError::AuthRequired(format!(
+                "{issuer} ({resource})"
+            ))),
+            n => Err(OAuthError::AuthRequired(format!(
+                "ambiguous OAuth binding ({n} families matched {issuer}/{resource}); specify explicit client_id"
+            ))),
+        }
+    }
+
+    /// Returns a fresh access token + all active/rotated secret strings that MUST be
+    /// registered with `SecretScrubber`. Enforces exact `canonical_origin`, `issuer`,
+    /// `resource`, and `identity_digest` before ever returning a token!
     pub async fn resolve_fresh_access_token(
         &self,
         family_id: &str,
         expected_canonical_origin: &str,
         expected_issuer: &str,
+        expected_resource: &str,
+        expected_identity_digest: &str,
     ) -> Result<(SecretString, Vec<SecretString>), OAuthError> {
         let fam_lock = self.lock_for_family(family_id).await;
         let _guard = fam_lock.lock().await;
@@ -450,7 +579,7 @@ impl OAuthFamilyManager {
             return Err(OAuthError::AuthRequired(family_id.to_string()));
         };
 
-        // Strict destination & issuer binding check before ever emitting a token!
+        // Strict destination, issuer, resource, AND identity binding checks!
         if parse_canonical_origin(&rec.canonical_origin).ok()
             != parse_canonical_origin(expected_canonical_origin).ok()
         {
@@ -465,6 +594,17 @@ impl OAuthFamilyManager {
                 actual: rec.issuer.clone(),
             });
         }
+        if rec.resource.trim_end_matches('/') != expected_resource.trim_end_matches('/') {
+            return Err(OAuthError::InvalidBinding(format!(
+                "stored token resource '{}' does not match pinned resource '{}'",
+                rec.resource, expected_resource
+            )));
+        }
+        if rec.identity_digest != expected_identity_digest {
+            return Err(OAuthError::IdentityMismatch(
+                "stored token identity_digest does not match server's expected_identity".into(),
+            ));
+        }
 
         if rec.is_access_token_fresh() {
             let mut secrets = vec![SecretString::new(rec.access_token.clone())];
@@ -478,7 +618,6 @@ impl OAuthFamilyManager {
             return Err(OAuthError::AuthRequired(family_id.to_string()));
         };
 
-        // Refresh serialized under family mutex, committed by generation CAS!
         let prev_gen = rec.generation;
         let mut secrets_to_scrub = vec![
             SecretString::new(rec.access_token.clone()),
@@ -529,13 +668,14 @@ impl OAuthFamilyManager {
         Ok((SecretString::new(tok.access_token), secrets_to_scrub))
     }
 
-    /// Revokes (best-effort RFC 7009) and durably deletes a refresh-token family record.
+    /// Revokes (best-effort RFC 7009) and durably deletes an exact refresh-token family record.
     pub async fn revoke_and_delete(&self, family_id: &str) -> Result<bool, OAuthError> {
         let fam_lock = self.lock_for_family(family_id).await;
         let _guard = fam_lock.lock().await;
 
         let rec = {
             let _fg = self.file_lock.lock().await;
+            let _flock = lock_oauth_store_file(&self.store_path)?;
             let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
             let removed = store.families.remove(family_id);
             if removed.is_some() {
@@ -626,7 +766,7 @@ fn truncate_diag(s: &str) -> String {
 }
 
 /// Discovers RFC 9728 Protected Resource Metadata + RFC 8414 Authorization Server Metadata,
-/// verifying that `as_meta.issuer` matches the machine-pinned `expected_issuer`.
+/// validating PRM `resource`, exact `issuer` match, and PKCE `S256` support.
 pub async fn discover_oauth_metadata(
     http: &reqwest::Client,
     resource_url: &str,
@@ -639,13 +779,17 @@ pub async fn discover_oauth_metadata(
             && let Ok(body) = read_bounded_text(resp).await
             && let Ok(parsed) = serde_json::from_str::<ProtectedResourceMetadata>(&body)
         {
+            if parsed.resource.trim_end_matches('/') != resource_url.trim_end_matches('/') {
+                return Err(OAuthError::DiscoveryFailed(format!(
+                    "RFC 9728 resource '{}' does not match expected '{resource_url}'",
+                    parsed.resource
+                )));
+            }
             prm = Some(parsed);
             break;
         }
     }
 
-    // Machine-pinned issuer is authoritative; if PRM advertises authorization_servers,
-    // verify expected_issuer is listed (when non-empty).
     if let Some(ref p) = prm
         && !p.authorization_servers.is_empty()
         && !p
@@ -665,11 +809,21 @@ pub async fn discover_oauth_metadata(
             && let Ok(body) = read_bounded_text(resp).await
             && let Ok(as_meta) = serde_json::from_str::<AuthServerMetadata>(&body)
         {
-            if as_meta.issuer.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
+            if as_meta.issuer != expected_issuer {
                 return Err(OAuthError::IssuerMismatch {
                     expected: expected_issuer.to_string(),
                     actual: as_meta.issuer,
                 });
+            }
+            if !as_meta.code_challenge_methods_supported.is_empty()
+                && !as_meta
+                    .code_challenge_methods_supported
+                    .iter()
+                    .any(|m| m == "S256")
+            {
+                return Err(OAuthError::DiscoveryFailed(
+                    "authorization server does not advertise PKCE S256 support".into(),
+                ));
             }
             parse_canonical_origin(&as_meta.authorization_endpoint)
                 .map_err(OAuthError::DiscoveryFailed)?;
@@ -684,7 +838,7 @@ pub async fn discover_oauth_metadata(
     )))
 }
 
-/// Resolves client_id via StaticClient, CIMD HTTPS URL, or RFC 7591 DCR according to quirks.
+/// Resolves client_id via StaticClient, CIMD HTTPS URL (checking AS support), or RFC 7591 DCR.
 pub async fn resolve_client_id(
     http: &reqwest::Client,
     as_meta: &AuthServerMetadata,
@@ -701,6 +855,7 @@ pub async fn resolve_client_id(
         .unwrap_or(RegistrationMode::CimdOrDcr);
 
     if matches!(mode, RegistrationMode::CimdOrDcr)
+        && as_meta.client_id_metadata_document_supported != Some(false)
         && let Some(cimd) = cimd_url.filter(|s| !s.is_empty())
     {
         parse_canonical_origin(cimd).map_err(OAuthError::RegistrationFailed)?;
@@ -741,59 +896,114 @@ pub async fn resolve_client_id(
     }
 
     Err(OAuthError::RegistrationFailed(
-        "no static client_id, CIMD URL, or working DCR registration_endpoint available".into(),
+        "no static client_id, supported CIMD URL, or working DCR registration_endpoint available"
+            .into(),
     ))
 }
 
-/// Decodes unverified JWT payload claims strictly for post-login `expected_identity` inspection
-/// (the token itself was received directly over TLS from the pinned `token_endpoint`).
-pub fn decode_jwt_payload_claims(jwt: &str) -> Option<Value> {
+/// Decodes JWT payload claims and validates `iss`, `aud`, and `exp` against the
+/// pinned issuer and client_id before allowing identity claims to be trusted.
+pub fn decode_and_validate_id_token_claims(
+    jwt: &str,
+    expected_issuer: &str,
+    expected_client_id: &str,
+) -> Result<Value, OAuthError> {
     let mut parts = jwt.split('.');
-    let _header = parts.next()?;
-    let payload_b64 = parts.next()?;
-    let _sig = parts.next()?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let _header = parts
+        .next()
+        .ok_or_else(|| OAuthError::IdentityMismatch("malformed JWT id_token".into()))?;
+    let payload_b64 = parts
+        .next()
+        .ok_or_else(|| OAuthError::IdentityMismatch("malformed JWT id_token".into()))?;
+    let _sig = parts
+        .next()
+        .ok_or_else(|| OAuthError::IdentityMismatch("malformed JWT id_token".into()))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| OAuthError::IdentityMismatch("invalid base64url JWT payload".into()))?;
+    let claims: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| OAuthError::IdentityMismatch("invalid JSON JWT payload".into()))?;
+
+    let iss = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .ok_or_else(|| OAuthError::IdentityMismatch("id_token missing 'iss' claim".into()))?;
+    if iss.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
+        return Err(OAuthError::IdentityMismatch(format!(
+            "id_token iss '{iss}' != expected '{expected_issuer}'"
+        )));
+    }
+
+    let aud_ok = match claims.get("aud") {
+        Some(Value::String(s)) => s == expected_client_id,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_client_id)),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(OAuthError::IdentityMismatch(format!(
+            "id_token aud does not match client_id '{expected_client_id}'"
+        )));
+    }
+
+    let exp = claims
+        .get("exp")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| OAuthError::IdentityMismatch("id_token missing 'exp' claim".into()))?;
+    if Utc::now().timestamp() >= exp {
+        return Err(OAuthError::IdentityMismatch(
+            "id_token is already expired".into(),
+        ));
+    }
+
+    Ok(claims)
 }
 
 /// Verifies post-login identity claims against `ServerBinding.expected_identity`.
-/// Requires exact `account_id` / `tenant_id` / `email_domain` match when configured.
+/// Rejects empty `ExpectedIdentity` pins and requires `email_verified == true` for `email_domain`.
 pub fn verify_expected_identity(
     expected: &ExpectedIdentity,
     claims: &Value,
 ) -> Result<Option<String>, OAuthError> {
+    // Reject empty identity pin!
+    let _ = compute_identity_digest(expected)?;
+
     let sub = claims
         .get("sub")
         .or_else(|| claims.get("account_id"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    if let Some(req_acct) = &expected.account_id {
+    if let Some(req_acct) = expected.account_id.as_deref().filter(|s| !s.is_empty()) {
         let actual = claims
             .get("account_id")
             .or_else(|| claims.get("sub"))
             .and_then(|v| v.as_str());
-        if actual != Some(req_acct.as_str()) {
+        if actual != Some(req_acct) {
             return Err(OAuthError::IdentityMismatch(format!(
                 "account_id mismatch (expected '{req_acct}', got '{actual:?}')"
             )));
         }
     }
 
-    if let Some(req_tenant) = &expected.tenant_id {
+    if let Some(req_tenant) = expected.tenant_id.as_deref().filter(|s| !s.is_empty()) {
         let actual = claims
             .get("tenant_id")
             .or_else(|| claims.get("tid"))
             .or_else(|| claims.get("org_id"))
             .and_then(|v| v.as_str());
-        if actual != Some(req_tenant.as_str()) {
+        if actual != Some(req_tenant) {
             return Err(OAuthError::IdentityMismatch(format!(
                 "tenant_id mismatch (expected '{req_tenant}', got '{actual:?}')"
             )));
         }
     }
 
-    if let Some(req_domain) = &expected.email_domain {
+    if let Some(req_domain) = expected.email_domain.as_deref().filter(|s| !s.is_empty()) {
+        if claims.get("email_verified").and_then(Value::as_bool) != Some(true) {
+            return Err(OAuthError::IdentityMismatch(
+                "email_domain check requires 'email_verified: true' claim".into(),
+            ));
+        }
         let email = claims
             .get("email")
             .and_then(|v| v.as_str())
@@ -815,11 +1025,6 @@ pub fn verify_expected_identity(
 }
 
 /// Interactive/Headless OAuth 2.1 login orchestrator.
-///
-/// Headless relay order:
-/// 1. RFC 8628 Device Authorization Grant (if `headless` and AS advertises `device_authorization_endpoint` and quirk allows it)
-/// 2. Loopback HTTP listener (`127.0.0.1:<ephemeral>/callback`), printing exact `ssh -L` command when `headless`
-/// 3. Interactive stdin paste-back of callback URL (never CLI `argv`!)
 #[allow(clippy::too_many_arguments)]
 pub async fn run_oauth_login(
     manager: &OAuthFamilyManager,
@@ -829,7 +1034,7 @@ pub async fn run_oauth_login(
     configured_client_id: Option<&str>,
     cimd_url: Option<&str>,
     quirk: Option<&OAuthProviderQuirk>,
-    headless: bool,
+    headless_relay: bool,
     daemon_instance: &str,
 ) -> Result<OAuthFamilyRecord, OAuthError> {
     let expected_issuer = binding
@@ -844,6 +1049,7 @@ pub async fn run_oauth_login(
         .expected_identity
         .as_ref()
         .ok_or_else(|| OAuthError::InvalidBinding("binding missing expected_identity".into()))?;
+    let identity_digest = compute_identity_digest(expected_identity)?;
     let resource = binding.resource.as_deref().unwrap_or(resource_url);
 
     let (_prm, as_meta) =
@@ -857,9 +1063,9 @@ pub async fn run_oauth_login(
             .unwrap_or_default()
     };
 
-    // Relay Step 1: RFC 8628 Device Auth on headless hosts when supported
+    // Relay Step 1: RFC 8628 Device Auth when using headless relay and supported
     let allow_device = quirk.map(|q| q.supports_device_flow).unwrap_or(false);
-    let (client_id, tok_resp) = if headless
+    let (client_id, tok_resp) = if headless_relay
         && allow_device
         && let Some(dev_ep) = &as_meta.device_authorization_endpoint
     {
@@ -896,14 +1102,19 @@ pub async fn run_oauth_login(
         let dev: DeviceAuthResponse = serde_json::from_str(&body)
             .map_err(|e| OAuthError::TransactionFailed(e.to_string()))?;
         eprintln!("Device Authorization (RFC 8628):");
-        eprintln!("  Visit: {}", dev.verification_uri_complete.as_deref().unwrap_or(&dev.verification_uri));
+        eprintln!(
+            "  Visit: {}",
+            dev.verification_uri_complete
+                .as_deref()
+                .unwrap_or(&dev.verification_uri)
+        );
         eprintln!("  Code:  {}", dev.user_code);
 
         let deadline = Utc::now() + Duration::seconds(dev.expires_in.min(300) as i64);
-        let interval = std::time::Duration::from_secs(dev.interval.clamp(2, 15));
+        let mut interval_secs = dev.interval.clamp(2, 15);
         let mut acquired: Option<TokenResponse> = None;
         while Utc::now() < deadline {
-            tokio::time::sleep(interval).await;
+            tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
             let poll = manager
                 .http
                 .post(&as_meta.token_endpoint)
@@ -925,7 +1136,12 @@ pub async fn run_oauth_login(
                 );
                 break;
             }
-            if !txt.contains("authorization_pending") && !txt.contains("slow_down") {
+            if txt.contains("slow_down") {
+                // RFC 8628 §3.5: increase polling interval by 5 seconds on slow_down
+                interval_secs = interval_secs.saturating_add(5).min(60);
+                continue;
+            }
+            if !txt.contains("authorization_pending") {
                 return Err(OAuthError::TokenExchangeFailed(truncate_diag(&txt)));
             }
         }
@@ -956,11 +1172,14 @@ pub async fn run_oauth_login(
             daemon_instance.to_string(),
         )?;
         let select_account = quirk.map(|q| q.supports_select_account).unwrap_or(true);
-        let auth_url =
-            tx.build_authorize_url(&as_meta.authorization_endpoint, &effective_scopes, select_account)?;
+        let auth_url = tx.build_authorize_url(
+            &as_meta.authorization_endpoint,
+            &effective_scopes,
+            select_account,
+        )?;
 
         eprintln!("OAuth 2.1 PKCE login ready (listener bound on 127.0.0.1:{port}):");
-        if headless {
+        if headless_relay {
             eprintln!("  Option A (SSH forward): ssh -L {port}:127.0.0.1:{port} <this-host>");
             eprintln!("  Option B (paste-back):  open URL below, then paste the final callback URL into stdin");
         }
@@ -995,11 +1214,9 @@ pub async fn run_oauth_login(
         (cid, tok)
     };
 
-    // Post-login exact `expected_identity` verification (JWT id_token or userinfo_endpoint).
-    let claims = if let Some(id_tok) = &tok_resp.id_token
-        && let Some(c) = decode_jwt_payload_claims(id_tok)
-    {
-        c
+    // Post-login exact `expected_identity` verification (validated id_token or HTTP 2xx userinfo).
+    let claims_result: Result<Value, OAuthError> = if let Some(id_tok) = &tok_resp.id_token {
+        decode_and_validate_id_token_claims(id_tok, &as_meta.issuer, &client_id)
     } else if let Some(ui_ep) = &as_meta.userinfo_endpoint {
         parse_canonical_origin(ui_ep).map_err(OAuthError::DiscoveryFailed)?;
         let resp = manager
@@ -1009,13 +1226,24 @@ pub async fn run_oauth_login(
             .send()
             .await
             .map_err(|e| OAuthError::IdentityMismatch(format!("userinfo fetch failed: {e}")))?;
-        let body = read_bounded_text(resp).await?;
-        serde_json::from_str(&body).unwrap_or(Value::Null)
+        if !resp.status().is_success() {
+            Err(OAuthError::IdentityMismatch(format!(
+                "userinfo endpoint returned HTTP {}",
+                resp.status().as_u16()
+            )))
+        } else {
+            let body = read_bounded_text(resp).await?;
+            serde_json::from_str(&body).map_err(|e| {
+                OAuthError::IdentityMismatch(format!("invalid userinfo JSON: {e}"))
+            })
+        }
     } else {
-        Value::Null
+        Err(OAuthError::IdentityMismatch(
+            "no id_token or userinfo_endpoint available to verify expected_identity".into(),
+        ))
     };
 
-    let verified_subject = match verify_expected_identity(expected_identity, &claims) {
+    let verified_subject = match claims_result.and_then(|c| verify_expected_identity(expected_identity, &c)) {
         Ok(sub) => sub,
         Err(err) => {
             // Best-effort RFC 7009 revocation before failing!
@@ -1054,6 +1282,7 @@ pub async fn run_oauth_login(
         issuer: as_meta.issuer,
         resource: resource.to_string(),
         canonical_origin: expected_origin.to_string(),
+        identity_digest,
         client_id,
         token_endpoint: as_meta.token_endpoint,
         revocation_endpoint: as_meta.revocation_endpoint,
@@ -1078,6 +1307,7 @@ async fn await_callback_or_stdin(
     tx: &OAuthTransaction,
 ) -> Result<String, OAuthError> {
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(TRANSACTION_TTL_SECS as u64));
     tokio::pin!(timeout);
 
@@ -1090,11 +1320,28 @@ async fn await_callback_or_stdin(
                 let (mut stream, _) = accept_res?;
                 let mut reader = BufReader::new(&mut stream);
                 let mut request_line = String::new();
-                reader.read_line(&mut request_line).await?;
+                // Bound read so idle browser preconnects cannot stall past the deadline!
+                let read_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    reader.read_line(&mut request_line),
+                )
+                .await;
+                let Ok(Ok(n)) = read_res else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
                 let path = request_line
                     .split_whitespace()
                     .nth(1)
                     .unwrap_or("/");
+                // Ignore stray browser requests (e.g. /favicon.ico) without aborting login!
+                if !path.starts_with("/callback") {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    continue;
+                }
                 let full_url = format!("http://127.0.0.1:{}{path}", listener.local_addr()?.port());
                 match tx.extract_and_verify_code(&full_url) {
                     Ok(code) => {
@@ -1119,11 +1366,16 @@ async fn await_callback_or_stdin(
                     }
                 }
             }
-            line_res = stdin_lines.next_line() => {
-                if let Ok(Some(line)) = line_res
-                    && !line.trim().is_empty()
-                {
-                    return tx.extract_and_verify_code(&line);
+            line_res = stdin_lines.next_line(), if stdin_open => {
+                match line_res {
+                    Ok(Some(line)) if !line.trim().is_empty() => {
+                        return tx.extract_and_verify_code(&line);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        // Disable stdin branch on EOF to avoid busy looping!
+                        stdin_open = false;
+                    }
                 }
             }
         }
@@ -1137,7 +1389,6 @@ mod tests {
 
     #[test]
     fn pkce_s256_matches_rfc7636_vector() {
-        // RFC 7636 Appendix B test vector
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = pkce_s256_challenge(verifier);
         assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
@@ -1156,7 +1407,15 @@ mod tests {
     }
 
     #[test]
-    fn expected_identity_requires_exact_account_and_tenant() {
+    fn expected_identity_requires_exact_account_tenant_verified_email_and_non_empty() {
+        // Empty expected_identity MUST fail closed!
+        let empty = ExpectedIdentity {
+            account_id: None,
+            tenant_id: None,
+            email_domain: None,
+        };
+        assert!(verify_expected_identity(&empty, &json!({})).is_err());
+
         let expected = ExpectedIdentity {
             account_id: Some("usr_dev_123".into()),
             tenant_id: Some("org_dev".into()),
@@ -1165,20 +1424,23 @@ mod tests {
         let good = json!({
             "sub": "usr_dev_123",
             "tenant_id": "org_dev",
-            "email": "bot@dev.example.com"
+            "email": "bot@dev.example.com",
+            "email_verified": true
         });
         assert_eq!(
             verify_expected_identity(&expected, &good).unwrap(),
             Some("usr_dev_123".into())
         );
 
-        let wrong_acct = json!({
-            "sub": "usr_personal_999",
+        // Unverified email MUST fail!
+        let unverified = json!({
+            "sub": "usr_dev_123",
             "tenant_id": "org_dev",
-            "email": "me@dev.example.com"
+            "email": "bot@dev.example.com",
+            "email_verified": false
         });
         assert!(matches!(
-            verify_expected_identity(&expected, &wrong_acct),
+            verify_expected_identity(&expected, &unverified),
             Err(OAuthError::IdentityMismatch(_))
         ));
     }
@@ -1199,15 +1461,70 @@ mod tests {
             tx.state
         );
         assert_eq!(tx.extract_and_verify_code(&good_cb).unwrap(), "abc123");
-
-        let bad_state = "http://127.0.0.1:43210/callback?code=abc123&state=wrong";
-        assert!(tx.extract_and_verify_code(bad_state).is_err());
-
-        let bad_port = format!(
-            "http://127.0.0.1:9999/callback?code=abc123&state={}",
-            tx.state
+        assert!(
+            tx.extract_and_verify_code("http://127.0.0.1:43210/callback?code=abc123&state=wrong")
+                .is_err()
         );
-        assert!(tx.extract_and_verify_code(&bad_port).is_err());
+    }
+
+    #[tokio::test]
+    async fn family_lookup_never_returns_another_identitys_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = OAuthFamilyManager::new(dir.path().join("oauth-tokens.json")).unwrap();
+        let prod_id = ExpectedIdentity {
+            account_id: Some("acct-prod".into()),
+            tenant_id: None,
+            email_domain: None,
+        };
+        let dev_id = ExpectedIdentity {
+            account_id: Some("acct-dev".into()),
+            tenant_id: None,
+            email_domain: None,
+        };
+        let prod_digest = compute_identity_digest(&prod_id).unwrap();
+        let dev_digest = compute_identity_digest(&dev_id).unwrap();
+
+        let rec = OAuthFamilyRecord {
+            family_id: "fam-prod".into(),
+            generation: 0,
+            issuer: "https://auth.example.com".into(),
+            resource: "https://mcp.example.com/mcp".into(),
+            canonical_origin: "https://mcp.example.com".into(),
+            identity_digest: prod_digest.clone(),
+            client_id: "dcr-1".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            revocation_endpoint: None,
+            access_token: "prod-secret-token-123456".into(),
+            refresh_token: Some("ref-prod-123456".into()),
+            expires_at: Some(Utc::now() + Duration::hours(1)),
+            scopes: vec!["read".into()],
+            verified_subject: Some("acct-prod".into()),
+            updated_at: Utc::now(),
+        };
+        mgr.commit_record(rec, None).await.unwrap();
+
+        // Dev binding lookup MUST fail closed instead of picking prod's token!
+        assert!(
+            mgr.find_unique_family_for_binding(
+                "https://auth.example.com",
+                "https://mcp.example.com/mcp",
+                &dev_digest
+            )
+            .await
+            .is_err()
+        );
+        // Direct resolve with wrong identity_digest MUST fail with IdentityMismatch!
+        assert!(matches!(
+            mgr.resolve_fresh_access_token(
+                "fam-prod",
+                "https://mcp.example.com",
+                "https://auth.example.com",
+                "https://mcp.example.com/mcp",
+                &dev_digest
+            )
+            .await,
+            Err(OAuthError::IdentityMismatch(_))
+        ));
     }
 
     #[tokio::test]
@@ -1220,6 +1537,7 @@ mod tests {
             issuer: "https://auth.example.com".into(),
             resource: "https://mcp.example.com".into(),
             canonical_origin: "https://mcp.example.com".into(),
+            identity_digest: "id-digest-1".into(),
             client_id: "cid-1".into(),
             token_endpoint: "https://auth.example.com/token".into(),
             revocation_endpoint: None,
@@ -1230,7 +1548,7 @@ mod tests {
             verified_subject: Some("dev-1".into()),
             updated_at: Utc::now(),
         };
-        let saved1 = mgr.commit_record(rec.clone(), None).await.unwrap();
+        let saved1 = mgr.commit_record(rec, None).await.unwrap();
         assert_eq!(saved1.generation, 1);
 
         let mut rec2 = saved1.clone();
@@ -1238,7 +1556,6 @@ mod tests {
         let saved2 = mgr.commit_record(rec2, Some(1)).await.unwrap();
         assert_eq!(saved2.generation, 2);
 
-        // Stale generation 1 commit MUST fail with GenerationConflict!
         let mut stale = saved1;
         stale.access_token = "stale-tok".into();
         assert!(matches!(

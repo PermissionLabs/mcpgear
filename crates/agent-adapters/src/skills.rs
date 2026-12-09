@@ -43,11 +43,21 @@ pub fn render_server_skill_md(machine_id: &str, srv: &ResolvedServer) -> String 
         .iter()
         .filter(|t| is_safe_tool_name(t) && !t.starts_with("mcpgear_"))
         .collect();
-    if safe_tools.is_empty() {
-        tools_block.push_str("- *(No tools allowlisted in `tools.allow` yet.)*\n");
+    let safe_confirm: Vec<&String> = srv
+        .confirm_tools
+        .iter()
+        .filter(|t| is_safe_tool_name(t) && !t.starts_with("mcpgear_"))
+        .collect();
+    if safe_tools.is_empty() && safe_confirm.is_empty() {
+        tools_block.push_str("- *(No tools allowlisted in `tools.allow` or `tools.confirm` yet.)*\n");
     } else {
         for tool in safe_tools {
             tools_block.push_str(&format!("- `{tool}`\n"));
+        }
+        for tool in safe_confirm {
+            tools_block.push_str(&format!(
+                "- `{tool}` *(confirm-tier: returns exit `7` ticket for human approval)*\n"
+            ));
         }
     }
 
@@ -98,6 +108,20 @@ Invoke via: `mcpgear call {} <tool> --stdin`\n\n\
             .map(mcpgear_core::policy::sanitize_single_line_description)
             .unwrap_or_else(|| "Inspect schema/<tool>.json on demand".into());
         out.push_str(&format!("- `{tool}` — {summary}\n"));
+    }
+    if !srv.confirm_tools.is_empty() {
+        out.push_str("\n## Confirm-Tier Tools (Requires OS Human Presence, Exit 7)\n");
+        for tool in &srv.confirm_tools {
+            if !is_safe_tool_name(tool) || tool.starts_with("mcpgear_") {
+                continue;
+            }
+            let summary = cached_map
+                .get(tool.as_str())
+                .and_then(|d| *d)
+                .map(mcpgear_core::policy::sanitize_single_line_description)
+                .unwrap_or_else(|| "Inspect schema/<tool>.json on demand".into());
+            out.push_str(&format!("- `{tool}` (confirm) — {summary}\n"));
+        }
     }
     out
 }

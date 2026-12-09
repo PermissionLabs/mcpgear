@@ -42,11 +42,13 @@ pub enum RedactChannel {
 struct SecretPattern {
     needle: String,
     replacement: String,
+    generation: u64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SecretScrubber {
     patterns: Vec<SecretPattern>,
+    next_generation: u64,
     max_needle_len: usize,
     short_secret_warnings: Vec<String>,
 }
@@ -57,6 +59,8 @@ impl SecretScrubber {
     }
 
     /// Registers a secret value associated with `server_id`.
+    /// Evicts oldest rotated patterns when hitting `MAX_PATTERNS` so active tokens
+    /// are NEVER silently dropped after repeated OAuth rotations.
     /// Returns `false` if shorter than `MIN_SCRUBBABLE_SECRET_LEN` (12 chars) and records a warning.
     pub fn register_secret(&mut self, server_id: &str, secret: &str) -> bool {
         if secret.len() < MIN_SCRUBBABLE_SECRET_LEN {
@@ -69,6 +73,8 @@ impl SecretScrubber {
             return false;
         }
 
+        self.next_generation = self.next_generation.saturating_add(1);
+        let gen_seq = self.next_generation;
         let replacement = format!("[REDACTED:{server_id}]");
         let mut variants = Vec::new();
         variants.push(secret.to_string());
@@ -90,17 +96,31 @@ impl SecretScrubber {
             if needle.len() < MIN_SCRUBBABLE_SECRET_LEN {
                 continue;
             }
-            if self.patterns.len() >= MAX_PATTERNS {
-                break;
+            if let Some(existing) = self.patterns.iter_mut().find(|p| p.needle == needle) {
+                existing.generation = gen_seq;
+                continue;
             }
-            if !self.patterns.iter().any(|p| p.needle == needle) {
-                self.max_needle_len = self.max_needle_len.max(needle.len());
-                self.patterns.push(SecretPattern {
-                    needle,
-                    replacement: replacement.clone(),
-                });
+            if self.patterns.len() >= MAX_PATTERNS
+                && let Some((oldest_idx, _)) = self
+                    .patterns
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.generation)
+            {
+                self.patterns.swap_remove(oldest_idx);
             }
+            self.patterns.push(SecretPattern {
+                needle,
+                replacement: replacement.clone(),
+                generation: gen_seq,
+            });
         }
+        self.max_needle_len = self
+            .patterns
+            .iter()
+            .map(|p| p.needle.len())
+            .max()
+            .unwrap_or(0);
         self.patterns
             .sort_by_key(|a| std::cmp::Reverse(a.needle.len()));
         true
@@ -317,5 +337,19 @@ mod tests {
         let mut scrubber = SecretScrubber::new();
         assert!(!scrubber.register_secret("foo", "short123"));
         assert_eq!(scrubber.short_secret_warnings().len(), 1);
+    }
+
+    #[test]
+    fn fifo_eviction_keeps_active_secret_scrubbed_after_many_rotations() {
+        let mut scrubber = SecretScrubber::new();
+        for i in 0..60 {
+            let tok = format!("oauth_rotated_token_generation_{i:04}_abcdef");
+            assert!(scrubber.register_secret("linear", &tok));
+        }
+        let latest = "oauth_rotated_token_generation_0059_abcdef";
+        assert_eq!(
+            scrubber.scrub_text(&format!("leak={latest}"), RedactChannel::ToolResult),
+            "leak=[REDACTED:linear]"
+        );
     }
 }

@@ -58,8 +58,9 @@ impl ResolvedServer {
             && !self.deny_tools.contains(tool_name)
     }
 
-    /// Native mode tool filter: requires `ExposeMode::Native | Both` so `mcpgear proxy`
-    /// can NEVER bypass a `folder`-only server's Mode B allowlist!
+    /// Native mode tool filter: requires `ExposeMode::Native | Both` and excludes
+    /// `deny_tools` AND `confirm_tools` (native proxy lacks interactive ticket flow,
+    /// so `ExposeMode::Both` can NEVER bypass confirm-tier gates!).
     pub fn is_native_tool_allowed(&self, tool_name: &str) -> bool {
         if !self.is_active() || !self.supports_native() {
             return false;
@@ -67,7 +68,7 @@ impl ResolvedServer {
         if tool_name.starts_with("mcpgear_") {
             return false;
         }
-        !self.deny_tools.contains(tool_name)
+        !self.deny_tools.contains(tool_name) && !self.confirm_tools.contains(tool_name)
     }
 }
 
@@ -625,12 +626,30 @@ fn validate_binding(
                     ),
                 };
             }
-            if let AuthSpec::Oauth2 { .. } = &spec.auth
-                && (binding.issuer.is_none() || binding.expected_identity.is_none())
-            {
-                return ServerPolicyStatus::BindingInvalid {
-                    reason: "OAuth2 binding must pin issuer and expected_identity".into(),
-                };
+            if let Some(pinned_res) = &binding.resource {
+                let norm_url = url.trim_end_matches('/');
+                let norm_res = pinned_res.trim_end_matches('/');
+                if norm_url != norm_res
+                    && !norm_url.starts_with(&format!("{norm_res}/"))
+                {
+                    return ServerPolicyStatus::BindingInvalid {
+                        reason: format!(
+                            "HTTP URL '{url}' does not match pinned binding.resource '{pinned_res}'"
+                        ),
+                    };
+                }
+            }
+            if let AuthSpec::Oauth2 { .. } = &spec.auth {
+                let has_identity = binding.expected_identity.as_ref().is_some_and(|id| {
+                    id.account_id.as_deref().is_some_and(|s| !s.is_empty())
+                        || id.tenant_id.as_deref().is_some_and(|s| !s.is_empty())
+                        || id.email_domain.as_deref().is_some_and(|s| !s.is_empty())
+                });
+                if binding.issuer.is_none() || !has_identity {
+                    return ServerPolicyStatus::BindingInvalid {
+                        reason: "OAuth2 binding must pin issuer and a non-empty expected_identity (account_id, tenant_id, or email_domain)".into(),
+                    };
+                }
             }
         }
         TransportSpec::Stdio {
