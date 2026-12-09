@@ -12,6 +12,7 @@ tailnet-gateway = []
 
 [dependencies]
 chrono.workspace = true
+dirs.workspace = true
 libc.workspace = true
 mcpgear-auth = { path = "../auth" }
 mcpgear-core = { path = "../core" }

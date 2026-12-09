@@ -166,7 +166,8 @@ enum Commands {
 enum DaemonAction {
     /// Run mcpgeard in the foreground on ~/.local/state/mcpgear/run/data.sock
     Start {
-        /// Skip root-ownership check on /etc/mcpgear/machine.toml (development testing only)
+        /// Skip root-ownership check on /etc/mcpgear/machine.toml (debug builds only)
+        #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         allow_non_root_headless: bool,
     },
@@ -199,9 +200,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Validate { json: as_json } => cmd_validate(&paths, as_json),
         Commands::Daemon { action } => match action {
             DaemonAction::Start {
+                #[cfg(debug_assertions)]
                 allow_non_root_headless,
             } => {
                 let mut dcfg = DaemonConfig::from_paths(paths);
+                #[cfg(debug_assertions)]
                 if allow_non_root_headless {
                     dcfg.enforce_root_ownership = false;
                 }
@@ -688,7 +691,7 @@ fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCo
             .unwrap_or(catalog.defaults.credential_class);
         if cc != CredentialClass::Public {
             eprintln!(
-                "Policy blocked (exit 3): `mcpgear on` for non-public server '{server}' ({cc:?}) requires v0.2 OS human-presence approval; edit machine config manually if intended."
+                "Policy blocked (exit 3): `mcpgear on` for non-public server '{server}' ({cc:?}) requires v0.2 OS human-presence approval. Ask the human operator to update the machine policy."
             );
             return Ok(ExitCode::from(3));
         }
@@ -723,7 +726,16 @@ async fn cmd_call(
     compact: bool,
 ) -> Result<ExitCode> {
     if json_arg.is_some() && use_stdin {
-        eprintln!("Invalid arguments: --json and --stdin are mutually exclusive");
+        eprintln!("Invalid arguments (exit 2, no dispatch): --json and --stdin are mutually exclusive");
+        return Ok(ExitCode::from(2));
+    }
+    if let Some(mb) = max_bytes
+        && mb < mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
+    {
+        eprintln!(
+            "Invalid arguments (exit 2, no dispatch): --max-bytes must be at least {} bytes (got {mb})",
+            mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
+        );
         return Ok(ExitCode::from(2));
     }
 
@@ -795,8 +807,9 @@ async fn cmd_call(
                 match shape_json(&sc, &shape_opts) {
                     Ok(out) => println!("{out}"),
                     Err(e) => {
-                        eprintln!("Output shaping error: {e}");
-                        return Ok(ExitCode::from(2));
+                        // NEVER return exit 2 after dispatch (prevents duplicate write retries!)
+                        eprintln!("Warning: output shaping failed after tool execution ({e}); emitting unshaped redacted JSON");
+                        println!("{}", serde_json::to_string(&sc).unwrap_or_default());
                     }
                 }
             } else {
@@ -804,8 +817,8 @@ async fn cmd_call(
                 match shape_text(&joined, &shape_opts) {
                     Ok(out) => println!("{out}"),
                     Err(e) => {
-                        eprintln!("Output shaping error: {e}");
-                        return Ok(ExitCode::from(2));
+                        eprintln!("Warning: output shaping failed after tool execution ({e}); emitting unshaped redacted text");
+                        println!("{}", mcpgear_core::shaping::strip_ansi_osc(&joined));
                     }
                 }
             }

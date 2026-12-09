@@ -158,7 +158,8 @@ fn sync_codex_toml(
         });
     }
 
-    // Apply ONLY managed changes to the TOML CST so user comments & unrelated tables survive byte-for-byte!
+    // Apply ONLY explicit Insert/Update/Delete changes to the TOML CST so preserved
+    // external edits, comments, and unrelated tables remain intact!
     if !outcome.merged_map.is_empty() && doc.get("mcp_servers").is_none() {
         let mut tbl = Table::new();
         tbl.set_implicit(true);
@@ -166,20 +167,22 @@ fn sync_codex_toml(
     }
 
     if let Some(mcp_tbl) = doc.get_mut("mcp_servers").and_then(Item::as_table_mut) {
-        // Delete removed managed entries
-        let to_remove: Vec<String> = ledger
-            .owned_entries
-            .keys()
-            .filter(|k| !outcome.merged_map.contains_key(*k))
-            .cloned()
-            .collect();
-        for k in to_remove {
-            mcp_tbl.remove(&k);
-        }
-        // Insert/update managed entries
-        for (srv_id, val) in &outcome.next_owned {
-            if let Some(t) = json_object_to_toml_table(val) {
-                mcp_tbl.insert(srv_id, Item::Table(t));
+        use mcpgear_core::merge::MergeChange;
+        for ch in &outcome.changes {
+            match ch {
+                MergeChange::Delete { id } => {
+                    mcp_tbl.remove(id);
+                }
+                MergeChange::Insert { id } | MergeChange::Update { id } => {
+                    if let Some(val) = outcome.next_owned.get(id)
+                        && let Some(t) = json_object_to_toml_table(val)
+                    {
+                        mcp_tbl.insert(id, Item::Table(t));
+                    }
+                }
+                MergeChange::PreserveExternalEdit { .. }
+                | MergeChange::PreserveExternalDelete { .. }
+                | MergeChange::Noop { .. } => {}
             }
         }
     }

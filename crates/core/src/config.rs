@@ -191,6 +191,10 @@ pub struct ServerBinding {
     pub expected_identity: Option<ExpectedIdentity>,
     #[serde(default)]
     pub allowed_secret_refs: BTreeSet<String>,
+    /// Exact pinned mapping of stdio `env` variable name -> allowed `secret_ref`
+    /// (prevents Git from redirecting a secret into `NODE_OPTIONS` / `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES`).
+    #[serde(default)]
+    pub allowed_env_refs: BTreeMap<String, String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -413,15 +417,15 @@ impl McpgearPaths {
             .unwrap_or_else(|| state_dir.join("run"));
 
         let etc_machine = PathBuf::from("/etc/mcpgear/machine.toml");
-        let machine_toml = std::env::var_os("MCPGEAR_MACHINE_TOML")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if etc_machine.exists() {
-                    etc_machine
-                } else {
-                    state_dir.join("machine.toml")
-                }
-            });
+        // Security invariant: if root-owned /etc/mcpgear/machine.toml exists, NEVER let
+        // MCPGEAR_MACHINE_TOML redirect away from it to a user-writable `personal` file!
+        let machine_toml = if etc_machine.exists() {
+            etc_machine
+        } else {
+            std::env::var_os("MCPGEAR_MACHINE_TOML")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("machine.toml"))
+        };
 
         Self {
             config_dir,

@@ -24,8 +24,12 @@ pub enum TransportError {
     Timeout(u64),
     #[error("JSON-RPC protocol error ({code}): {message}")]
     Rpc { code: i64, message: String },
+    #[error("HTTP authentication rejected ({status}): {body}")]
+    AuthRejected { status: u16, body: String },
     #[error("HTTP transport error: {0}")]
     Http(String),
+    #[error("upstream JSON-RPC line exceeded safety limit ({0} bytes)")]
+    LineTooLarge(usize),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
     #[error("io error: {0}")]
@@ -69,8 +73,9 @@ impl StdioSession {
         #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {
-                // Place child into its own process group so reaping cleans wrapper grandchildren.
-                libc::setpgid(0, 0);
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -140,21 +145,53 @@ impl StdioSession {
             self.stdin.write_all(line.as_bytes()).await?;
             self.stdin.flush().await?;
 
+            const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
             loop {
-                let mut resp_line = String::new();
-                let n = self.stdout.read_line(&mut resp_line).await?;
-                if n == 0 {
-                    return Err(TransportError::Closed);
+                let mut raw = Vec::new();
+                let mut total = 0usize;
+                loop {
+                    let avail = self.stdout.fill_buf().await?;
+                    if avail.is_empty() {
+                        if total == 0 {
+                            return Err(TransportError::Closed);
+                        }
+                        break;
+                    }
+                    if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                        total += pos + 1;
+                        if total > MAX_LINE_BYTES {
+                            return Err(TransportError::LineTooLarge(total));
+                        }
+                        raw.extend_from_slice(&avail[..=pos]);
+                        self.stdout.consume(pos + 1);
+                        break;
+                    } else {
+                        let len = avail.len();
+                        total += len;
+                        if total > MAX_LINE_BYTES {
+                            return Err(TransportError::LineTooLarge(total));
+                        }
+                        raw.extend_from_slice(avail);
+                        self.stdout.consume(len);
+                    }
                 }
+                let resp_line = String::from_utf8_lossy(&raw);
                 let trimmed = resp_line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                let msg: JsonRpcResponse = match serde_json::from_str(trimmed) {
+                let raw_val: Value = match serde_json::from_str(trimmed) {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                // Ignore unrelated server notifications while awaiting our response id
+                // Never mistake a server-to-client reverse request (`method` present) for our response!
+                if raw_val.get("method").is_some() {
+                    continue;
+                }
+                let msg: JsonRpcResponse = match serde_json::from_value(raw_val) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
                 if msg.id.as_ref() != Some(&json!(id)) {
                     continue;
                 }
@@ -213,7 +250,8 @@ impl StdioSession {
         serde_json::from_value(res).map_err(TransportError::from)
     }
 
-    /// Graceful SIGTERM to process group -> bounded grace -> SIGKILL escalation.
+    /// Graceful SIGTERM to process group -> bounded grace -> SIGKILL escalation,
+    /// then clears `pgid` so `Drop` never signals a recycled PID.
     pub async fn shutdown(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
@@ -223,7 +261,7 @@ impl StdioSession {
         }
         let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
+        if let Some(pgid) = self.pgid.take() {
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }

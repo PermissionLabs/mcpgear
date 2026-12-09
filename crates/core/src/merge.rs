@@ -204,20 +204,37 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Resolves symlinks (`realpath`) so dotfile symlinks are never replaced by `rename(2)`,
-/// preserves existing file permissions when overwriting, and writes atomically via temp+fsync+rename.
+/// Resolves symlinks (`realpath`, including dangling symlinks) so dotfile symlinks
+/// are never replaced by `rename(2)`, uses exclusive `create_new(true)` temp file creation
+/// (immune to symlink squatting / PID collisions), preserves existing file permissions,
+/// and fsyncs both the file and parent directory.
 pub fn atomic_write_preserving_symlink(target: &Path, content: &[u8]) -> std::io::Result<PathBuf> {
     let resolved = if target.exists() {
         std::fs::canonicalize(target)?
-    } else {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+    } else if target
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        // Preserve dangling symlink target path rather than replacing the symlink itself
+        let link_dest = std::fs::read_link(target)?;
+        if link_dest.is_absolute() {
+            link_dest
+        } else {
+            target
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(link_dest)
         }
+    } else {
         target.to_path_buf()
     };
 
-    let existing_perms = std::fs::metadata(&resolved).ok().map(|m| m.permissions());
+    if let Some(parent) = resolved.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
 
+    let existing_perms = std::fs::metadata(&resolved).ok().map(|m| m.permissions());
     let parent = resolved
         .parent()
         .ok_or_else(|| std::io::Error::other("target path has no parent directory"))?;
@@ -225,25 +242,58 @@ pub fn atomic_write_preserving_symlink(target: &Path, content: &[u8]) -> std::io
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
-    let tmp_path = parent.join(format!(".{file_name}.mcpgear-tmp-{}", std::process::id()));
+
+    let mut tmp_path = None;
+    let mut created_file = None;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..16u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.mcpgear-tmp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                created_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let tmp_path = tmp_path.ok_or_else(|| std::io::Error::other("failed to allocate temp file"))?;
+    let mut file = created_file.expect("file opened");
 
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&tmp_path)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Some(perms) = existing_perms {
-                file.set_permissions(perms)?;
-            } else {
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
         }
-        file.write_all(content)?;
-        file.sync_all()?;
+        if let Err(e) = file.write_all(content).and_then(|_| file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
     }
 
-    std::fs::rename(&tmp_path, &resolved)?;
+    if let Err(e) = std::fs::rename(&tmp_path, &resolved) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(resolved)
 }
 

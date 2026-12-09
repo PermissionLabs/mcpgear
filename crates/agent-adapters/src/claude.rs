@@ -152,11 +152,16 @@ pub(crate) fn sync_json_mcp_servers(
             reason: "root JSON must be an object".into(),
         })?;
 
-    let theirs = root_obj
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_else(Map::new);
+    let theirs = match root_obj.get("mcpServers") {
+        None => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => {
+            return Err(AdapterError::InvalidStructure {
+                path: target_path.to_path_buf(),
+                reason: "'mcpServers' field must be a JSON object".into(),
+            });
+        }
+    };
 
     let ledger = state.targets.get(&key).cloned().unwrap_or_default();
     let outcome = three_way_merge_map(&ledger.owned_entries, &theirs, ours, force_ids);

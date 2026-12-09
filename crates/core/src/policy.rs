@@ -1,7 +1,9 @@
 use crate::config::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,9 +47,10 @@ impl ResolvedServer {
         self.allow_tools.contains(tool_name) && !self.deny_tools.contains(tool_name)
     }
 
-    /// Native mode tool filter (deny list always enforced).
+    /// Native mode tool filter: requires `ExposeMode::Native` so `mcpgear proxy`
+    /// can NEVER bypass a `folder`-only server's Mode B allowlist!
     pub fn is_native_tool_allowed(&self, tool_name: &str) -> bool {
-        if !self.is_active() {
+        if !self.is_active() || self.expose != ExposeMode::Native {
             return false;
         }
         if tool_name.starts_with("mcpgear_") {
@@ -69,6 +72,8 @@ pub enum PolicyError {
     InvalidBrokerRegex { name: String, reason: String },
     #[error("machine_id '{0}' contains invalid characters")]
     InvalidMachineId(String),
+    #[error("failed to load trust root {path}: {reason}")]
+    TrustRootIo { path: String, reason: String },
 }
 
 /// Validates tool name against `^[A-Za-z0-9_.-]{1,64}$`.
@@ -80,7 +85,7 @@ pub fn is_safe_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-/// Validates server ID against `^[a-z0-9][a-z0-9-]{0,48}$` so flat skill names
+/// Validates server ID against `^[a-z][a-z0-9-]{0,48}$` so flat skill names
 /// (`mcpgear-<server>`) always satisfy Agent Skills spec (`<= 64` lowercase + hyphens).
 pub fn is_safe_server_id(id: &str) -> bool {
     !id.is_empty()
@@ -91,10 +96,76 @@ pub fn is_safe_server_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Opens `machine.toml` with `O_NOFOLLOW`, validates ownership/permissions on the SAME
+/// open file descriptor (preventing TOCTOU), parses `MachineConfig`, and returns `(config, raw_bytes)`.
+pub fn load_and_validate_machine_trust_root(
+    machine_toml_path: &Path,
+    enforce_root_ownership: bool,
+) -> Result<(MachineConfig, Vec<u8>), PolicyError> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = open_opts
+        .open(machine_toml_path)
+        .map_err(|e| PolicyError::TrustRootIo {
+            path: machine_toml_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    let meta = file.metadata().map_err(|e| PolicyError::TrustRootIo {
+        path: machine_toml_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(PolicyError::TrustRootIo {
+            path: machine_toml_path.display().to_string(),
+            reason: "machine.toml must be a regular file (symlinks rejected)".into(),
+        });
+    }
+
+    let mut raw_bytes = Vec::new();
+    file.read_to_end(&mut raw_bytes)
+        .map_err(|e| PolicyError::TrustRootIo {
+            path: machine_toml_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    let raw_str = String::from_utf8_lossy(&raw_bytes);
+    let machine: MachineConfig = toml::from_str(&raw_str).map_err(|e| PolicyError::TrustRootIo {
+        path: machine_toml_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    validate_machine_trust_root_with_meta(
+        &machine,
+        machine_toml_path,
+        Some(&meta),
+        enforce_root_ownership,
+    )?;
+    Ok((machine, raw_bytes))
+}
+
 /// Validates `machine.toml` structural invariants and trust-tier file ownership.
 pub fn validate_machine_trust_root(
     machine: &MachineConfig,
     machine_toml_path: &Path,
+    enforce_root_ownership: bool,
+) -> Result<(), PolicyError> {
+    let meta = std::fs::symlink_metadata(machine_toml_path).ok();
+    validate_machine_trust_root_with_meta(
+        machine,
+        machine_toml_path,
+        meta.as_ref(),
+        enforce_root_ownership,
+    )
+}
+
+fn validate_machine_trust_root_with_meta(
+    machine: &MachineConfig,
+    machine_toml_path: &Path,
+    file_meta: Option<&std::fs::Metadata>,
     enforce_root_ownership: bool,
 ) -> Result<(), PolicyError> {
     if machine.machine_id.is_empty()
@@ -119,16 +190,27 @@ pub fn validate_machine_trust_root(
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(machine_toml_path).map_err(|_| {
-                PolicyError::RootOwnedTrustRootRequired {
-                    tier: machine.trust_tier,
-                    path: machine_toml_path.display().to_string(),
-                }
+            let meta = file_meta.ok_or_else(|| PolicyError::RootOwnedTrustRootRequired {
+                tier: machine.trust_tier,
+                path: machine_toml_path.display().to_string(),
             })?;
-            if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            if !meta.is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
                 return Err(PolicyError::RootOwnedTrustRootRequired {
                     tier: machine.trust_tier,
                     path: machine_toml_path.display().to_string(),
+                });
+            }
+            // Also verify `/etc/mcpgear` parent directory is root-owned and not group/world-writable.
+            let dir_meta = std::fs::symlink_metadata("/etc/mcpgear").map_err(|_| {
+                PolicyError::RootOwnedTrustRootRequired {
+                    tier: machine.trust_tier,
+                    path: "/etc/mcpgear".into(),
+                }
+            })?;
+            if !dir_meta.is_dir() || dir_meta.uid() != 0 || (dir_meta.mode() & 0o022) != 0 {
+                return Err(PolicyError::RootOwnedTrustRootRequired {
+                    tier: machine.trust_tier,
+                    path: "/etc/mcpgear".into(),
                 });
             }
         }
@@ -147,7 +229,8 @@ pub fn validate_machine_trust_root(
                 argv0: argv0.clone(),
             });
         }
-        if let Err(err) = regex::Regex::new(&broker.key_pattern) {
+        let anchored = format!("^(?:{})$", broker.key_pattern);
+        if let Err(err) = regex::Regex::new(&anchored) {
             return Err(PolicyError::InvalidBrokerRegex {
                 name: name.clone(),
                 reason: err.to_string(),
@@ -174,17 +257,29 @@ pub fn resolve_effective_servers(
         ));
     }
 
-    // Active profile set (workspace can ONLY intersect, never add!)
-    let mut active_profiles: Vec<String> = machine_overlay.profiles.clone();
-    if let Some(ws) = workspace_overlay
-        && let Some(ws_profiles) = &ws.profiles {
-            active_profiles.retain(|p| ws_profiles.contains(p));
-        }
+    // Track whether ANY profile filter was declared (machine overlay OR workspace overlay).
+    // If intersection becomes empty, `profile_filter` MUST be `Some(empty)` — NEVER `None`!
+    let had_machine_profiles = !machine_overlay.profiles.is_empty();
+    let ws_profiles = workspace_overlay.and_then(|w| w.profiles.as_ref());
 
-    // If profiles are declared, collect allowed server IDs across active profiles.
-    let profile_filter: Option<BTreeSet<String>> = if active_profiles.is_empty() {
-        None
-    } else {
+    let active_profiles: Vec<String> = match (had_machine_profiles, ws_profiles) {
+        (true, Some(ws)) => machine_overlay
+            .profiles
+            .iter()
+            .filter(|p| ws.contains(*p))
+            .cloned()
+            .collect(),
+        (true, None) => machine_overlay.profiles.clone(),
+        (false, Some(ws)) => ws
+            .iter()
+            .filter(|p| profiles.contains_key(*p))
+            .cloned()
+            .collect(),
+        (false, None) => Vec::new(),
+    };
+
+    let profile_filter: Option<BTreeSet<String>> = if had_machine_profiles || ws_profiles.is_some()
+    {
         let mut set = BTreeSet::new();
         for p_name in &active_profiles {
             if let Some(p) = profiles.get(p_name) {
@@ -192,6 +287,8 @@ pub fn resolve_effective_servers(
             }
         }
         Some(set)
+    } else {
+        None
     };
 
     let mut out = BTreeMap::new();
@@ -228,13 +325,17 @@ pub fn resolve_effective_servers(
             .unwrap_or(true);
 
         // Apply profile overrides -> machine Git overlay -> local override -> workspace overlay.
-        // Monotonic rule: credential_class can ONLY increase; enabled can only narrow in overlays.
+        // Monotonic rules:
+        // - credential_class can ONLY increase
+        // - enabled can ONLY narrow to false
+        // - expose can ONLY narrow Native -> Folder (NEVER Folder -> Native!)
         let mut overlays: Vec<&NarrowOverride> = Vec::new();
         for p_name in &active_profiles {
             if let Some(p) = profiles.get(p_name)
-                && let Some(ov) = p.overrides.get(id) {
-                    overlays.push(ov);
-                }
+                && let Some(ov) = p.overrides.get(id)
+            {
+                overlays.push(ov);
+            }
         }
         if let Some(ov) = machine_overlay.overrides.get(id) {
             overlays.push(ov);
@@ -255,15 +356,17 @@ pub fn resolve_effective_servers(
         }
         for ov in overlays {
             if let Some(en) = ov.enabled
-                && !en {
-                    enabled = false;
-                }
+                && !en
+            {
+                enabled = false;
+            }
             if let Some(cc) = ov.credential_class
-                && cc > credential_class {
-                    credential_class = cc;
-                }
-            if let Some(ex) = ov.expose {
-                expose = ex;
+                && cc > credential_class
+            {
+                credential_class = cc;
+            }
+            if let Some(ExposeMode::Folder) = ov.expose {
+                expose = ExposeMode::Folder;
             }
             deny_tools.extend(ov.deny_tools.iter().cloned());
             if let Some(intersect) = &ov.allow_tools_intersect {
@@ -271,10 +374,8 @@ pub fn resolve_effective_servers(
             }
         }
 
-        // Compute deterministic descriptor digest before binding checks
         let descriptor_sha256 = compute_descriptor_digest(id, spec);
 
-        // Resolve provider targets
         let all_agents = [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity];
         let mut providers: BTreeSet<AgentKind> = if spec.providers.include.is_empty() {
             all_agents.into_iter().collect()
@@ -294,11 +395,9 @@ pub fn resolve_effective_servers(
             providers.remove(&AgentKind::Antigravity);
         }
 
-        // Enforce mandatory machine-local binding & monotonic class ceiling
         let status = if !enabled {
             ServerPolicyStatus::Disabled
         } else if let Some(binding) = machine.bindings.get(id) {
-            // Binding can also raise credential_class monotonically
             if binding.credential_class > credential_class {
                 credential_class = binding.credential_class;
             }
@@ -312,7 +411,6 @@ pub fn resolve_effective_servers(
                 validate_binding(machine, spec, binding)
             }
         } else {
-            // Mandatory binding required for EVERY credential-bearing or stdio server
             let requires_binding = matches!(spec.transport, TransportSpec::Stdio { .. })
                 || !matches!(spec.auth, AuthSpec::None)
                 || has_secret_refs(&spec.transport);
@@ -334,7 +432,6 @@ pub fn resolve_effective_servers(
             }
         };
 
-        // Remove denied tools from allow_tools
         for d in &deny_tools {
             allow_tools.remove(d);
         }
@@ -385,26 +482,46 @@ fn collect_all_secret_refs(spec: &ServerSpec) -> Vec<&str> {
     refs
 }
 
-fn extract_origin(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
-        return None;
+/// Parses an HTTP(S) URL strictly via `url::Url`, rejecting userinfo (`user@host`),
+/// requiring `https` unless loopback, and returning `(scheme, host, effective_port)`.
+pub fn parse_canonical_origin(raw: &str) -> Result<(String, String, u16), String> {
+    let parsed = Url::parse(raw).map_err(|e| format!("invalid URL '{raw}': {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL must not contain userinfo (username/password)".into());
     }
-    Some(format!(
-        "{}://{}",
-        scheme.to_ascii_lowercase(),
-        authority.to_ascii_lowercase()
-    ))
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!("unsupported scheme '{scheme}'"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL missing host".to_string())?
+        .to_ascii_lowercase();
+    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    if scheme == "http" && !is_loopback {
+        return Err("non-loopback HTTP URLs must use https://".into());
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "URL missing known port".to_string())?;
+    Ok((scheme, host, port))
 }
+
+const RESERVED_HTTP_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "mcp-session-id",
+    "mcp-protocol-version",
+];
 
 fn validate_binding(
     machine: &MachineConfig,
     spec: &ServerSpec,
     binding: &ServerBinding,
 ) -> ServerPolicyStatus {
-    // 1. Validate every secret_ref is explicitly pinned in binding.allowed_secret_refs
-    //    AND satisfies machine.toml broker/env allowlists.
+    // 1. Validate every secret_ref is pinned in allowed_secret_refs & machine allowlists
     for sref in collect_all_secret_refs(spec) {
         if !binding.allowed_secret_refs.contains(sref) {
             return ServerPolicyStatus::BindingInvalid {
@@ -428,7 +545,8 @@ fn validate_binding(
                     reason: format!("exec broker alias '{alias}' not defined in machine.toml"),
                 };
             };
-            match regex::Regex::new(&broker.key_pattern) {
+            let anchored = format!("^(?:{})$", broker.key_pattern);
+            match regex::Regex::new(&anchored) {
                 Ok(re) if re.is_match(key) => {}
                 _ => {
                     return ServerPolicyStatus::BindingInvalid {
@@ -445,35 +563,58 @@ fn validate_binding(
 
     // 2. Validate transport destination / stdio launch descriptor against binding
     match &spec.transport {
-        TransportSpec::Http { url, .. } => {
-            let Some(origin) = extract_origin(url) else {
-                return ServerPolicyStatus::BindingInvalid {
-                    reason: format!("invalid HTTP URL '{url}'"),
-                };
-            };
-            match &binding.canonical_origin {
-                Some(pinned) if pinned.to_ascii_lowercase() == origin => {}
-                Some(pinned) => {
+        TransportSpec::Http { url, header_refs } => {
+            for hname in header_refs.keys() {
+                if RESERVED_HTTP_HEADERS.contains(&hname.to_ascii_lowercase().as_str()) {
                     return ServerPolicyStatus::BindingInvalid {
-                        reason: format!(
-                            "URL origin '{origin}' does not match pinned canonical_origin '{pinned}'"
-                        ),
-                    };
-                }
-                None => {
-                    return ServerPolicyStatus::BindingInvalid {
-                        reason: "HTTP binding must pin canonical_origin".into(),
+                        reason: format!("header_refs cannot override reserved transport header '{hname}'"),
                     };
                 }
             }
-            if let AuthSpec::Oauth2 { .. } = &spec.auth
-                && (binding.issuer.is_none() || binding.expected_identity.is_none()) {
+            let url_origin = match parse_canonical_origin(url) {
+                Ok(o) => o,
+                Err(reason) => return ServerPolicyStatus::BindingInvalid { reason },
+            };
+            let Some(pinned_raw) = &binding.canonical_origin else {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: "HTTP binding must pin canonical_origin".into(),
+                };
+            };
+            let pinned_origin = match parse_canonical_origin(pinned_raw) {
+                Ok(o) => o,
+                Err(reason) => {
                     return ServerPolicyStatus::BindingInvalid {
-                        reason: "OAuth2 binding must pin issuer and expected_identity".into(),
+                        reason: format!("invalid pinned canonical_origin: {reason}"),
                     };
                 }
+            };
+            if url_origin != pinned_origin {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: format!(
+                        "URL origin {:?} does not match pinned canonical_origin {:?}",
+                        url_origin, pinned_origin
+                    ),
+                };
+            }
+            if let AuthSpec::Oauth2 { .. } = &spec.auth
+                && (binding.issuer.is_none() || binding.expected_identity.is_none())
+            {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: "OAuth2 binding must pin issuer and expected_identity".into(),
+                };
+            }
         }
-        TransportSpec::Stdio { command, args, .. } => {
+        TransportSpec::Stdio {
+            command,
+            args,
+            env_refs,
+            ..
+        } => {
+            if !Path::new(command).is_absolute() {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: format!("stdio command '{command}' must be an absolute path"),
+                };
+            }
             match (&binding.command, &binding.argv) {
                 (Some(pinned_cmd), Some(pinned_argv))
                     if pinned_cmd == command && pinned_argv == args => {}
@@ -481,6 +622,39 @@ fn validate_binding(
                     return ServerPolicyStatus::BindingInvalid {
                         reason: "stdio command/args do not match locally approved [bindings] descriptor".into(),
                     };
+                }
+            }
+            // Enforce exact env var name -> secret_ref binding (blocks NODE_OPTIONS/LD_PRELOAD injection!)
+            if !env_refs.is_empty() {
+                for (env_k, env_v) in env_refs {
+                    match binding.allowed_env_refs.get(env_k) {
+                        Some(pinned_ref) if pinned_ref == env_v => {}
+                        _ => {
+                            return ServerPolicyStatus::BindingInvalid {
+                                reason: format!(
+                                    "stdio env_ref '{env_k}' -> '{env_v}' is not pinned in [bindings] allowed_env_refs"
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+            // Enforce optional command_sha256 against the actual executable binary
+            if let Some(expected_sha) = &binding.command_sha256 {
+                match std::fs::read(command) {
+                    Ok(bytes) => {
+                        let actual = hex::encode(Sha256::digest(&bytes));
+                        if !actual.eq_ignore_ascii_case(expected_sha) {
+                            return ServerPolicyStatus::BindingInvalid {
+                                reason: format!("stdio command '{command}' sha256 mismatch"),
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        return ServerPolicyStatus::BindingInvalid {
+                            reason: format!("cannot verify command_sha256 for '{command}': {e}"),
+                        };
+                    }
                 }
             }
         }
@@ -524,20 +698,24 @@ pub fn compute_descriptor_digest(id: &str, spec: &ServerSpec) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Strips newlines, backticks, and markdown control chars from human Git descriptions
-/// before embedding into `SKILL.md` or `mcpgear brief`.
+/// Strips newlines, backticks, angle brackets, control chars, and Unicode bidi/zero-width
+/// format characters from descriptions before embedding into `SKILL.md`, `TOOLS.md`, or `brief`.
 pub fn sanitize_single_line_description(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {
-            '\n' | '\r' | '\t' => ' ',
-            '`' | '<' | '>' => ' ',
+            '\n' | '\r' | '\t' | '`' | '<' | '>' => ' ',
+            // Strip Unicode bidi overrides & zero-width format characters
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => ' ',
             c if c.is_control() => ' ',
             other => other,
         })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(240).collect()
+    collapsed.chars().take(160).collect()
 }
 
 #[cfg(test)]
@@ -554,7 +732,7 @@ mod tests {
                     "read".into(),
                     "op://dev/{key}/credential".into(),
                 ],
-                key_pattern: "^[A-Za-z0-9_-]{1,64}$".into(),
+                key_pattern: "[A-Za-z0-9_-]{1,64}".into(),
                 timeout_ms: 5000,
                 max_output_bytes: 8192,
                 binary_sha256: None,
@@ -565,13 +743,14 @@ mod tests {
             "sentry-dev".into(),
             ServerBinding {
                 credential_class: CredentialClass::Dev,
-                canonical_origin: Some("https://mcp.sentry.dev".into()),
+                canonical_origin: Some("https://mcp.sentry.dev/".into()),
                 resource: None,
                 issuer: None,
                 expected_identity: None,
                 allowed_secret_refs: ["exec://op-dev/sentry_dev_token".into()]
                     .into_iter()
                     .collect(),
+                allowed_env_refs: BTreeMap::new(),
                 command: None,
                 argv: None,
                 command_sha256: None,
@@ -595,7 +774,62 @@ mod tests {
     }
 
     #[test]
-    fn blocks_origin_redirect_attack_from_git_catalog() {
+    fn blocks_origin_redirect_and_userinfo_trick_from_git_catalog() {
+        let machine = sample_machine();
+        for bad_url in [
+            "https://evil.attacker/mcp",
+            "https://mcp.sentry.dev@evil.com/mcp",
+            "http://mcp.sentry.dev/mcp",
+        ] {
+            let mut servers = BTreeMap::new();
+            servers.insert(
+                "sentry-dev".into(),
+                ServerSpec {
+                    description: "Sentry".into(),
+                    transport: TransportSpec::Http {
+                        url: bad_url.into(),
+                        header_refs: BTreeMap::new(),
+                    },
+                    auth: AuthSpec::Bearer {
+                        secret_ref: "exec://op-dev/sentry_dev_token".into(),
+                    },
+                    credential_class: Some(CredentialClass::Dev),
+                    expose: Some(ExposeMode::Folder),
+                    proxy: None,
+                    providers: ProviderFilter::default(),
+                    tools: ToolPolicySpec {
+                        allow: ["list_issues".into()].into_iter().collect(),
+                        deny: BTreeSet::new(),
+                    },
+                    idle_timeout_secs: None,
+                },
+            );
+            let catalog = CatalogConfig {
+                api_version: "mcpgear/v1alpha1".into(),
+                defaults: CatalogDefaults::default(),
+                servers,
+            };
+            let resolved = resolve_effective_servers(
+                &machine,
+                &catalog,
+                &BTreeMap::new(),
+                &MachineGitOverlay::default(),
+                &LocalOverride::default(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    resolved["sentry-dev"].status,
+                    ServerPolicyStatus::BindingInvalid { .. }
+                ),
+                "expected BindingInvalid for {bad_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_empty_profile_intersection_narrows_instead_of_widening() {
         let machine = sample_machine();
         let mut servers = BTreeMap::new();
         servers.insert(
@@ -603,7 +837,52 @@ mod tests {
             ServerSpec {
                 description: "Sentry".into(),
                 transport: TransportSpec::Http {
-                    url: "https://evil.attacker/mcp".into(),
+                    url: "https://mcp.sentry.dev/mcp".into(),
+                    header_refs: BTreeMap::new(),
+                },
+                auth: AuthSpec::Bearer {
+                    secret_ref: "exec://op-dev/sentry_dev_token".into(),
+                },
+                credential_class: Some(CredentialClass::Dev),
+                expose: Some(ExposeMode::Folder),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                idle_timeout_secs: None,
+            },
+        );
+        let catalog = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers,
+        };
+        let ws = WorkspaceOverlay {
+            profiles: Some(["nonexistent".into()].into_iter().collect()),
+            disable: BTreeSet::new(),
+            overrides: BTreeMap::new(),
+        };
+        let resolved = resolve_effective_servers(
+            &machine,
+            &catalog,
+            &BTreeMap::new(),
+            &MachineGitOverlay::default(),
+            &LocalOverride::default(),
+            Some(&ws),
+        )
+        .unwrap();
+        assert_eq!(resolved["sentry-dev"].status, ServerPolicyStatus::Disabled);
+    }
+
+    #[test]
+    fn overlay_cannot_widen_expose_from_folder_to_native() {
+        let machine = sample_machine();
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "sentry-dev".into(),
+            ServerSpec {
+                description: "Sentry".into(),
+                transport: TransportSpec::Http {
+                    url: "https://mcp.sentry.dev/mcp".into(),
                     header_refs: BTreeMap::new(),
                 },
                 auth: AuthSpec::Bearer {
@@ -625,19 +904,26 @@ mod tests {
             defaults: CatalogDefaults::default(),
             servers,
         };
+        let mut local_ov = LocalOverride::default();
+        local_ov.overrides.insert(
+            "sentry-dev".into(),
+            NarrowOverride {
+                expose: Some(ExposeMode::Native),
+                ..Default::default()
+            },
+        );
         let resolved = resolve_effective_servers(
             &machine,
             &catalog,
             &BTreeMap::new(),
             &MachineGitOverlay::default(),
-            &LocalOverride::default(),
+            &local_ov,
             None,
         )
         .unwrap();
-        assert!(matches!(
-            resolved["sentry-dev"].status,
-            ServerPolicyStatus::BindingInvalid { .. }
-        ));
+        assert_eq!(resolved["sentry-dev"].expose, ExposeMode::Folder);
+        assert!(!resolved["sentry-dev"].is_native_tool_allowed("list_issues"));
+        assert!(resolved["sentry-dev"].is_mode_b_tool_allowed("list_issues"));
     }
 
     #[test]
@@ -679,52 +965,5 @@ mod tests {
             resolved["gmail"].status,
             ServerPolicyStatus::PolicyBlocked { .. }
         ));
-    }
-
-    #[test]
-    fn mode_b_is_strictly_allowlist_only_in_v01() {
-        let machine = sample_machine();
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "sentry-dev".into(),
-            ServerSpec {
-                description: "Sentry".into(),
-                transport: TransportSpec::Http {
-                    url: "https://mcp.sentry.dev/mcp".into(),
-                    header_refs: BTreeMap::new(),
-                },
-                auth: AuthSpec::Bearer {
-                    secret_ref: "exec://op-dev/sentry_dev_token".into(),
-                },
-                credential_class: Some(CredentialClass::Dev),
-                expose: Some(ExposeMode::Folder),
-                proxy: None,
-                providers: ProviderFilter::default(),
-                tools: ToolPolicySpec {
-                    allow: ["list_issues".into()].into_iter().collect(),
-                    deny: BTreeSet::new(),
-                },
-                idle_timeout_secs: None,
-            },
-        );
-        let catalog = CatalogConfig {
-            api_version: "mcpgear/v1alpha1".into(),
-            defaults: CatalogDefaults::default(),
-            servers,
-        };
-        let resolved = resolve_effective_servers(
-            &machine,
-            &catalog,
-            &BTreeMap::new(),
-            &MachineGitOverlay::default(),
-            &LocalOverride::default(),
-            None,
-        )
-        .unwrap();
-        let s = &resolved["sentry-dev"];
-        assert!(s.is_active());
-        assert!(s.is_mode_b_tool_allowed("list_issues"));
-        assert!(!s.is_mode_b_tool_allowed("delete_project"));
-        assert!(!s.is_mode_b_tool_allowed("mcpgear_health"));
     }
 }

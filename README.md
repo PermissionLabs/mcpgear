@@ -159,7 +159,7 @@ defaults:
   expose: native
   proxy: uds
   credential_class: personal
-  idle_timeout: "5m"
+  idle_timeout_secs: 300
 
 servers:
   playwright:

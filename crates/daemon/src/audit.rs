@@ -49,16 +49,14 @@ pub fn append_audit_event(
     };
     if let Ok(raw) = serde_json::to_string(&event) {
         let safe = scrubber.scrub_payload(&raw, RedactChannel::Diagnostic);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.create(true).append(true);
+        #[cfg(unix)]
         {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        if let Ok(mut f) = open_opts.open(path) {
             let _ = writeln!(f, "{safe}");
         }
     }

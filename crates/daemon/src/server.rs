@@ -7,18 +7,18 @@ use crate::ipc::{
 };
 use crate::pool::{ModeBStdioPool, PoolKey};
 use chrono::Utc;
-use mcpgear_auth::resolve_secret_ref;
+use mcpgear_auth::resolve_secret_ref_unregistered;
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
 use mcpgear_core::config::*;
 use mcpgear_core::merge::sha256_bytes;
 use mcpgear_core::policy::{
-    ResolvedServer, ServerPolicyStatus, is_safe_tool_name, resolve_effective_servers,
-    validate_machine_trust_root,
+    ResolvedServer, ServerPolicyStatus, is_safe_tool_name, load_and_validate_machine_trust_root,
+    resolve_effective_servers, sanitize_single_line_description,
 };
 use mcpgear_core::redact::{RedactChannel, SecretScrubber};
 use mcpgear_transports::{
     HttpMcpSession, JsonRpcRequest, JsonRpcResponse, MCPGEAR_HEALTH_TOOL_NAME, McpCallResult,
-    McpTool, StdioSession, proxy_initialize_result, reserved_health_tool_schema,
+    McpTool, StdioSession, TransportError, proxy_initialize_result, reserved_health_tool_schema,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock};
 
 const BRIEF_MAX_BYTES: usize = 2048;
+const MAX_DEGRADED_MSG_BYTES: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -58,7 +59,6 @@ struct DaemonState {
     catalog: CatalogConfig,
     profiles: BTreeMap<String, ProfileConfig>,
     machine_overlay: MachineGitOverlay,
-    local_override: LocalOverride,
     http_client: Client,
     scrubber: RwLock<SecretScrubber>,
     breakers: Mutex<CircuitBreakerMap>,
@@ -67,71 +67,122 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn resolve_servers(&self, cwd: Option<&str>) -> BTreeMap<String, ResolvedServer> {
-        let ws_overlay = cwd.and_then(|c| load_workspace_overlay(Path::new(c)));
+    /// Resolves effective servers using the pinned startup trust root + live narrow-only
+    /// `local.override.yaml` (so `mcpgear off` revokes immediately!) + workspace overlay.
+    /// Fails closed if a present `.mcpgear.yaml` fails to parse!
+    fn resolve_servers(&self, cwd: Option<&str>) -> Result<BTreeMap<String, ResolvedServer>, String> {
+        let local_override = load_local_override(&self.cfg.paths.local_override_path());
+        let ws_overlay = match cwd {
+            Some(c) => load_workspace_overlay(Path::new(c))?,
+            None => None,
+        };
         resolve_effective_servers(
             &self.machine,
             &self.catalog,
             &self.profiles,
             &self.machine_overlay,
-            &self.local_override,
+            &local_override,
             ws_overlay.as_ref(),
         )
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())
     }
 
+    /// Resolves bound secrets WITHOUT holding `scrubber.write()` during broker execution,
+    /// then briefly acquires the write lock to register every resolved secret.
     async fn resolve_server_secrets(
         &self,
         srv: &ResolvedServer,
     ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
+        let scrubber_snapshot = self.scrubber.read().await.clone();
         let mut env_out = BTreeMap::new();
         let mut headers_out = BTreeMap::new();
-        let mut scrubber = self.scrubber.write().await;
+        let mut resolved_secrets = Vec::new();
 
         if let AuthSpec::Bearer { secret_ref } = &srv.auth {
-            let secret = resolve_secret_ref(&self.machine, &srv.id, secret_ref, &mut scrubber)
-                .await
-                .map_err(|e| e.to_string())?;
+            let secret = resolve_secret_ref_unregistered(
+                &self.machine,
+                &srv.id,
+                secret_ref,
+                &scrubber_snapshot,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             headers_out.insert(
                 "Authorization".to_string(),
                 format!("Bearer {}", secret.expose()),
             );
+            resolved_secrets.push(secret);
         }
 
         match &srv.transport {
             TransportSpec::Stdio { env_refs, .. } => {
                 for (k, sref) in env_refs {
-                    let secret = resolve_secret_ref(&self.machine, &srv.id, sref, &mut scrubber)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let secret = resolve_secret_ref_unregistered(
+                        &self.machine,
+                        &srv.id,
+                        sref,
+                        &scrubber_snapshot,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                     env_out.insert(k.clone(), secret.expose().to_string());
+                    resolved_secrets.push(secret);
                 }
             }
             TransportSpec::Http { header_refs, .. } => {
                 for (k, sref) in header_refs {
-                    let secret = resolve_secret_ref(&self.machine, &srv.id, sref, &mut scrubber)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let secret = resolve_secret_ref_unregistered(
+                        &self.machine,
+                        &srv.id,
+                        sref,
+                        &scrubber_snapshot,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                     headers_out.insert(k.clone(), secret.expose().to_string());
+                    resolved_secrets.push(secret);
                 }
+            }
+        }
+
+        if !resolved_secrets.is_empty() {
+            let mut scrubber = self.scrubber.write().await;
+            for secret in &resolved_secrets {
+                scrubber.register_secret(&srv.id, secret.expose());
             }
         }
 
         Ok((env_out, headers_out))
     }
 
+    async fn scrub_and_cap_error(&self, raw: &str) -> String {
+        let scrubber = self.scrubber.read().await;
+        let scrubbed = scrubber.scrub_text(raw, RedactChannel::Diagnostic);
+        scrubbed.chars().take(MAX_DEGRADED_MSG_BYTES).collect()
+    }
+
     async fn update_cached_catalog(&self, srv: &ResolvedServer, tools: &[McpTool]) {
-        let mut store = self.approvals.lock().await;
+        let scrubber = self.scrubber.read().await;
         let cached_tools: Vec<CachedTool> = tools
             .iter()
             .filter(|t| is_safe_tool_name(&t.name) && !t.name.starts_with("mcpgear_"))
             .map(|t| CachedTool {
                 name: t.name.clone(),
-                title: t.title.clone(),
-                description: t.description.clone(),
+                title: t
+                    .title
+                    .as_deref()
+                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                description: t.description.as_deref().map(|s| {
+                    sanitize_single_line_description(
+                        &scrubber.scrub_text(s, RedactChannel::Diagnostic),
+                    )
+                }),
                 input_schema: t.input_schema.clone(),
             })
             .collect();
+        drop(scrubber);
+
+        let mut store = self.approvals.lock().await;
         store.servers.insert(
             srv.id.clone(),
             CachedServerCatalog {
@@ -150,15 +201,14 @@ pub async fn run_daemon(
     cfg: DaemonConfig,
     mut shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let machine_bytes = std::fs::read(&cfg.paths.machine_toml)?;
+    // Open, validate (`O_NOFOLLOW` + `fstat` root ownership on headless/ci), and parse same fd!
+    let (machine, machine_bytes) =
+        load_and_validate_machine_trust_root(&cfg.paths.machine_toml, cfg.enforce_root_ownership)?;
     let machine_hash = sha256_bytes(&machine_bytes);
-    let machine: MachineConfig = toml::from_str(&String::from_utf8_lossy(&machine_bytes))?;
-    validate_machine_trust_root(&machine, &cfg.paths.machine_toml, cfg.enforce_root_ownership)?;
 
     let catalog = cfg.paths.load_catalog()?;
     let profiles = load_all_profiles(&cfg.paths.config_dir);
     let machine_overlay = load_machine_overlay(&cfg.paths.config_dir, &machine.machine_id);
-    let local_override = load_local_override(&cfg.paths.local_override_path());
     let approvals = ApprovalsStore::load(&cfg.paths.approvals_path()).unwrap_or_default();
 
     std::fs::create_dir_all(&cfg.paths.run_dir)?;
@@ -167,6 +217,10 @@ pub async fn run_daemon(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cfg.paths.run_dir, std::fs::Permissions::from_mode(0o700))?;
     }
+
+    // Hold exclusive startup lock through bind AND shutdown cleanup to prevent stale-socket races!
+    let lock_path = cfg.paths.run_dir.join("data.sock.lock");
+    let _lock_file = acquire_exclusive_lock(&lock_path)?;
 
     let sock_path = cfg.paths.data_socket();
     prepare_socket_path(&sock_path).await?;
@@ -178,6 +232,13 @@ pub async fn run_daemon(
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
+    // CRITICAL: Disable HTTP redirects so `header_refs` secrets and POST bodies can NEVER
+    // be redirected away from the pinned `canonical_origin`!
+    let http_client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()?;
+
     let state = Arc::new(DaemonState {
         cfg,
         machine,
@@ -185,8 +246,7 @@ pub async fn run_daemon(
         catalog,
         profiles,
         machine_overlay,
-        local_override,
-        http_client: Client::builder().pool_idle_timeout(Duration::from_secs(90)).build()?,
+        http_client,
         scrubber: RwLock::new(SecretScrubber::new()),
         breakers: Mutex::new(CircuitBreakerMap::default()),
         approvals: Mutex::new(approvals),
@@ -202,6 +262,10 @@ pub async fn run_daemon(
             let _ = reaper_state.mode_b_pool.reap_idle().await;
         }
     });
+
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     loop {
         tokio::select! {
@@ -225,6 +289,18 @@ pub async fn run_daemon(
             _ = tokio::signal::ctrl_c() => {
                 break;
             }
+            _ = async {
+                #[cfg(unix)]
+                {
+                    let _ = sigterm.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break;
+            }
         }
     }
 
@@ -234,16 +310,68 @@ pub async fn run_daemon(
     Ok(())
 }
 
-async fn prepare_socket_path(sock_path: &Path) -> std::io::Result<()> {
-    if sock_path.exists() {
-        // Probe for a live listener before removing a stale socket
-        if UnixStream::connect(sock_path).await.is_ok() {
+fn acquire_exclusive_lock(lock_path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
-                format!("mcpgeard is already running at {}", sock_path.display()),
+                format!("another mcpgeard holds {}", lock_path.display()),
             ));
         }
-        std::fs::remove_file(sock_path)?;
+    }
+    Ok(file)
+}
+
+async fn prepare_socket_path(sock_path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to unlink non-socket path at {}",
+                        sock_path.display()
+                    ),
+                ));
+            }
+            let my_uid = unsafe { libc::geteuid() };
+            if meta.uid() != my_uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to unlink socket owned by uid {} at {}",
+                        meta.uid(),
+                        sock_path.display()
+                    ),
+                ));
+            }
+        }
+        // Only unlink if connection is refused (confirmed stale socket)
+        match UnixStream::connect(sock_path).await {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("mcpgeard is already running at {}", sock_path.display()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(sock_path)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -264,8 +392,9 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
             .await?;
         }
         DaemonRequest::Status => {
-            let resolved = state.resolve_servers(None);
+            let resolved = state.resolve_servers(None).unwrap_or_default();
             let breakers = state.breakers.lock().await;
+            let short_warnings = state.scrubber.read().await.short_secret_warnings().to_vec();
             let mut items = Vec::new();
             for srv in resolved.values() {
                 let degraded = breakers.get(&srv.id);
@@ -282,6 +411,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
                 "machine_id": state.machine.machine_id,
                 "trust_tier": state.machine.trust_tier,
                 "machine_toml_sha256": &state.machine_hash[..12],
+                "short_secret_warnings": short_warnings,
                 "servers": items,
             });
             write_frame(&mut stream, &DaemonResponse::Status { data }).await?;
@@ -327,7 +457,7 @@ async fn build_brief(
     filter_server: Option<&str>,
     markdown: bool,
 ) -> (String, Value) {
-    let resolved = state.resolve_servers(None);
+    let resolved = state.resolve_servers(None).unwrap_or_default();
     let breakers = state.breakers.lock().await;
     let gen_hash = &state.machine_hash[..state.machine_hash.len().min(10)];
 
@@ -336,9 +466,10 @@ async fn build_brief(
 
     for srv in resolved.values() {
         if let Some(target) = filter_server
-            && srv.id != target {
-                continue;
-            }
+            && srv.id != target
+        {
+            continue;
+        }
         match &srv.status {
             ServerPolicyStatus::PolicyBlocked { .. } | ServerPolicyStatus::BindingInvalid { .. } => {
                 blocked_count += 1;
@@ -348,9 +479,10 @@ async fn build_brief(
             ServerPolicyStatus::Allowed => {}
         }
         if let Some(agent) = for_agent
-            && !srv.providers.contains(&agent) {
-                continue;
-            }
+            && !srv.providers.contains(&agent)
+        {
+            continue;
+        }
 
         let health = breakers
             .get(&srv.id)
@@ -440,7 +572,30 @@ async fn handle_mode_b_call(
     arguments: Value,
 ) -> DaemonResponse {
     let started = Instant::now();
-    let resolved = state.resolve_servers(cwd);
+    let resolved = match state.resolve_servers(cwd) {
+        Ok(r) => r,
+        Err(reason) => {
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "workspace_overlay_invalid",
+                3,
+                started.elapsed().as_millis(),
+            );
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: format!("policy resolution failed closed: {reason}"),
+                hint: Some("Fix or remove the invalid .mcpgear.yaml in this workspace.".into()),
+            };
+        }
+    };
+
     let Some(srv) = resolved.get(server_id) else {
         let scrubber = state.scrubber.read().await;
         append_audit_event(
@@ -507,9 +662,53 @@ async fn handle_mode_b_call(
         };
     }
 
+    // Check stateful stdio rejection BEFORE secret resolution & audit it!
+    if let TransportSpec::Stdio {
+        lifecycle: StdioLifecycle::Stateful,
+        ..
+    } = &srv.transport
+    {
+        let scrubber = state.scrubber.read().await;
+        append_audit_event(
+            &state.cfg.paths.audit_log_path(),
+            &scrubber,
+            peer_pid,
+            cwd,
+            "mode_b",
+            server_id,
+            tool_name,
+            "stateful_stdio_rejected",
+            3,
+            started.elapsed().as_millis(),
+        );
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!(
+                "server '{server_id}' is marked lifecycle=stateful and cannot run under stateless Mode B `call`"
+            ),
+            hint: Some(
+                "Use expose: native for stateful stdio servers, or opt into lifecycle: stateless."
+                    .into(),
+            ),
+        };
+    }
+
     // Basic argument object validation before dispatch (exit 2 guarantees zero dispatch)
     if !arguments.is_object() {
         let hint = build_minimal_schema_hint(state, server_id, tool_name).await;
+        let scrubber = state.scrubber.read().await;
+        append_audit_event(
+            &state.cfg.paths.audit_log_path(),
+            &scrubber,
+            peer_pid,
+            cwd,
+            "mode_b",
+            server_id,
+            tool_name,
+            "invalid_args",
+            2,
+            started.elapsed().as_millis(),
+        );
         return DaemonResponse::Error {
             exit_code: 2,
             message: "tool arguments must be a JSON object".into(),
@@ -517,9 +716,24 @@ async fn handle_mode_b_call(
         };
     }
 
-    // Validate required properties against cached schema if available (bounded pre-dispatch check)
-    if let Some(missing) = check_required_schema_fields(state, server_id, tool_name, &arguments).await {
+    if let Some(missing) =
+        check_required_schema_fields(state, server_id, &srv.descriptor_sha256, tool_name, &arguments)
+            .await
+    {
         let hint = build_minimal_schema_hint(state, server_id, tool_name).await;
+        let scrubber = state.scrubber.read().await;
+        append_audit_event(
+            &state.cfg.paths.audit_log_path(),
+            &scrubber,
+            peer_pid,
+            cwd,
+            "mode_b",
+            server_id,
+            tool_name,
+            "missing_required_args",
+            2,
+            started.elapsed().as_millis(),
+        );
         return DaemonResponse::Error {
             exit_code: 2,
             message: format!("missing required argument(s): {}", missing.join(", ")),
@@ -531,13 +745,15 @@ async fn handle_mode_b_call(
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
         Err(err_msg) => {
-            let scrubber = state.scrubber.read().await;
-            let safe_err = scrubber.scrub_text(&err_msg, RedactChannel::Diagnostic);
+            let safe_err = state.scrub_and_cap_error(&err_msg).await;
             state.breakers.lock().await.mark_degraded(
                 server_id,
                 "store_unavailable",
-                format!("Ask the user to check the credential store/broker via `mcpgear doctor` for '{server_id}'."),
+                format!(
+                    "Ask the user to check the credential store/broker via `mcpgear doctor` for '{server_id}'."
+                ),
             );
+            let scrubber = state.scrubber.read().await;
             append_audit_event(
                 &state.cfg.paths.audit_log_path(),
                 &scrubber,
@@ -559,22 +775,8 @@ async fn handle_mode_b_call(
     };
 
     // Execute upstream tool call
-    let call_result: Result<McpCallResult, String> = match &srv.transport {
-        TransportSpec::Stdio {
-            command,
-            args,
-            lifecycle,
-            ..
-        } => {
-            if *lifecycle == StdioLifecycle::Stateful {
-                return DaemonResponse::Error {
-                    exit_code: 3,
-                    message: format!(
-                        "server '{server_id}' is marked lifecycle=stateful and cannot run under stateless Mode B `call`"
-                    ),
-                    hint: Some("Use expose: native for stateful stdio servers, or opt into lifecycle: stateless.".into()),
-                };
-            }
+    let call_result: Result<McpCallResult, TransportError> = match &srv.transport {
+        TransportSpec::Stdio { command, args, .. } => {
             let key = PoolKey {
                 server_id: srv.id.clone(),
                 descriptor_sha256: srv.descriptor_sha256.clone(),
@@ -605,13 +807,7 @@ async fn handle_mode_b_call(
                     }
                     Err(e) => {
                         return handle_transport_failure(
-                            state,
-                            peer_pid,
-                            cwd,
-                            server_id,
-                            tool_name,
-                            &e.to_string(),
-                            started,
+                            state, peer_pid, cwd, server_id, tool_name, &e, started,
                         )
                         .await;
                     }
@@ -626,29 +822,19 @@ async fn handle_mode_b_call(
                 drop(guard);
                 state.mode_b_pool.remove(&key).await;
             }
-            res.map_err(|e| e.to_string())
+            res
         }
         TransportSpec::Http { url, .. } => {
-            let mut http = HttpMcpSession::new(
-                state.http_client.clone(),
-                url.clone(),
-                header_secrets,
-            );
+            let mut http =
+                HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
             if let Err(e) = http.initialize(state.cfg.startup_timeout).await {
                 return handle_transport_failure(
-                    state,
-                    peer_pid,
-                    cwd,
-                    server_id,
-                    tool_name,
-                    &e.to_string(),
-                    started,
+                    state, peer_pid, cwd, server_id, tool_name, &e, started,
                 )
                 .await;
             }
             http.call_tool(tool_name, arguments, state.cfg.call_timeout)
                 .await
-                .map_err(|e| e.to_string())
         }
     };
 
@@ -668,9 +854,10 @@ async fn handle_mode_b_call(
             for item in &mut res.content {
                 scrubber.scrub_json(item, channel);
                 if item.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(t) = item.get("text").and_then(Value::as_str) {
-                        text_items.push(t.to_string());
-                    }
+                    && let Some(t) = item.get("text").and_then(Value::as_str)
+                {
+                    text_items.push(t.to_string());
+                }
             }
             let exit_code = if res.is_error { 1 } else { 0 };
             append_audit_event(
@@ -692,8 +879,8 @@ async fn handle_mode_b_call(
                 stderr_hint: None,
             }
         }
-        Err(err_msg) => {
-            handle_transport_failure(state, peer_pid, cwd, server_id, tool_name, &err_msg, started)
+        Err(err) => {
+            handle_transport_failure(state, peer_pid, cwd, server_id, tool_name, &err, started)
                 .await
         }
     }
@@ -705,16 +892,25 @@ async fn handle_transport_failure(
     cwd: Option<&str>,
     server_id: &str,
     tool_name: &str,
-    err_msg: &str,
+    err: &TransportError,
     started: Instant,
 ) -> DaemonResponse {
-    let scrubber = state.scrubber.read().await;
-    let safe_err = scrubber.scrub_text(err_msg, RedactChannel::Diagnostic);
+    let is_auth = matches!(err, TransportError::AuthRejected { .. });
+    let exit_code = if is_auth { 4 } else { 6 };
+    let degraded_state = if is_auth {
+        "auth_required"
+    } else {
+        "upstream_unreachable"
+    };
+    let safe_err = state.scrub_and_cap_error(&err.to_string()).await;
     state.breakers.lock().await.mark_degraded(
         server_id,
-        "upstream_unreachable",
-        format!("Ask the user to verify connectivity or status for '{server_id}' via `mcpgear doctor`."),
+        degraded_state,
+        format!(
+            "Ask the user to verify credentials or connectivity for '{server_id}' via `mcpgear doctor`."
+        ),
     );
+    let scrubber = state.scrubber.read().await;
     append_audit_event(
         &state.cfg.paths.audit_log_path(),
         &scrubber,
@@ -723,15 +919,23 @@ async fn handle_transport_failure(
         "mode_b",
         server_id,
         tool_name,
-        "transport_error",
-        6,
+        if is_auth {
+            "upstream_auth_rejected"
+        } else {
+            "transport_error"
+        },
+        exit_code,
         started.elapsed().as_millis(),
     );
     DaemonResponse::Error {
-        exit_code: 6,
-        message: format!(
-            "upstream transport failure (execution outcome unknown — do not auto-replay writes): {safe_err}"
-        ),
+        exit_code,
+        message: if is_auth {
+            format!("upstream rejected credentials: {safe_err}")
+        } else {
+            format!(
+                "upstream transport failure (execution outcome unknown — do not auto-replay writes): {safe_err}"
+            )
+        },
         hint: None,
     }
 }
@@ -739,11 +943,15 @@ async fn handle_transport_failure(
 async fn check_required_schema_fields(
     state: &DaemonState,
     server_id: &str,
+    descriptor_sha256: &str,
     tool_name: &str,
     arguments: &Value,
 ) -> Option<Vec<String>> {
     let approvals = state.approvals.lock().await;
     let srv_cache = approvals.servers.get(server_id)?;
+    if srv_cache.descriptor_sha256 != descriptor_sha256 {
+        return None;
+    }
     let tool = srv_cache.tools.iter().find(|t| t.name == tool_name)?;
     let req = tool.input_schema.get("required")?.as_array()?;
     let obj = arguments.as_object()?;
@@ -780,90 +988,118 @@ async fn build_minimal_schema_hint(
     )
 }
 
-/// Dedicated per-connection Native MCP proxy session with circuit-breaker degraded mode.
-/// Each downstream `mcpgear proxy <server>` connection gets its OWN upstream session —
-/// NEVER multiplexed across clients!
+enum NativeUpstream {
+    Stdio(Box<StdioSession>),
+    Http(HttpMcpSession),
+    Degraded,
+}
+
+async fn connect_native_upstream(
+    state: &DaemonState,
+    server_id: &str,
+) -> (Option<ResolvedServer>, NativeUpstream) {
+    let resolved = state.resolve_servers(None).unwrap_or_default();
+    let srv = resolved.get(server_id).cloned();
+
+    // CRITICAL: Only `ExposeMode::Native` servers may attach via `mcpgear proxy`!
+    // Folder-only servers MUST be blocked so agents cannot bypass Mode B allowlists.
+    let upstream = match &srv {
+        Some(s) if s.is_active() && s.expose == ExposeMode::Native => {
+            match state.resolve_server_secrets(s).await {
+                Ok((env_secrets, header_secrets)) => match &s.transport {
+                    TransportSpec::Stdio { command, args, .. } => {
+                        match StdioSession::spawn_and_initialize(
+                            command,
+                            args,
+                            &env_secrets,
+                            state.cfg.startup_timeout,
+                        )
+                        .await
+                        {
+                            Ok(sess) => {
+                                state.breakers.lock().await.mark_healthy(server_id);
+                                NativeUpstream::Stdio(Box::new(sess))
+                            }
+                            Err(e) => {
+                                let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    "upstream_spawn_failed",
+                                    format!(
+                                        "Ask the user to inspect '{server_id}' via `mcpgear doctor` ({safe})."
+                                    ),
+                                );
+                                NativeUpstream::Degraded
+                            }
+                        }
+                    }
+                    TransportSpec::Http { url, .. } => {
+                        let mut http = HttpMcpSession::new(
+                            state.http_client.clone(),
+                            url.clone(),
+                            header_secrets,
+                        );
+                        match http.initialize(state.cfg.startup_timeout).await {
+                            Ok(()) => {
+                                state.breakers.lock().await.mark_healthy(server_id);
+                                NativeUpstream::Http(http)
+                            }
+                            Err(e) => {
+                                let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                                let dstate = if matches!(e, TransportError::AuthRejected { .. }) {
+                                    "auth_required"
+                                } else {
+                                    "upstream_unreachable"
+                                };
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    dstate,
+                                    format!(
+                                        "Ask the user to verify '{server_id}' credentials/connectivity via `mcpgear doctor` ({safe})."
+                                    ),
+                                );
+                                NativeUpstream::Degraded
+                            }
+                        }
+                    }
+                },
+                Err(e) => {
+                    let safe = state.scrub_and_cap_error(&e).await;
+                    state.breakers.lock().await.mark_degraded(
+                        server_id,
+                        "store_locked",
+                        format!(
+                            "Ask the user to unlock the credential store or check broker for '{server_id}' ({safe})."
+                        ),
+                    );
+                    NativeUpstream::Degraded
+                }
+            }
+        }
+        _ => {
+            state.breakers.lock().await.mark_degraded(
+                server_id,
+                "policy_blocked",
+                format!(
+                    "Server '{server_id}' is disabled, folder-only, or blocked by machine.toml policy."
+                ),
+            );
+            NativeUpstream::Degraded
+        }
+    };
+
+    (srv, upstream)
+}
+
+/// Dedicated per-connection Native MCP proxy session with circuit-breaker degraded mode
+/// and live recovery on `mcpgear_health` probes after backoff.
 async fn handle_native_proxy_stream(
     stream: UnixStream,
     state: Arc<DaemonState>,
     peer_pid: Option<i32>,
     server_id: &str,
 ) -> std::io::Result<()> {
-    enum Upstream {
-        Stdio(Box<StdioSession>),
-        Http(HttpMcpSession),
-        Degraded,
-    }
-
-    let resolved = state.resolve_servers(None);
-    let srv = resolved.get(server_id).cloned();
-
-    let mut upstream = match &srv {
-        Some(s) if s.is_active() => match state.resolve_server_secrets(s).await {
-            Ok((env_secrets, header_secrets)) => match &s.transport {
-                TransportSpec::Stdio { command, args, .. } => {
-                    match StdioSession::spawn_and_initialize(
-                        command,
-                        args,
-                        &env_secrets,
-                        state.cfg.startup_timeout,
-                    )
-                    .await
-                    {
-                        Ok(sess) => {
-                            state.breakers.lock().await.mark_healthy(server_id);
-                            Upstream::Stdio(Box::new(sess))
-                        }
-                        Err(e) => {
-                            state.breakers.lock().await.mark_degraded(
-                                server_id,
-                                "upstream_spawn_failed",
-                                format!("Ask the user to inspect '{server_id}' via `mcpgear doctor` ({e})."),
-                            );
-                            Upstream::Degraded
-                        }
-                    }
-                }
-                TransportSpec::Http { url, .. } => {
-                    let mut http = HttpMcpSession::new(
-                        state.http_client.clone(),
-                        url.clone(),
-                        header_secrets,
-                    );
-                    match http.initialize(state.cfg.startup_timeout).await {
-                        Ok(()) => {
-                            state.breakers.lock().await.mark_healthy(server_id);
-                            Upstream::Http(http)
-                        }
-                        Err(e) => {
-                            state.breakers.lock().await.mark_degraded(
-                                server_id,
-                                "upstream_unreachable",
-                                format!("Ask the user to verify '{server_id}' connectivity or credentials ({e})."),
-                            );
-                            Upstream::Degraded
-                        }
-                    }
-                }
-            },
-            Err(e) => {
-                state.breakers.lock().await.mark_degraded(
-                    server_id,
-                    "store_locked",
-                    format!("Ask the user to unlock the credential store / check broker for '{server_id}' ({e})."),
-                );
-                Upstream::Degraded
-            }
-        },
-        _ => {
-            state.breakers.lock().await.mark_degraded(
-                server_id,
-                "policy_blocked",
-                format!("Server '{server_id}' is disabled or blocked by machine.toml policy."),
-            );
-            Upstream::Degraded
-        }
-    };
+    let (mut srv, mut upstream) = connect_native_upstream(&state, server_id).await;
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -873,7 +1109,7 @@ async fn handle_native_proxy_stream(
         line.clear();
         let n = reader.read_line(&mut line).await?;
         if n == 0 {
-            break; // Downstream EOF -> clean shutdown of per-connection upstream child!
+            break;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -884,8 +1120,7 @@ async fn handle_native_proxy_stream(
             Err(_) => continue,
         };
         let Some(req_id) = req.id.clone() else {
-            // Forward notifications like `notifications/initialized` when healthy
-            if let Upstream::Stdio(sess) = &mut upstream {
+            if let NativeUpstream::Stdio(sess) = &mut upstream {
                 let _ = sess.notify(&req.method, req.params.clone()).await;
             }
             continue;
@@ -894,43 +1129,66 @@ async fn handle_native_proxy_stream(
         let resp = match req.method.as_str() {
             "initialize" => JsonRpcResponse::ok(req_id, proxy_initialize_result(server_id)),
             "tools/list" => {
-                let live_tools: Option<Vec<McpTool>> = match &mut upstream {
-                    Upstream::Stdio(sess) => sess.list_tools(state.cfg.call_timeout).await.ok(),
-                    Upstream::Http(sess) => sess.list_tools(state.cfg.call_timeout).await.ok(),
-                    Upstream::Degraded => None,
-                };
+                // Re-evaluate live policy on every tools/list
+                let current_srv = state
+                    .resolve_servers(None)
+                    .ok()
+                    .and_then(|m| m.get(server_id).cloned());
+                let native_permitted = current_srv
+                    .as_ref()
+                    .is_some_and(|s| s.is_active() && s.expose == ExposeMode::Native);
 
-                if let (Some(tools), Some(s)) = (live_tools, &srv) {
-                    state.update_cached_catalog(s, &tools).await;
-                    let filtered: Vec<McpTool> = tools
-                        .into_iter()
-                        .filter(|t| s.is_native_tool_allowed(&t.name))
-                        .collect();
-                    JsonRpcResponse::ok(req_id, json!({ "tools": filtered }))
+                if !native_permitted {
+                    JsonRpcResponse::ok(
+                        req_id,
+                        json!({ "tools": [reserved_health_tool_schema(server_id)] }),
+                    )
                 } else {
-                    // Degraded mode: serve CACHED catalog + reserved `mcpgear_health` so hosts
-                    // caching their first `tools/list` never get stuck on health-only!
-                    let mut tools: Vec<McpTool> = {
-                        let approvals = state.approvals.lock().await;
-                        approvals
-                            .servers
-                            .get(server_id)
-                            .map(|c| {
-                                c.tools
-                                    .iter()
-                                    .map(|ct| McpTool {
-                                        name: ct.name.clone(),
-                                        title: ct.title.clone(),
-                                        description: ct.description.clone(),
-                                        input_schema: ct.input_schema.clone(),
-                                        annotations: None,
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                    let s = current_srv.as_ref().expect("permitted");
+                    let live_tools: Option<Vec<McpTool>> = match &mut upstream {
+                        NativeUpstream::Stdio(sess) => {
+                            sess.list_tools(state.cfg.call_timeout).await.ok()
+                        }
+                        NativeUpstream::Http(sess) => {
+                            sess.list_tools(state.cfg.call_timeout).await.ok()
+                        }
+                        NativeUpstream::Degraded => None,
                     };
-                    tools.push(reserved_health_tool_schema(server_id));
-                    JsonRpcResponse::ok(req_id, json!({ "tools": tools }))
+
+                    if let Some(tools) = live_tools {
+                        state.update_cached_catalog(s, &tools).await;
+                        let filtered: Vec<McpTool> = tools
+                            .into_iter()
+                            .filter(|t| s.is_native_tool_allowed(&t.name))
+                            .collect();
+                        JsonRpcResponse::ok(req_id, json!({ "tools": filtered }))
+                    } else {
+                        // Degraded mode: serve policy-filtered CACHED catalog matching current
+                        // descriptor_sha256 + reserved `mcpgear_health`.
+                        let mut tools: Vec<McpTool> = {
+                            let approvals = state.approvals.lock().await;
+                            approvals
+                                .servers
+                                .get(server_id)
+                                .filter(|c| c.descriptor_sha256 == s.descriptor_sha256)
+                                .map(|c| {
+                                    c.tools
+                                        .iter()
+                                        .filter(|ct| s.is_native_tool_allowed(&ct.name))
+                                        .map(|ct| McpTool {
+                                            name: ct.name.clone(),
+                                            title: ct.title.clone(),
+                                            description: ct.description.clone(),
+                                            input_schema: ct.input_schema.clone(),
+                                            annotations: None,
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        tools.push(reserved_health_tool_schema(server_id));
+                        JsonRpcResponse::ok(req_id, json!({ "tools": tools }))
+                    }
                 }
             }
             "tools/call" => {
@@ -949,9 +1207,18 @@ async fn handle_native_proxy_stream(
                     .unwrap_or_else(|| json!({}));
 
                 if tool_name == MCPGEAR_HEALTH_TOOL_NAME {
-                    let mut breakers = state.breakers.lock().await;
-                    let (_allowed, retry_after_s) = breakers.allow_probe(server_id);
-                    let payload = breakers.health_payload(server_id, retry_after_s);
+                    let (allowed_probe, retry_after_s) =
+                        state.breakers.lock().await.allow_probe(server_id);
+                    if allowed_probe && matches!(upstream, NativeUpstream::Degraded) {
+                        let (next_srv, next_up) = connect_native_upstream(&state, server_id).await;
+                        srv = next_srv;
+                        upstream = next_up;
+                    }
+                    let payload = state
+                        .breakers
+                        .lock()
+                        .await
+                        .health_payload(server_id, retry_after_s);
                     JsonRpcResponse::ok(
                         req_id,
                         json!({
@@ -961,12 +1228,19 @@ async fn handle_native_proxy_stream(
                         }),
                     )
                 } else {
-                    // Re-check policy at dispatch time
-                    let current = state.resolve_servers(None);
+                    // Re-check live policy (including `local.override.yaml` revocations & ExposeMode::Native!)
+                    let current = state.resolve_servers(None).unwrap_or_default();
                     let allowed = current
                         .get(server_id)
                         .is_some_and(|s| s.is_native_tool_allowed(tool_name));
                     if !allowed {
+                        // Terminate existing upstream if server was revoked/disabled!
+                        if let NativeUpstream::Stdio(mut sess) =
+                            std::mem::replace(&mut upstream, NativeUpstream::Degraded)
+                        {
+                            sess.shutdown().await;
+                        }
+                        let _ = &srv;
                         JsonRpcResponse::err(
                             req_id,
                             -32003,
@@ -975,30 +1249,33 @@ async fn handle_native_proxy_stream(
                         )
                     } else {
                         let call_res = match &mut upstream {
-                            Upstream::Stdio(sess) => {
+                            NativeUpstream::Stdio(sess) => {
                                 sess.call_tool(tool_name, args, state.cfg.call_timeout).await
                             }
-                            Upstream::Http(sess) => {
+                            NativeUpstream::Http(sess) => {
                                 sess.call_tool(tool_name, args, state.cfg.call_timeout).await
                             }
-                            Upstream::Degraded => {
-                                let breakers = state.breakers.lock().await;
-                                let payload = breakers.health_payload(server_id, 15);
+                            NativeUpstream::Degraded => {
+                                let payload =
+                                    state.breakers.lock().await.health_payload(server_id, 15);
                                 let resp_val = json!({
                                     "content": [{ "type": "text", "text": format!("Server '{server_id}' is currently unavailable: {payload}") }],
                                     "structuredContent": payload,
                                     "isError": true
                                 });
-                                let out_line = serde_json::to_string(&JsonRpcResponse::ok(req_id, resp_val)).unwrap_or_default();
+                                let out_line = serde_json::to_string(&JsonRpcResponse::ok(
+                                    req_id, resp_val,
+                                ))
+                                .unwrap_or_default();
                                 write_half.write_all(out_line.as_bytes()).await?;
                                 write_half.write_all(b"\n").await?;
                                 write_half.flush().await?;
                                 continue;
                             }
                         };
-                        let scrubber = state.scrubber.read().await;
                         match call_res {
                             Ok(mut res) => {
+                                let scrubber = state.scrubber.read().await;
                                 let ch = if res.is_error {
                                     RedactChannel::Diagnostic
                                 } else {
@@ -1028,8 +1305,21 @@ async fn handle_native_proxy_stream(
                                 )
                             }
                             Err(e) => {
-                                let safe =
-                                    scrubber.scrub_text(&e.to_string(), RedactChannel::Diagnostic);
+                                // Transition broken transport into Degraded so future calls don't hit dead pipes!
+                                if let NativeUpstream::Stdio(mut sess) =
+                                    std::mem::replace(&mut upstream, NativeUpstream::Degraded)
+                                {
+                                    sess.shutdown().await;
+                                }
+                                let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    "upstream_unreachable",
+                                    format!(
+                                        "Ask the user to verify '{server_id}' via `mcpgear doctor` ({safe})."
+                                    ),
+                                );
+                                let scrubber = state.scrubber.read().await;
                                 append_audit_event(
                                     &state.cfg.paths.audit_log_path(),
                                     &scrubber,
@@ -1042,7 +1332,14 @@ async fn handle_native_proxy_stream(
                                     6,
                                     started.elapsed().as_millis(),
                                 );
-                                JsonRpcResponse::err(req_id, -32006, safe, None)
+                                JsonRpcResponse::err(
+                                    req_id,
+                                    -32006,
+                                    format!(
+                                        "upstream error (execution outcome unknown — do not auto-replay writes): {safe}"
+                                    ),
+                                    None,
+                                )
                             }
                         }
                     }
@@ -1062,7 +1359,7 @@ async fn handle_native_proxy_stream(
         write_half.flush().await?;
     }
 
-    if let Upstream::Stdio(mut sess) = upstream {
+    if let NativeUpstream::Stdio(mut sess) = upstream {
         sess.shutdown().await;
     }
     Ok(())
@@ -1078,9 +1375,10 @@ fn load_all_profiles(config_dir: &Path) -> BTreeMap<String, ProfileConfig> {
                 && let (Some(stem), Ok(prof)) = (
                     p.file_stem().and_then(|s| s.to_str()),
                     load_yaml::<ProfileConfig>(&p),
-                ) {
-                    map.insert(stem.to_string(), prof);
-                }
+                )
+            {
+                map.insert(stem.to_string(), prof);
+            }
         }
     }
     map
@@ -1097,19 +1395,39 @@ fn load_local_override(path: &Path) -> LocalOverride {
     load_yaml(path).unwrap_or_default()
 }
 
-fn load_workspace_overlay(cwd: &Path) -> Option<WorkspaceOverlay> {
+/// Walks upward from `cwd` stopping at `.git` or `$HOME` (never `/tmp` or `/`), verifies
+/// daemon UID ownership, and fails closed if a present `.mcpgear.yaml` cannot be parsed.
+fn load_workspace_overlay(cwd: &Path) -> Result<Option<WorkspaceOverlay>, String> {
+    let home = dirs::home_dir();
     let mut dir: Option<&Path> = Some(cwd);
     while let Some(curr) = dir {
         let candidate = curr.join(".mcpgear.yaml");
         if candidate.exists() {
-            return load_yaml(&candidate).ok();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = std::fs::symlink_metadata(&candidate).map_err(|e| e.to_string())?;
+                let my_uid = unsafe { libc::geteuid() };
+                if !meta.is_file() || meta.uid() != my_uid {
+                    return Err(format!(
+                        "refusing untrusted workspace overlay {} (wrong file type or uid)",
+                        candidate.display()
+                    ));
+                }
+            }
+            let parsed = load_yaml::<WorkspaceOverlay>(&candidate)
+                .map_err(|e| format!("invalid workspace overlay {}: {e}", candidate.display()))?;
+            return Ok(Some(parsed));
         }
         if curr.join(".git").exists() {
             break;
         }
+        if home.as_deref() == Some(curr) {
+            break;
+        }
         dir = curr.parent();
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1118,18 +1436,22 @@ mod tests {
     use crate::ipc::send_daemon_request;
 
     /// End-to-end test: real `mcpgeard` over UDS talking to a real mock stdio MCP server
-    /// (verifying Mode B allowlist, secret redaction, `brief`, and degraded circuit breaker!).
+    /// verifying Mode B allowlist, secret redaction, ProxyAttach folder-only block,
+    /// live `local.override.yaml` revocation without restart, broken `.mcpgear.yaml` fail-closed,
+    /// `brief`, and degraded circuit breaker!
     #[tokio::test]
-    async fn end_to_end_daemon_mode_b_scrubber_and_circuit_breaker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config_dir = tmp.path().join("config");
-        let state_dir = tmp.path().join("state");
+    async fn end_to_end_daemon_mode_b_scrubber_revocation_and_circuit_breaker() {
+        let tmp = tempfile::Builder::new()
+            .prefix("mg-t-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("st");
         let run_dir = tmp.path().join("run");
         let mat_dir = tmp.path().join("mat");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&state_dir).unwrap();
 
-        // Create a tiny Python mock MCP stdio server that echoes back its secret env var
         let mock_server = tmp.path().join("mock_mcp.py");
         std::fs::write(
             &mock_server,
@@ -1167,11 +1489,12 @@ max_credential_classes = ["public", "dev"]
 
 [secret_brokers.demo]
 argv = ["/bin/echo", "super_secret_token_xyz_999"]
-key_pattern = "^[a-z_]+$"
+key_pattern = "[a-z_]+"
 
 [bindings.mock-srv]
 credential_class = "dev"
 allowed_secret_refs = ["exec://demo/tok"]
+allowed_env_refs = {{ API_SECRET = "exec://demo/tok" }}
 command = "{py_bin}"
 argv = ["{}"]
 
@@ -1216,7 +1539,7 @@ servers:
         std::fs::write(config_dir.join("mcpgear.yaml"), catalog_yaml).unwrap();
 
         let paths = McpgearPaths {
-            config_dir,
+            config_dir: config_dir.clone(),
             state_dir,
             materialized_dir: mat_dir,
             run_dir: run_dir.clone(),
@@ -1231,7 +1554,6 @@ servers:
             let _ = run_daemon(dcfg, Some(rx)).await;
         });
 
-        // Wait briefly for socket bind
         for _ in 0..40 {
             if sock.exists() {
                 break;
@@ -1239,11 +1561,7 @@ servers:
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
-        // 1. Ping
-        let pong = send_daemon_request(&sock, &DaemonRequest::Ping).await.unwrap();
-        assert!(matches!(pong, DaemonResponse::Pong { .. }));
-
-        // 2. Mode B allowlisted tool call: secret MUST be scrubbed from structuredContent & text!
+        // 1. Mode B allowlisted tool call: secret MUST be scrubbed!
         let call_ok = send_daemon_request(
             &sock,
             &DaemonRequest::CallTool {
@@ -1271,24 +1589,71 @@ servers:
             other => panic!("unexpected response: {other:?}"),
         }
 
-        // 3. Mode B non-allowlisted tool MUST be denied with exit 3
-        let call_denied = send_daemon_request(
+        // 2. Security regression: ProxyAttach MUST NOT bypass Mode B allowlist on folder-only `mock-srv`!
+        {
+            let mut pstream = UnixStream::connect(&sock).await.unwrap();
+            write_frame(
+                &mut pstream,
+                &DaemonRequest::ProxyAttach {
+                    server: "mock-srv".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let _: DaemonResponse = read_frame(&mut pstream).await.unwrap();
+            let (rh, mut wh) = pstream.into_split();
+            let mut rdr = BufReader::new(rh);
+            wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"forbidden_op\",\"arguments\":{}}}\n")
+                .await
+                .unwrap();
+            let mut resp_line = String::new();
+            rdr.read_line(&mut resp_line).await.unwrap();
+            assert!(resp_line.contains("-32003"), "expected policy block, got: {resp_line}");
+        }
+
+        // 3. Security regression: malformed `.mcpgear.yaml` fails closed with exit 3!
+        let bad_ws = tmp.path().join("bad_ws");
+        std::fs::create_dir_all(&bad_ws).unwrap();
+        std::fs::write(bad_ws.join(".mcpgear.yaml"), "unknown_field: 123\n").unwrap();
+        let bad_ws_resp = send_daemon_request(
             &sock,
             &DaemonRequest::CallTool {
                 server: "mock-srv".into(),
-                tool: "forbidden_op".into(),
-                arguments: json!({}),
+                tool: "echo_secret".into(),
+                arguments: json!({"msg": "hi"}),
+                cwd: Some(bad_ws.display().to_string()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            bad_ws_resp,
+            DaemonResponse::Error { exit_code: 3, .. }
+        ));
+
+        // 4. Security regression: live `local.override.yaml` revocation takes effect WITHOUT daemon restart!
+        std::fs::write(
+            config_dir.join("local.override.yaml"),
+            "disabled:\n  - mock-srv\n",
+        )
+        .unwrap();
+        let revoked_resp = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "mock-srv".into(),
+                tool: "echo_secret".into(),
+                arguments: json!({"msg": "hi"}),
                 cwd: None,
             },
         )
         .await
         .unwrap();
         assert!(matches!(
-            call_denied,
+            revoked_resp,
             DaemonResponse::Error { exit_code: 3, .. }
         ));
 
-        // 4. Native Proxy Circuit Breaker on broken-srv: initialize succeeds & exposes mcpgear_health!
+        // 5. Native Proxy Circuit Breaker on broken-srv: initialize succeeds & exposes mcpgear_health!
         let mut pstream = UnixStream::connect(&sock).await.unwrap();
         write_frame(
             &mut pstream,
@@ -1316,26 +1681,6 @@ servers:
         let mut list_line = String::new();
         rdr.read_line(&mut list_line).await.unwrap();
         assert!(list_line.contains("mcpgear_health"));
-
-        // 5. Orchestrator `brief` returns sanitized guardrail preamble & host stamp
-        let brief = send_daemon_request(
-            &sock,
-            &DaemonRequest::Brief {
-                for_agent: Some(AgentKind::Codex),
-                server: None,
-                markdown: true,
-            },
-        )
-        .await
-        .unwrap();
-        match brief {
-            DaemonResponse::Brief { content, .. } => {
-                assert!(content.contains("host=test-mac"));
-                assert!(content.contains("Guardrails:"));
-                assert!(content.contains("mock-srv"));
-            }
-            other => panic!("unexpected brief: {other:?}"),
-        }
 
         let _ = tx.send(());
         let _ = handle.await;

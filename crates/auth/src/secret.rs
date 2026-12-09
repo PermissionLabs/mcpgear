@@ -62,12 +62,13 @@ pub enum AuthError {
 }
 
 /// Resolves a bound `secret_ref` (`exec://<alias>/<key>`, `env://<VAR>`, `keychain://<item>`)
-/// strictly against `machine.toml` allowlists and registers the secret in `scrubber`.
-pub async fn resolve_secret_ref(
+/// strictly against `machine.toml` allowlists without holding a write lock during broker execution.
+/// Caller MUST register the returned `SecretString` in `SecretScrubber` immediately.
+pub async fn resolve_secret_ref_unregistered(
     machine: &MachineConfig,
     server_id: &str,
     secret_ref: &str,
-    scrubber: &mut SecretScrubber,
+    scrubber_snapshot: &SecretScrubber,
 ) -> Result<SecretString, AuthError> {
     let binding = machine
         .bindings
@@ -77,12 +78,12 @@ pub async fn resolve_secret_ref(
         return Err(AuthError::NotBound(secret_ref.to_string()));
     }
 
-    let secret = if let Some(var) = secret_ref.strip_prefix("env://") {
+    if let Some(var) = secret_ref.strip_prefix("env://") {
         if !machine.env_allowlist.vars.contains(var) {
             return Err(AuthError::EnvNotAllowlisted(var.to_string()));
         }
         let val = std::env::var(var).map_err(|_| AuthError::EnvUnset(var.to_string()))?;
-        SecretString::new(val)
+        Ok(SecretString::new(val))
     } else if let Some(rest) = secret_ref.strip_prefix("exec://") {
         let (alias, key) = rest
             .split_once('/')
@@ -91,13 +92,22 @@ pub async fn resolve_secret_ref(
             .secret_brokers
             .get(alias)
             .ok_or_else(|| AuthError::UnknownBroker(alias.to_string()))?;
-        run_exec_broker(alias, broker, key, scrubber).await?
+        run_exec_broker(alias, broker, key, scrubber_snapshot).await
     } else if let Some(item) = secret_ref.strip_prefix("keychain://") {
-        resolve_keychain_item(&machine.machine_id, item).await?
+        resolve_keychain_item(&machine.machine_id, item).await
     } else {
-        return Err(AuthError::InvalidRef(secret_ref.to_string()));
-    };
+        Err(AuthError::InvalidRef(secret_ref.to_string()))
+    }
+}
 
+/// Convenience helper for tests/single-threaded callers that resolves and registers in one step.
+pub async fn resolve_secret_ref(
+    machine: &MachineConfig,
+    server_id: &str,
+    secret_ref: &str,
+    scrubber: &mut SecretScrubber,
+) -> Result<SecretString, AuthError> {
+    let secret = resolve_secret_ref_unregistered(machine, server_id, secret_ref, scrubber).await?;
     scrubber.register_secret(server_id, secret.expose());
     Ok(secret)
 }
@@ -108,7 +118,8 @@ async fn run_exec_broker(
     key: &str,
     scrubber: &SecretScrubber,
 ) -> Result<SecretString, AuthError> {
-    let re = regex::Regex::new(&broker.key_pattern).map_err(|_| AuthError::InvalidBrokerKey {
+    let anchored = format!("^(?:{})$", broker.key_pattern);
+    let re = regex::Regex::new(&anchored).map_err(|_| AuthError::InvalidBrokerKey {
         alias: alias.to_string(),
         key: key.to_string(),
     })?;
@@ -147,6 +158,7 @@ async fn run_exec_broker(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .env_clear();
 
     // Minimal scrubbed environment for broker process
@@ -271,6 +283,7 @@ mod tests {
                 issuer: None,
                 expected_identity: None,
                 allowed_secret_refs: ["exec://echo-broker/api_key".into()].into_iter().collect(),
+                allowed_env_refs: BTreeMap::new(),
                 command: None,
                 argv: None,
                 command_sha256: None,
