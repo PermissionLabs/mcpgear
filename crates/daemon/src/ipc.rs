@@ -1,6 +1,7 @@
-//! Length-prefixed JSON framing over `data.sock` (`0600` + peer UID check).
+//! Length-prefixed JSON framing over `data.sock` and `control.sock` (`0600` + peer UID check).
 
 use mcpgear_core::config::AgentKind;
+use mcpgear_core::shaping::BlobSpillRef;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -24,12 +25,36 @@ pub enum DaemonRequest {
         tool: String,
         arguments: Value,
         cwd: Option<String>,
+        #[serde(default)]
+        ticket: Option<String>,
+    },
+    ListResources {
+        server: String,
+        cwd: Option<String>,
+    },
+    ReadResource {
+        server: String,
+        uri: String,
+        cwd: Option<String>,
+    },
+    SnapshotCatalog {
+        server: String,
+        cwd: Option<String>,
     },
     /// Upgrades the UDS connection to a raw line-delimited MCP 2025-11-25 proxy stream
     /// dedicated to a single downstream client session.
     ProxyAttach {
         server: String,
     },
+}
+
+/// Human-gated control operations served strictly on `control.sock` (`mcpgear.v1.*`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ControlRequest {
+    ApprovalTrigger { ticket_id: String },
+    ServerToggle { server: String, enable: bool },
+    AuthStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +75,33 @@ pub enum DaemonResponse {
         exit_code: i32,
         structured_content: Option<Value>,
         text_items: Vec<String>,
+        #[serde(default)]
+        blobs: Vec<BlobSpillRef>,
+        #[serde(default)]
+        raw_content: Vec<Value>,
         stderr_hint: Option<String>,
+    },
+    ConfirmRequired {
+        ticket_id: String,
+        server: String,
+        tool: String,
+        args_sha256: String,
+        expires_at: String,
+        hint: String,
+    },
+    Resources {
+        resources: Value,
+    },
+    ResourceContents {
+        contents: Value,
+        #[serde(default)]
+        blobs: Vec<BlobSpillRef>,
+    },
+    CatalogSnapshot {
+        snapshot: Value,
+    },
+    ControlOk {
+        data: Value,
     },
     ProxyReady {
         server: String,
@@ -115,6 +166,15 @@ pub async fn send_daemon_request(
     req: &DaemonRequest,
 ) -> std::io::Result<DaemonResponse> {
     let mut stream = UnixStream::connect(socket_path).await?;
+    write_frame(&mut stream, req).await?;
+    read_frame(&mut stream).await
+}
+
+pub async fn send_control_request(
+    control_socket_path: &Path,
+    req: &ControlRequest,
+) -> std::io::Result<DaemonResponse> {
+    let mut stream = UnixStream::connect(control_socket_path).await?;
     write_frame(&mut stream, req).await?;
     read_frame(&mut stream).await
 }

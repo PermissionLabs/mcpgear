@@ -6,9 +6,12 @@
 
 pub mod audit;
 pub mod breaker;
+pub mod confirm;
 pub mod ipc;
 pub mod pool;
 pub mod server;
 
-pub use ipc::{DaemonRequest, DaemonResponse, send_daemon_request};
+pub use ipc::{
+    ControlRequest, DaemonRequest, DaemonResponse, send_control_request, send_daemon_request,
+};
 pub use server::{DaemonConfig, run_daemon};

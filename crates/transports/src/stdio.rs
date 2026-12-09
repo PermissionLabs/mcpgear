@@ -1,7 +1,10 @@
 //! Isolated stdio MCP child session with scrubbed minimal environment,
 //! dedicated process group (`setpgid`), and bounded graceful -> hard reap.
 
-use crate::protocol::{JsonRpcRequest, JsonRpcResponse, McpCallResult, McpTool, initialize_params};
+use crate::protocol::{
+    JsonRpcRequest, JsonRpcResponse, McpCallResult, McpPrompt, McpResource, McpResourceContent,
+    McpTool, initialize_params,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::process::Stdio;
@@ -43,6 +46,7 @@ pub struct StdioSession {
     next_id: AtomicI64,
     last_used: Instant,
     pgid: Option<i32>,
+    server_instructions: Option<String>,
 }
 
 impl StdioSession {
@@ -95,20 +99,33 @@ impl StdioSession {
             next_id: AtomicI64::new(1),
             last_used: Instant::now(),
             pgid,
+            server_instructions: None,
         };
 
         let init_res = session
             .request("initialize", Some(initialize_params()), startup_timeout)
             .await;
-        if let Err(err) = init_res {
-            session.shutdown().await;
-            return Err(err);
+        match init_res {
+            Ok(val) => {
+                session.server_instructions = val
+                    .get("instructions")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+            }
+            Err(err) => {
+                session.shutdown().await;
+                return Err(err);
+            }
         }
         let _ = session
             .notify("notifications/initialized", Some(json!({})))
             .await;
 
         Ok(session)
+    }
+
+    pub fn server_instructions(&self) -> Option<&str> {
+        self.server_instructions.as_deref()
     }
 
     pub fn last_used(&self) -> Instant {
@@ -248,6 +265,79 @@ impl StdioSession {
             )
             .await?;
         serde_json::from_value(res).map_err(TransportError::from)
+    }
+
+    pub async fn list_resources(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<McpResource>, TransportError> {
+        let mut resources = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..32 {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let res = self.request("resources/list", params, timeout).await?;
+            if let Some(arr) = res.get("resources").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(r) = serde_json::from_value::<McpResource>(item.clone()) {
+                        resources.push(r);
+                    }
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(resources)
+    }
+
+    pub async fn read_resource(
+        &mut self,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<Vec<McpResourceContent>, TransportError> {
+        let res = self
+            .request("resources/read", Some(json!({ "uri": uri })), timeout)
+            .await?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.get("contents").and_then(Value::as_array) {
+            for item in arr {
+                if let Ok(c) = serde_json::from_value::<McpResourceContent>(item.clone()) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_prompts(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<McpPrompt>, TransportError> {
+        let mut prompts = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..32 {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let res = self.request("prompts/list", params, timeout).await?;
+            if let Some(arr) = res.get("prompts").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(p) = serde_json::from_value::<McpPrompt>(item.clone()) {
+                        prompts.push(p);
+                    }
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(prompts)
     }
 
     /// Graceful SIGTERM to process group -> bounded grace -> SIGKILL escalation,

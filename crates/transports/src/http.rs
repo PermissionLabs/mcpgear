@@ -3,8 +3,8 @@
 //! `notifications/initialized`, and ID-matched multi-line SSE event parsing.
 
 use crate::protocol::{
-    JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION_2025_11_25, McpCallResult, McpTool,
-    initialize_params,
+    JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION_2025_11_25, McpCallResult, McpPrompt,
+    McpResource, McpResourceContent, McpTool, initialize_params,
 };
 use crate::stdio::TransportError;
 use reqwest::Client;
@@ -30,6 +30,7 @@ pub struct HttpMcpSession {
     headers: BTreeMap<String, String>,
     session_id: Option<String>,
     protocol_version: String,
+    server_instructions: Option<String>,
     next_id: AtomicI64,
 }
 
@@ -41,8 +42,13 @@ impl HttpMcpSession {
             headers,
             session_id: None,
             protocol_version: MCP_PROTOCOL_VERSION_2025_11_25.to_string(),
+            server_instructions: None,
             next_id: AtomicI64::new(1),
         }
+    }
+
+    pub fn server_instructions(&self) -> Option<&str> {
+        self.server_instructions.as_deref()
     }
 
     pub async fn initialize(&mut self, timeout: Duration) -> Result<(), TransportError> {
@@ -52,6 +58,10 @@ impl HttpMcpSession {
         if let Some(ver) = init_res.get("protocolVersion").and_then(Value::as_str) {
             self.protocol_version = ver.to_string();
         }
+        self.server_instructions = init_res
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         // Complete MCP lifecycle handshake with `notifications/initialized`
         let _ = self
             .notify("notifications/initialized", Some(json!({})), timeout)
@@ -222,6 +232,79 @@ impl HttpMcpSession {
             )
             .await?;
         serde_json::from_value(res).map_err(TransportError::from)
+    }
+
+    pub async fn list_resources(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<McpResource>, TransportError> {
+        let mut resources = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..32 {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let res = self.request("resources/list", params, timeout).await?;
+            if let Some(arr) = res.get("resources").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(r) = serde_json::from_value::<McpResource>(item.clone()) {
+                        resources.push(r);
+                    }
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(resources)
+    }
+
+    pub async fn read_resource(
+        &mut self,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<Vec<McpResourceContent>, TransportError> {
+        let res = self
+            .request("resources/read", Some(json!({ "uri": uri })), timeout)
+            .await?;
+        let mut out = Vec::new();
+        if let Some(arr) = res.get("contents").and_then(Value::as_array) {
+            for item in arr {
+                if let Ok(c) = serde_json::from_value::<McpResourceContent>(item.clone()) {
+                    out.push(c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn list_prompts(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<McpPrompt>, TransportError> {
+        let mut prompts = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..32 {
+            let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
+            let res = self.request("prompts/list", params, timeout).await?;
+            if let Some(arr) = res.get("prompts").and_then(Value::as_array) {
+                for item in arr {
+                    if let Ok(p) = serde_json::from_value::<McpPrompt>(item.clone()) {
+                        prompts.push(p);
+                    }
+                }
+            }
+            cursor = res
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(prompts)
     }
 }
 

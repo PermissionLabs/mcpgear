@@ -25,7 +25,9 @@ pub struct ResolvedServer {
     pub proxy: ProxyMode,
     pub providers: BTreeSet<AgentKind>,
     pub allow_tools: BTreeSet<String>,
+    pub confirm_tools: BTreeSet<String>,
     pub deny_tools: BTreeSet<String>,
+    pub catalog_integrity: CatalogIntegrityMode,
     pub idle_timeout_secs: u64,
     pub status: ServerPolicyStatus,
     pub descriptor_sha256: String,
@@ -36,21 +38,30 @@ impl ResolvedServer {
         self.status == ServerPolicyStatus::Allowed
     }
 
-    /// v0.1 Mode B is strictly allowlist-only (`allow_tools` minus `deny_tools`).
+    pub fn supports_native(&self) -> bool {
+        matches!(self.expose, ExposeMode::Native | ExposeMode::Both)
+    }
+
+    pub fn supports_mode_b(&self) -> bool {
+        matches!(self.expose, ExposeMode::Folder | ExposeMode::Both)
+    }
+
+    /// Mode B tool eligibility (`allow_tools` or `confirm_tools`, minus `deny_tools`).
     pub fn is_mode_b_tool_allowed(&self, tool_name: &str) -> bool {
-        if !self.is_active() || self.expose != ExposeMode::Folder {
+        if !self.is_active() || !self.supports_mode_b() {
             return false;
         }
         if !is_safe_tool_name(tool_name) || tool_name.starts_with("mcpgear_") {
             return false;
         }
-        self.allow_tools.contains(tool_name) && !self.deny_tools.contains(tool_name)
+        (self.allow_tools.contains(tool_name) || self.confirm_tools.contains(tool_name))
+            && !self.deny_tools.contains(tool_name)
     }
 
-    /// Native mode tool filter: requires `ExposeMode::Native` so `mcpgear proxy`
+    /// Native mode tool filter: requires `ExposeMode::Native | Both` so `mcpgear proxy`
     /// can NEVER bypass a `folder`-only server's Mode B allowlist!
     pub fn is_native_tool_allowed(&self, tool_name: &str) -> bool {
-        if !self.is_active() || self.expose != ExposeMode::Native {
+        if !self.is_active() || !self.supports_native() {
             return false;
         }
         if tool_name.starts_with("mcpgear_") {
@@ -257,39 +268,41 @@ pub fn resolve_effective_servers(
         ));
     }
 
-    // Track whether ANY profile filter was declared (machine overlay OR workspace overlay).
-    // If intersection becomes empty, `profile_filter` MUST be `Some(empty)` — NEVER `None`!
+    // Track whether ANY profile filter was declared (machine overlay, local override, OR workspace overlay).
+    // Intersections are strictly narrowing; if intersection becomes empty, `profile_filter` MUST be `Some(empty)`!
     let had_machine_profiles = !machine_overlay.profiles.is_empty();
+    let local_profiles = local_override.active_profiles.as_ref();
     let ws_profiles = workspace_overlay.and_then(|w| w.profiles.as_ref());
 
-    let active_profiles: Vec<String> = match (had_machine_profiles, ws_profiles) {
-        (true, Some(ws)) => machine_overlay
-            .profiles
-            .iter()
-            .filter(|p| ws.contains(*p))
-            .cloned()
-            .collect(),
-        (true, None) => machine_overlay.profiles.clone(),
-        (false, Some(ws)) => ws
-            .iter()
-            .filter(|p| profiles.contains_key(*p))
-            .cloned()
-            .collect(),
-        (false, None) => Vec::new(),
+    let mut active_profiles: Vec<String> = if had_machine_profiles {
+        machine_overlay.profiles.clone()
+    } else if let Some(lp) = local_profiles {
+        lp.iter().filter(|p| profiles.contains_key(*p)).cloned().collect()
+    } else if let Some(ws) = ws_profiles {
+        ws.iter().filter(|p| profiles.contains_key(*p)).cloned().collect()
+    } else {
+        Vec::new()
     };
 
-    let profile_filter: Option<BTreeSet<String>> = if had_machine_profiles || ws_profiles.is_some()
-    {
-        let mut set = BTreeSet::new();
-        for p_name in &active_profiles {
-            if let Some(p) = profiles.get(p_name) {
-                set.extend(p.servers.iter().cloned());
+    if let Some(lp) = local_profiles {
+        active_profiles.retain(|p| lp.contains(p));
+    }
+    if let Some(ws) = ws_profiles {
+        active_profiles.retain(|p| ws.contains(p));
+    }
+
+    let profile_filter: Option<BTreeSet<String>> =
+        if had_machine_profiles || local_profiles.is_some() || ws_profiles.is_some() {
+            let mut set = BTreeSet::new();
+            for p_name in &active_profiles {
+                if let Some(p) = profiles.get(p_name) {
+                    set.extend(p.servers.iter().cloned());
+                }
             }
-        }
-        Some(set)
-    } else {
-        None
-    };
+            Some(set)
+        } else {
+            None
+        };
 
     let mut out = BTreeMap::new();
 
@@ -318,7 +331,11 @@ pub fn resolve_effective_servers(
             .idle_timeout_secs
             .unwrap_or(catalog.defaults.idle_timeout_secs);
         let mut allow_tools = spec.tools.allow.clone();
+        let mut confirm_tools = spec.tools.confirm.clone();
         let mut deny_tools = spec.tools.deny.clone();
+        let catalog_integrity = spec
+            .catalog_integrity
+            .unwrap_or(catalog.defaults.catalog_integrity);
         let mut enabled = profile_filter
             .as_ref()
             .map(|pf| pf.contains(id))
@@ -365,12 +382,21 @@ pub fn resolve_effective_servers(
             {
                 credential_class = cc;
             }
-            if let Some(ExposeMode::Folder) = ov.expose {
-                expose = ExposeMode::Folder;
+            if let Some(req_expose) = ov.expose {
+                // Monotonic narrowing only: Both -> Native | Folder, Native -> Folder.
+                // NEVER widen Folder -> Native/Both or Native -> Both!
+                match (expose, req_expose) {
+                    (ExposeMode::Both, ExposeMode::Native) => expose = ExposeMode::Native,
+                    (ExposeMode::Both | ExposeMode::Native, ExposeMode::Folder) => {
+                        expose = ExposeMode::Folder
+                    }
+                    _ => {}
+                }
             }
             deny_tools.extend(ov.deny_tools.iter().cloned());
             if let Some(intersect) = &ov.allow_tools_intersect {
                 allow_tools.retain(|t| intersect.contains(t));
+                confirm_tools.retain(|t| intersect.contains(t));
             }
         }
 
@@ -434,6 +460,7 @@ pub fn resolve_effective_servers(
 
         for d in &deny_tools {
             allow_tools.remove(d);
+            confirm_tools.remove(d);
         }
 
         out.insert(
@@ -448,7 +475,9 @@ pub fn resolve_effective_servers(
                 proxy,
                 providers,
                 allow_tools,
+                confirm_tools,
                 deny_tools,
+                catalog_integrity,
                 idle_timeout_secs,
                 status,
                 descriptor_sha256,
@@ -679,7 +708,11 @@ fn make_blocked_server(
         proxy: spec.proxy.unwrap_or(defaults.proxy),
         providers: BTreeSet::new(),
         allow_tools: BTreeSet::new(),
+        confirm_tools: BTreeSet::new(),
         deny_tools: BTreeSet::new(),
+        catalog_integrity: spec
+            .catalog_integrity
+            .unwrap_or(defaults.catalog_integrity),
         idle_timeout_secs: spec.idle_timeout_secs.unwrap_or(defaults.idle_timeout_secs),
         status,
         descriptor_sha256: compute_descriptor_digest(id, spec),
@@ -799,8 +832,10 @@ mod tests {
                     providers: ProviderFilter::default(),
                     tools: ToolPolicySpec {
                         allow: ["list_issues".into()].into_iter().collect(),
+                        confirm: BTreeSet::new(),
                         deny: BTreeSet::new(),
                     },
+                    catalog_integrity: None,
                     idle_timeout_secs: None,
                 },
             );
@@ -848,6 +883,7 @@ mod tests {
                 proxy: None,
                 providers: ProviderFilter::default(),
                 tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
                 idle_timeout_secs: None,
             },
         );
@@ -894,8 +930,10 @@ mod tests {
                 providers: ProviderFilter::default(),
                 tools: ToolPolicySpec {
                     allow: ["list_issues".into()].into_iter().collect(),
+                    confirm: BTreeSet::new(),
                     deny: BTreeSet::new(),
                 },
+                catalog_integrity: None,
                 idle_timeout_secs: None,
             },
         );
@@ -944,6 +982,7 @@ mod tests {
                 proxy: None,
                 providers: ProviderFilter::default(),
                 tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
                 idle_timeout_secs: None,
             },
         );

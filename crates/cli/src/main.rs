@@ -2,17 +2,34 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use mcpgear_agent_adapters::claude::ClaudeAdapter;
 use mcpgear_agent_adapters::default_adapters;
+use mcpgear_agent_adapters::hooks::{
+    export_permissions_for_agent, render_launchd_plist, render_pretool_guard_script,
+    render_systemd_units,
+};
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
-use mcpgear_auth::OAuthQuirkRegistry;
-use mcpgear_core::approvals::ApprovalsStore;
+use mcpgear_auth::{
+    HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome, PresencePrompt,
+    compute_family_id, run_oauth_login,
+};
+use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
+use mcpgear_core::locks::{
+    CatalogSnapshot, diff_catalogs, load_signed_lock, lockfile_path, save_signed_lock,
+    sign_catalog_snapshot, verify_signed_lock,
+};
 use mcpgear_core::merge::{ManagedState, atomic_write_preserving_symlink};
 use mcpgear_core::policy::{
     resolve_effective_servers, validate_machine_trust_root,
 };
-use mcpgear_core::shaping::{ShapingOptions, shape_json, shape_text};
+use mcpgear_core::shaping::{
+    CALL_ENVELOPE_SCHEMA, CallEnvelope, ExecutionOutcome, ShapingOptions, shape_envelope,
+    shape_json, shape_text,
+};
 use mcpgear_daemon::ipc::{read_frame, write_frame};
-use mcpgear_daemon::{DaemonConfig, DaemonRequest, DaemonResponse, run_daemon, send_daemon_request};
+use mcpgear_daemon::{
+    ControlRequest, DaemonConfig, DaemonRequest, DaemonResponse, run_daemon, send_control_request,
+    send_daemon_request,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -121,11 +138,11 @@ enum Commands {
         #[arg(long)]
         markdown: bool,
     },
-    /// Enable a disabled public server locally (non-public servers require v0.2 human presence)
+    /// Enable a disabled server locally (non-public servers require OS human presence via control.sock)
     On { server: String },
     /// Disable a server locally in gitignored local.override.yaml
     Off { server: String },
-    /// Invoke a Mode B allowlisted tool via mcpgeard (exit codes 0-7)
+    /// Invoke a Mode B allowlisted or confirm-tier tool via mcpgeard (exit codes 0-7)
     Call {
         server: String,
         tool: String,
@@ -135,6 +152,9 @@ enum Commands {
         /// Read JSON object arguments from stdin
         #[arg(long)]
         stdin: bool,
+        /// Scalar key=value argument sugar (repeatable; avoid for sensitive values)
+        #[arg(long = "arg")]
+        scalar_args: Vec<String>,
         /// Comma-separated field names to project from structured JSON output
         #[arg(long, value_delimiter = ',')]
         fields: Option<Vec<String>>,
@@ -144,7 +164,70 @@ enum Commands {
         /// Compact JSON output
         #[arg(long)]
         compact: bool,
+        /// Emit guaranteed-valid versioned JSON envelope (`mcpgear.call.v1`) even on overflow
+        #[arg(long)]
+        envelope: bool,
+        /// Emit raw redacted MCP content items as JSON
+        #[arg(long)]
+        raw: bool,
+        /// Approved single-use confirmation ticket ID (for confirm-tier tools)
+        #[arg(long)]
+        ticket: Option<String>,
     },
+    /// List Mode B MCP resources for an enabled server
+    Resources {
+        server: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a Mode B MCP resource URI (binary blobs spilled to 0600 files)
+    Read {
+        server: String,
+        uri: String,
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        #[arg(long)]
+        raw: bool,
+        #[arg(long)]
+        envelope: bool,
+    },
+    /// Unified OAuth 2.1 PKCE login, status, and revocation (human-gated)
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Diff live server catalog against SSH-signed locks/<server>.json
+    Diff {
+        server: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage SSH-signed per-server catalog integrity lockfiles (`locks/<server>.json`)
+    Lock {
+        /// Approve and sign the live catalog for `<server>` (requires lock_write = true)
+        #[arg(long)]
+        approve: String,
+        /// Path to SSH private key for `ssh-keygen -Y sign`
+        #[arg(long)]
+        key: PathBuf,
+        /// Signer principal identity (defaults to `$USER@mcpgear`)
+        #[arg(long)]
+        principal: Option<String>,
+    },
+    /// Trigger OS human-presence approval for a pending confirm-tier ticket via control.sock
+    Approve { ticket_id: String },
+    /// Export least-privilege agent permission rules & PreToolUse / Codex hooks
+    Permissions {
+        #[command(subcommand)]
+        action: PermissionsAction,
+    },
+    /// Narrow active profiles locally in gitignored local.override.yaml
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Mark a repository root as trusted in machine-local trusted-repos.json (human-gated)
+    Trust { repo_path: PathBuf },
     /// Cleanly remove all mcpgear-owned provider entries without touching unmanaged entries
     Rollback {
         #[arg(long)]
@@ -164,13 +247,63 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum DaemonAction {
-    /// Run mcpgeard in the foreground on ~/.local/state/mcpgear/run/data.sock
+    /// Run mcpgeard in the foreground on data.sock and control.sock
     Start {
+        /// Self-exit after N idle seconds (for launchd / systemd socket activation)
+        #[arg(long)]
+        idle_exit_secs: Option<u64>,
         /// Skip root-ownership check on /etc/mcpgear/machine.toml (debug builds only)
         #[cfg(debug_assertions)]
         #[arg(long, hide = true)]
         allow_non_root_headless: bool,
     },
+    /// Print launchd or systemd --user socket-activation unit templates
+    ServiceUnit {
+        #[arg(long, default_value = "launchd")]
+        platform: String,
+        #[arg(long, default_value_t = 300)]
+        idle_exit_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
+    /// Run unified OAuth 2.1 PKCE login (with Headless Relay when --headless)
+    Login {
+        /// Server ID to authenticate (or pass --all)
+        server: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        headless: bool,
+    },
+    /// Show OAuth refresh-token family status (never prints tokens)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke (RFC 7009) and delete stored OAuth tokens for a server
+    Revoke { server: String },
+}
+
+#[derive(Subcommand)]
+enum PermissionsAction {
+    /// Export Claude Code PreToolUse / Codex hooks.json and allow/deny snippets
+    Export {
+        #[arg(long = "for", value_enum)]
+        for_agent: CliAgent,
+        /// Optional path to write the standalone POSIX PreToolUse guard script (chmod 0755)
+        #[arg(long)]
+        write_hook: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Narrow active profiles locally (never widens machine.yaml profiles)
+    Use { profiles: Vec<String> },
+    /// Clear local profile narrowing from local.override.yaml
+    Clear,
 }
 
 #[tokio::main]
@@ -200,21 +333,42 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Validate { json: as_json } => cmd_validate(&paths, as_json),
         Commands::Daemon { action } => match action {
             DaemonAction::Start {
+                idle_exit_secs,
                 #[cfg(debug_assertions)]
                 allow_non_root_headless,
             } => {
                 let mut dcfg = DaemonConfig::from_paths(paths);
+                dcfg.idle_exit_secs = idle_exit_secs;
                 #[cfg(debug_assertions)]
                 if allow_non_root_headless {
                     dcfg.enforce_root_ownership = false;
                 }
                 eprintln!(
-                    "mcpgeard listening on {}",
-                    dcfg.paths.data_socket().display()
+                    "mcpgeard listening on {} (control: {})",
+                    dcfg.paths.data_socket().display(),
+                    dcfg.paths.control_socket().display()
                 );
                 run_daemon(dcfg, None)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            DaemonAction::ServiceUnit {
+                platform,
+                idle_exit_secs,
+            } => {
+                let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mcpgear"));
+                match platform.as_str() {
+                    "launchd" | "macos" => {
+                        println!("{}", render_launchd_plist(&bin, &paths, idle_exit_secs));
+                    }
+                    "systemd" | "linux" => {
+                        let (sock_u, svc_u) = render_systemd_units(&bin, &paths, idle_exit_secs);
+                        println!("# ~/.config/systemd/user/mcpgeard.socket\n{sock_u}");
+                        println!("# ~/.config/systemd/user/mcpgeard.service\n{svc_u}");
+                    }
+                    other => bail!("unsupported platform '{other}' (expected 'launchd' or 'systemd')"),
+                }
                 Ok(ExitCode::SUCCESS)
             }
         },
@@ -232,22 +386,67 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             json: as_json,
             markdown,
         } => cmd_brief(&paths, for_agent.map(Into::into), server, as_json, markdown).await,
-        Commands::On { server } => cmd_toggle(&paths, &server, true),
-        Commands::Off { server } => cmd_toggle(&paths, &server, false),
+        Commands::On { server } => cmd_toggle(&paths, &server, true).await,
+        Commands::Off { server } => cmd_toggle(&paths, &server, false).await,
         Commands::Call {
             server,
             tool,
             json: json_arg,
             stdin,
+            scalar_args,
             fields,
             max_bytes,
             compact,
+            envelope,
+            raw,
+            ticket,
         } => {
             cmd_call(
-                &paths, &server, &tool, json_arg, stdin, fields, max_bytes, compact,
+                &paths,
+                &server,
+                &tool,
+                json_arg,
+                stdin,
+                scalar_args,
+                fields,
+                max_bytes,
+                compact,
+                envelope,
+                raw,
+                ticket,
             )
             .await
         }
+        Commands::Resources {
+            server,
+            json: as_json,
+        } => cmd_resources(&paths, &server, as_json).await,
+        Commands::Read {
+            server,
+            uri,
+            max_bytes,
+            raw,
+            envelope,
+        } => cmd_read(&paths, &server, &uri, max_bytes, raw, envelope).await,
+        Commands::Auth { action } => cmd_auth(&paths, action).await,
+        Commands::Diff {
+            server,
+            json: as_json,
+        } => cmd_diff(&paths, &server, as_json).await,
+        Commands::Lock {
+            approve,
+            key,
+            principal,
+        } => cmd_lock_approve(&paths, &approve, &key, principal.as_deref()).await,
+        Commands::Approve { ticket_id } => cmd_approve(&paths, &ticket_id).await,
+        Commands::Permissions { action } => match action {
+            PermissionsAction::Export {
+                for_agent,
+                write_hook,
+            } => cmd_permissions_export(&paths, for_agent.into(), write_hook.as_deref()),
+        },
+        Commands::Profile { action } => cmd_profile(&paths, action),
+        Commands::Trust { repo_path } => cmd_trust(&paths, &repo_path).await,
         Commands::Rollback { dry_run } => cmd_rollback(&paths, dry_run, false),
         Commands::Uninstall { dry_run } => cmd_rollback(&paths, dry_run, true),
         Commands::Doctor { json: as_json } => cmd_doctor(&paths, as_json).await,
@@ -678,10 +877,9 @@ async fn cmd_brief(
     }
 }
 
-fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCode> {
+async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
-    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
 
     if enable {
         let cc = catalog
@@ -690,11 +888,47 @@ fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCo
             .and_then(|s| s.credential_class)
             .unwrap_or(catalog.defaults.credential_class);
         if cc != CredentialClass::Public {
-            eprintln!(
-                "Policy blocked (exit 3): `mcpgear on` for non-public server '{server}' ({cc:?}) requires v0.2 OS human-presence approval. Ask the human operator to update the machine policy."
-            );
-            return Ok(ExitCode::from(3));
+            // Non-public server enable MUST go through control.sock + OS human presence!
+            let ctrl = paths.control_socket();
+            match send_control_request(
+                &ctrl,
+                &ControlRequest::ServerToggle {
+                    server: server.to_string(),
+                    enable: true,
+                },
+            )
+            .await
+            {
+                Ok(DaemonResponse::ControlOk { data }) => {
+                    println!(
+                        "Enabled '{}' via OS human presence ({}). Run `mcpgear sync` to apply.",
+                        server, data
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Ok(DaemonResponse::Error {
+                    exit_code, message, ..
+                }) => {
+                    eprintln!("{message}");
+                    return Ok(ExitCode::from(exit_code as u8));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Cannot reach mcpgeard control socket at {} ({e}). Enabling non-public server '{server}' requires a running daemon with OS human presence.",
+                        ctrl.display()
+                    );
+                    return Ok(ExitCode::from(3));
+                }
+                other => {
+                    eprintln!("Unexpected control response: {other:?}");
+                    return Ok(ExitCode::from(6));
+                }
+            }
         }
+    }
+
+    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    if enable {
         local_ov.disabled.remove(server);
         local_ov.enabled.insert(server.to_string());
     } else {
@@ -714,6 +948,24 @@ fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
+fn parse_scalar_value(raw: &str) -> Value {
+    if raw == "true" {
+        Value::Bool(true)
+    } else if raw == "false" {
+        Value::Bool(false)
+    } else if raw == "null" {
+        Value::Null
+    } else if let Ok(i) = raw.parse::<i64>() {
+        Value::Number(i.into())
+    } else if let Ok(f) = raw.parse::<f64>()
+        && let Some(n) = serde_json::Number::from_f64(f)
+    {
+        Value::Number(n)
+    } else {
+        Value::String(raw.to_string())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_call(
     paths: &McpgearPaths,
@@ -721,12 +973,20 @@ async fn cmd_call(
     tool: &str,
     json_arg: Option<String>,
     use_stdin: bool,
+    scalar_args: Vec<String>,
     fields: Option<Vec<String>>,
     max_bytes: Option<usize>,
     compact: bool,
+    envelope: bool,
+    raw_mode: bool,
+    ticket: Option<String>,
 ) -> Result<ExitCode> {
     if json_arg.is_some() && use_stdin {
         eprintln!("Invalid arguments (exit 2, no dispatch): --json and --stdin are mutually exclusive");
+        return Ok(ExitCode::from(2));
+    }
+    if !scalar_args.is_empty() && (json_arg.is_some() || use_stdin) {
+        eprintln!("Invalid arguments (exit 2, no dispatch): --arg cannot be combined with --json or --stdin");
         return Ok(ExitCode::from(2));
     }
     if let Some(mb) = max_bytes
@@ -739,25 +999,37 @@ async fn cmd_call(
         return Ok(ExitCode::from(2));
     }
 
-    let raw_args = if use_stdin {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        if buf.trim().is_empty() {
-            "{}".to_string()
-        } else {
-            buf
+    let arguments: Value = if !scalar_args.is_empty() {
+        let mut map = serde_json::Map::new();
+        for kv in scalar_args {
+            let Some((k, v)) = kv.split_once('=') else {
+                eprintln!("Invalid --arg '{kv}' (exit 2, no dispatch): expected key=value");
+                return Ok(ExitCode::from(2));
+            };
+            map.insert(k.to_string(), parse_scalar_value(v));
         }
-    } else if let Some(j) = json_arg {
-        j
+        Value::Object(map)
     } else {
-        "{}".to_string()
-    };
+        let raw_args = if use_stdin {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            if buf.trim().is_empty() {
+                "{}".to_string()
+            } else {
+                buf
+            }
+        } else if let Some(j) = json_arg {
+            j
+        } else {
+            "{}".to_string()
+        };
 
-    let arguments: Value = match serde_json::from_str(&raw_args) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("Invalid JSON arguments (exit 2, no dispatch): {e}");
-            return Ok(ExitCode::from(2));
+        match serde_json::from_str(&raw_args) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Invalid JSON arguments (exit 2, no dispatch): {e}");
+                return Ok(ExitCode::from(2));
+            }
         }
     };
 
@@ -772,16 +1044,37 @@ async fn cmd_call(
             tool: tool.to_string(),
             arguments,
             cwd,
+            ticket,
         },
     )
     .await
     {
         Ok(r) => r,
         Err(e) => {
-            eprintln!(
-                "Cannot reach mcpgeard at {} ({e}). Start with `mcpgear daemon start`.",
-                sock.display()
-            );
+            if envelope {
+                let env = CallEnvelope {
+                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
+                    ok: false,
+                    exit_code: 6,
+                    server: server.into(),
+                    tool: tool.into(),
+                    execution_outcome: ExecutionOutcome::NotExecuted,
+                    truncated: false,
+                    original_bytes: None,
+                    spill_path: None,
+                    data: None,
+                    text: None,
+                    blobs: Vec::new(),
+                    error: Some(format!("Cannot reach mcpgeard at {}: {e}", sock.display())),
+                    hint: Some("Start daemon with `mcpgear daemon start`.".into()),
+                };
+                println!("{}", serde_json::to_string(&env).unwrap_or_default());
+            } else {
+                eprintln!(
+                    "Cannot reach mcpgeard at {} ({e}). Start with `mcpgear daemon start`.",
+                    sock.display()
+                );
+            }
             return Ok(ExitCode::from(6));
         }
     };
@@ -790,7 +1083,8 @@ async fn cmd_call(
         fields,
         max_bytes,
         compact,
-        spill_dir: Some(paths.state_dir.join("spill")),
+        spill_dir: Some(paths.spill_dir()),
+        spill_ttl_secs: None,
     };
 
     match resp {
@@ -798,12 +1092,58 @@ async fn cmd_call(
             exit_code,
             structured_content,
             text_items,
+            blobs,
+            raw_content,
             stderr_hint,
         } => {
-            if let Some(h) = stderr_hint {
+            if let Some(h) = &stderr_hint {
                 eprintln!("{h}");
             }
-            if let Some(sc) = structured_content {
+            if envelope {
+                let env = CallEnvelope {
+                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
+                    ok: exit_code == 0,
+                    exit_code,
+                    server: server.into(),
+                    tool: tool.into(),
+                    execution_outcome: ExecutionOutcome::Executed,
+                    truncated: false,
+                    original_bytes: None,
+                    spill_path: None,
+                    data: if raw_mode {
+                        Some(Value::Array(raw_content))
+                    } else {
+                        structured_content
+                    },
+                    text: if raw_mode || text_items.is_empty() {
+                        None
+                    } else {
+                        Some(text_items.join("\n"))
+                    },
+                    blobs,
+                    error: None,
+                    hint: stderr_hint,
+                };
+                match shape_envelope(env, &shape_opts) {
+                    Ok(out) => println!("{out}"),
+                    Err(e) => {
+                        eprintln!("Warning: envelope shaping failed after execution ({e})");
+                    }
+                }
+            } else if raw_mode {
+                let raw_val = json!({
+                    "structuredContent": structured_content,
+                    "content": raw_content,
+                    "blobs": blobs,
+                });
+                match shape_json(&raw_val, &shape_opts) {
+                    Ok(out) => println!("{out}"),
+                    Err(e) => {
+                        eprintln!("Warning: output shaping failed after tool execution ({e}); emitting unshaped redacted JSON");
+                        println!("{}", serde_json::to_string(&raw_val).unwrap_or_default());
+                    }
+                }
+            } else if let Some(sc) = structured_content {
                 match shape_json(&sc, &shape_opts) {
                     Ok(out) => println!("{out}"),
                     Err(e) => {
@@ -813,7 +1153,16 @@ async fn cmd_call(
                     }
                 }
             } else {
-                let joined = text_items.join("\n");
+                let mut joined = text_items.join("\n");
+                for b in &blobs {
+                    if !joined.is_empty() {
+                        joined.push('\n');
+                    }
+                    joined.push_str(&format!(
+                        "[binary {} ({} bytes) saved 0600: {}]",
+                        b.mime_type, b.bytes, b.spill_path
+                    ));
+                }
                 match shape_text(&joined, &shape_opts) {
                     Ok(out) => println!("{out}"),
                     Err(e) => {
@@ -824,14 +1173,59 @@ async fn cmd_call(
             }
             Ok(ExitCode::from(exit_code as u8))
         }
+        DaemonResponse::ConfirmRequired {
+            ticket_id,
+            server: srv_id,
+            tool: t_name,
+            args_sha256,
+            expires_at,
+            hint,
+        } => {
+            let payload = json!({
+                "confirm_required": true,
+                "exit_code": 7,
+                "ticket_id": ticket_id,
+                "server": srv_id,
+                "tool": t_name,
+                "args_sha256": args_sha256,
+                "expires_at": expires_at,
+                "hint": hint,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            Ok(ExitCode::from(7))
+        }
         DaemonResponse::Error {
             exit_code,
             message,
             hint,
         } => {
-            eprintln!("{message}");
-            if let Some(h) = hint {
-                eprintln!("Hint: {h}");
+            if envelope {
+                let outcome = match exit_code {
+                    2 | 3 | 4 | 5 | 7 => ExecutionOutcome::NotExecuted,
+                    _ => ExecutionOutcome::Unknown,
+                };
+                let env = CallEnvelope {
+                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
+                    ok: false,
+                    exit_code,
+                    server: server.into(),
+                    tool: tool.into(),
+                    execution_outcome: outcome,
+                    truncated: false,
+                    original_bytes: None,
+                    spill_path: None,
+                    data: None,
+                    text: None,
+                    blobs: Vec::new(),
+                    error: Some(message),
+                    hint,
+                };
+                println!("{}", serde_json::to_string(&env).unwrap_or_default());
+            } else {
+                eprintln!("{message}");
+                if let Some(h) = hint {
+                    eprintln!("Hint: {h}");
+                }
             }
             Ok(ExitCode::from(exit_code as u8))
         }
@@ -840,6 +1234,546 @@ async fn cmd_call(
             Ok(ExitCode::from(6))
         }
     }
+}
+
+async fn cmd_resources(paths: &McpgearPaths, server: &str, as_json: bool) -> Result<ExitCode> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    match send_daemon_request(
+        &paths.data_socket(),
+        &DaemonRequest::ListResources {
+            server: server.to_string(),
+            cwd,
+        },
+    )
+    .await
+    {
+        Ok(DaemonResponse::Resources { resources }) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resources)?);
+            } else if let Some(arr) = resources.as_array() {
+                for r in arr {
+                    println!(
+                        "{}\t{}",
+                        r["uri"].as_str().unwrap_or(""),
+                        r["name"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(DaemonResponse::Error {
+            exit_code, message, ..
+        }) => {
+            eprintln!("{message}");
+            Ok(ExitCode::from(exit_code as u8))
+        }
+        Err(e) => {
+            eprintln!("Cannot reach mcpgeard ({e})");
+            Ok(ExitCode::from(6))
+        }
+        other => {
+            eprintln!("Unexpected response: {other:?}");
+            Ok(ExitCode::from(6))
+        }
+    }
+}
+
+async fn cmd_read(
+    paths: &McpgearPaths,
+    server: &str,
+    uri: &str,
+    max_bytes: Option<usize>,
+    raw_mode: bool,
+    envelope: bool,
+) -> Result<ExitCode> {
+    if let Some(mb) = max_bytes
+        && mb < mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
+    {
+        eprintln!(
+            "Invalid arguments (exit 2, no dispatch): --max-bytes must be at least {}",
+            mcpgear_core::shaping::MIN_MAX_BYTES_BUDGET
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let shape_opts = ShapingOptions {
+        fields: None,
+        max_bytes,
+        compact: false,
+        spill_dir: Some(paths.spill_dir()),
+        spill_ttl_secs: None,
+    };
+    match send_daemon_request(
+        &paths.data_socket(),
+        &DaemonRequest::ReadResource {
+            server: server.to_string(),
+            uri: uri.to_string(),
+            cwd,
+        },
+    )
+    .await
+    {
+        Ok(DaemonResponse::ResourceContents { contents, blobs }) => {
+            if envelope {
+                let env = CallEnvelope {
+                    schema_version: CALL_ENVELOPE_SCHEMA.into(),
+                    ok: true,
+                    exit_code: 0,
+                    server: server.into(),
+                    tool: format!("resources/read:{uri}"),
+                    execution_outcome: ExecutionOutcome::Executed,
+                    truncated: false,
+                    original_bytes: None,
+                    spill_path: None,
+                    data: Some(contents),
+                    text: None,
+                    blobs,
+                    error: None,
+                    hint: None,
+                };
+                println!("{}", shape_envelope(env, &shape_opts)?);
+            } else if raw_mode {
+                println!("{}", shape_json(&contents, &shape_opts)?);
+            } else if let Some(arr) = contents.as_array() {
+                let mut parts = Vec::new();
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    } else if let Some(sp) = item.get("spill_path").and_then(Value::as_str) {
+                        parts.push(format!("[binary resource saved 0600: {sp}]"));
+                    }
+                }
+                println!("{}", shape_text(&parts.join("\n"), &shape_opts)?);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(DaemonResponse::Error {
+            exit_code, message, ..
+        }) => {
+            eprintln!("{message}");
+            Ok(ExitCode::from(exit_code as u8))
+        }
+        Err(e) => {
+            eprintln!("Cannot reach mcpgeard ({e})");
+            Ok(ExitCode::from(6))
+        }
+        other => {
+            eprintln!("Unexpected response: {other:?}");
+            Ok(ExitCode::from(6))
+        }
+    }
+}
+
+async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    let catalog = paths.load_catalog()?;
+    let quirks = OAuthQuirkRegistry::load_builtin()?;
+    let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+
+    match action {
+        AuthAction::Status { json: as_json } => {
+            let records = oauth_mgr.list_records().await?;
+            let items: Vec<Value> = records
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "family_id": &r.family_id[..12.min(r.family_id.len())],
+                        "generation": r.generation,
+                        "issuer": r.issuer,
+                        "resource": r.resource,
+                        "fresh": r.is_access_token_fresh(),
+                        "expires_at": r.expires_at.map(|d| d.to_rfc3339()),
+                        "has_refresh_token": r.refresh_token.is_some(),
+                        "verified_subject": r.verified_subject,
+                    })
+                })
+                .collect();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            } else if items.is_empty() {
+                println!("No OAuth 2.1 token families stored.");
+            } else {
+                for it in &items {
+                    println!(
+                        "{}  issuer={}  fresh={}  subject={}",
+                        it["family_id"].as_str().unwrap_or(""),
+                        it["issuer"].as_str().unwrap_or(""),
+                        it["fresh"],
+                        it["verified_subject"].as_str().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::Login {
+            server,
+            all,
+            headless,
+        } => {
+            let effective_headless = headless || machine.headless;
+            if !effective_headless {
+                let gate = HumanPresenceGate::from_machine(&machine);
+                let outcome = gate
+                    .verify(&PresencePrompt {
+                        operation: "auth.login".into(),
+                        server: server.clone().unwrap_or_else(|| "all".into()),
+                        summary: "OAuth 2.1 login enrollment".into(),
+                        args_sha256: "oauth-login".into(),
+                    })
+                    .await;
+                if let PresenceOutcome::Denied { reason } = outcome {
+                    eprintln!("OS human presence denied auth login: {reason}");
+                    return Ok(ExitCode::from(3));
+                }
+            }
+
+            let targets: Vec<String> = if all {
+                catalog
+                    .servers
+                    .iter()
+                    .filter(|(_, s)| matches!(s.auth, AuthSpec::Oauth2 { .. }))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            } else if let Some(s) = server {
+                vec![s]
+            } else {
+                bail!("pass a <server> ID or --all");
+            };
+
+            for srv_id in targets {
+                let Some(spec) = catalog.servers.get(&srv_id) else {
+                    bail!("unknown server '{srv_id}'");
+                };
+                let AuthSpec::Oauth2 {
+                    scopes,
+                    client_id,
+                    cimd_url,
+                    quirk_profile,
+                } = &spec.auth
+                else {
+                    bail!("server '{srv_id}' is not configured with auth.type = oauth2");
+                };
+                let Some(binding) = machine.bindings.get(&srv_id) else {
+                    bail!("missing mandatory [bindings.{srv_id}] in machine.toml");
+                };
+                let url = match &spec.transport {
+                    TransportSpec::Http { url, .. } => url.as_str(),
+                    TransportSpec::Stdio { .. } => binding
+                        .canonical_origin
+                        .as_deref()
+                        .unwrap_or("https://localhost"),
+                };
+                let quirk = quirk_profile
+                    .as_deref()
+                    .and_then(|qp| quirks.providers.get(qp));
+                let rec = run_oauth_login(
+                    &oauth_mgr,
+                    binding,
+                    url,
+                    scopes,
+                    client_id.as_deref(),
+                    cimd_url.as_deref(),
+                    quirk,
+                    effective_headless,
+                    &machine.machine_id,
+                )
+                .await?;
+                println!(
+                    "Authenticated '{}' (family={} gen={} subject={})",
+                    srv_id,
+                    &rec.family_id[..12],
+                    rec.generation,
+                    rec.verified_subject.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        AuthAction::Revoke { server } => {
+            let Some(binding) = machine.bindings.get(&server) else {
+                bail!("no binding for '{server}'");
+            };
+            let issuer = binding
+                .issuer
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("binding missing issuer"))?;
+            let resource = binding
+                .resource
+                .as_deref()
+                .or(binding.canonical_origin.as_deref())
+                .ok_or_else(|| anyhow::anyhow!("binding missing resource/canonical_origin"))?;
+            let mut revoked = false;
+            for rec in oauth_mgr.list_records().await? {
+                if rec.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                    && rec.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                {
+                    revoked |= oauth_mgr.revoke_and_delete(&rec.family_id).await?;
+                }
+            }
+            if !revoked {
+                // Also try direct family computation if client_id was configured
+                if let Some(spec) = catalog.servers.get(&server)
+                    && let AuthSpec::Oauth2 {
+                        client_id: Some(cid),
+                        ..
+                    } = &spec.auth
+                {
+                    let fid = compute_family_id(
+                        issuer,
+                        resource,
+                        cid,
+                        binding.expected_identity.as_ref(),
+                    );
+                    revoked = oauth_mgr.revoke_and_delete(&fid).await?;
+                }
+            }
+            println!(
+                "{}",
+                if revoked {
+                    format!("Revoked and deleted OAuth tokens for '{server}'.")
+                } else {
+                    format!("No stored OAuth tokens found for '{server}'.")
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+async fn cmd_diff(paths: &McpgearPaths, server: &str, as_json: bool) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let snap_resp = send_daemon_request(
+        &paths.data_socket(),
+        &DaemonRequest::SnapshotCatalog {
+            server: server.to_string(),
+            cwd,
+        },
+    )
+    .await
+    .context("failed to snapshot live catalog via mcpgeard (is daemon running?)")?;
+
+    let live: CatalogSnapshot = match snap_resp {
+        DaemonResponse::CatalogSnapshot { snapshot } => serde_json::from_value(snapshot)?,
+        DaemonResponse::Error {
+            exit_code, message, ..
+        } => {
+            eprintln!("{message}");
+            return Ok(ExitCode::from(exit_code as u8));
+        }
+        other => bail!("unexpected daemon response: {other:?}"),
+    };
+
+    let lpath = lockfile_path(&paths.locks_dir(), server);
+    let existing = load_signed_lock(&lpath)?;
+    let (sig_ok, sig_err, diff) = match &existing {
+        None => (false, Some("missing lockfile".to_string()), None),
+        Some(signed) => match verify_signed_lock(signed, &machine.approver_keys) {
+            Ok(()) => (true, None, Some(diff_catalogs(&signed.snapshot, &live))),
+            Err(e) => (
+                false,
+                Some(e.to_string()),
+                Some(diff_catalogs(&signed.snapshot, &live)),
+            ),
+        },
+    };
+
+    let clean = sig_ok && diff.as_ref().is_some_and(|d| d.is_empty());
+    let report = json!({
+        "server": server,
+        "lock_path": lpath.display().to_string(),
+        "signature_valid": sig_ok,
+        "signature_error": sig_err,
+        "live_digest_sha256": live.canonical_digest_sha256(),
+        "diff": diff,
+        "clean": clean,
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Catalog diff for '{server}': {}", if clean { "CLEAN" } else { "DRIFT / UNSIGNED" });
+        println!("  lockfile:  {}", lpath.display());
+        println!("  signature: {}", if sig_ok { "VALID" } else { sig_err.as_deref().unwrap_or("INVALID") });
+        if let Some(d) = &report["diff"].as_object() {
+            println!("  diff:      {}", serde_json::to_string(d)?);
+        }
+    }
+    Ok(if clean {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(5)
+    })
+}
+
+async fn cmd_lock_approve(
+    paths: &McpgearPaths,
+    server: &str,
+    key_path: &Path,
+    principal: Option<&str>,
+) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    if !machine.lock_write || machine.headless {
+        eprintln!(
+            "Lock write refused (exit 3): machine '{}' has lock_write={} headless={}. Sign locks on a personal host and sync via Git.",
+            machine.machine_id, machine.lock_write, machine.headless
+        );
+        return Ok(ExitCode::from(3));
+    }
+
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.display().to_string());
+    let snap_resp = send_daemon_request(
+        &paths.data_socket(),
+        &DaemonRequest::SnapshotCatalog {
+            server: server.to_string(),
+            cwd,
+        },
+    )
+    .await
+    .context("failed to snapshot live catalog via mcpgeard")?;
+    let live: CatalogSnapshot = match snap_resp {
+        DaemonResponse::CatalogSnapshot { snapshot } => serde_json::from_value(snapshot)?,
+        DaemonResponse::Error {
+            exit_code, message, ..
+        } => {
+            eprintln!("{message}");
+            return Ok(ExitCode::from(exit_code as u8));
+        }
+        other => bail!("unexpected daemon response: {other:?}"),
+    };
+
+    let signer = principal
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{}@mcpgear", std::env::var("USER").unwrap_or_else(|_| "operator".into())));
+    let signed = sign_catalog_snapshot(live, key_path, &signer, machine.lock_write)?;
+    if !machine.approver_keys.is_empty() {
+        verify_signed_lock(&signed, &machine.approver_keys)
+            .context("newly signed lock did not verify against machine.toml approver_keys")?;
+    }
+    let lpath = lockfile_path(&paths.locks_dir(), server);
+    save_signed_lock(&lpath, &signed)?;
+    println!(
+        "Signed and wrote {} (digest={}, signer={})",
+        lpath.display(),
+        &signed.canonical_digest_sha256[..16],
+        signed.signer_principal
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_approve(paths: &McpgearPaths, ticket_id: &str) -> Result<ExitCode> {
+    let ctrl = paths.control_socket();
+    match send_control_request(
+        &ctrl,
+        &ControlRequest::ApprovalTrigger {
+            ticket_id: ticket_id.to_string(),
+        },
+    )
+    .await
+    {
+        Ok(DaemonResponse::ControlOk { data }) => {
+            println!("{}", serde_json::to_string_pretty(&data)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(DaemonResponse::Error {
+            exit_code, message, ..
+        }) => {
+            eprintln!("{message}");
+            Ok(ExitCode::from(exit_code as u8))
+        }
+        Err(e) => {
+            eprintln!("Cannot reach mcpgeard control socket at {} ({e})", ctrl.display());
+            Ok(ExitCode::from(6))
+        }
+        other => {
+            eprintln!("Unexpected control response: {other:?}");
+            Ok(ExitCode::from(6))
+        }
+    }
+}
+
+fn cmd_permissions_export(
+    paths: &McpgearPaths,
+    agent: AgentKind,
+    write_hook: Option<&Path>,
+) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    let catalog = paths.load_catalog()?;
+    let profiles = load_profiles_map(&paths.config_dir);
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let servers =
+        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+
+    let hook_path = write_hook
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.materialized_dir.join("hooks").join("pretool-guard.sh"));
+
+    if let Some(dest) = write_hook {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let script = render_pretool_guard_script();
+        atomic_write_preserving_symlink(dest, script.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+
+    let exported = export_permissions_for_agent(agent, &servers, paths, &hook_path);
+    println!("{}", serde_json::to_string_pretty(&exported)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_profile(paths: &McpgearPaths, action: ProfileAction) -> Result<ExitCode> {
+    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    match action {
+        ProfileAction::Use { profiles } => {
+            local_ov.active_profiles = Some(profiles.into_iter().collect());
+            let yaml = serde_yaml::to_string(&local_ov)?;
+            atomic_write_preserving_symlink(&paths.local_override_path(), yaml.as_bytes())?;
+            println!("Updated local profile narrowing in {}", paths.local_override_path().display());
+        }
+        ProfileAction::Clear => {
+            local_ov.active_profiles = None;
+            let yaml = serde_yaml::to_string(&local_ov)?;
+            atomic_write_preserving_symlink(&paths.local_override_path(), yaml.as_bytes())?;
+            println!("Cleared local profile narrowing in {}", paths.local_override_path().display());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_trust(paths: &McpgearPaths, repo_path: &Path) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    let gate = HumanPresenceGate::from_machine(&machine);
+    let canon = std::fs::canonicalize(repo_path)
+        .with_context(|| format!("failed to resolve repo path {}", repo_path.display()))?;
+    let outcome = gate
+        .verify(&PresencePrompt {
+            operation: "repo.trust".into(),
+            server: "workspace".into(),
+            summary: format!("trust repo {}", canon.display()),
+            args_sha256: canon.display().to_string(),
+        })
+        .await;
+    if let PresenceOutcome::Denied { reason } = outcome {
+        eprintln!("Human presence denied trusting repository: {reason}");
+        return Ok(ExitCode::from(3));
+    }
+    let mut store = TrustedReposStore::load(&paths.trusted_repos_path())?;
+    store.repos.insert(canon.display().to_string());
+    store.save(&paths.trusted_repos_path())?;
+    println!("Trusted repository recorded: {}", canon.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) -> Result<ExitCode> {

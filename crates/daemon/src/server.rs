@@ -2,29 +2,43 @@
 
 use crate::audit::append_audit_event;
 use crate::breaker::CircuitBreakerMap;
+use crate::confirm::ConfirmTicketStore;
 use crate::ipc::{
-    DaemonRequest, DaemonResponse, read_frame, verify_peer_uid, write_frame,
+    ControlRequest, DaemonRequest, DaemonResponse, read_frame, verify_peer_uid, write_frame,
 };
 use crate::pool::{ModeBStdioPool, PoolKey};
+use base64::Engine;
 use chrono::Utc;
-use mcpgear_auth::resolve_secret_ref_unregistered;
+use mcpgear_auth::{
+    HumanPresenceGate, OAuthFamilyManager, PresenceOutcome, PresencePrompt, compute_family_id,
+    resolve_secret_ref_unregistered,
+};
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
 use mcpgear_core::config::*;
-use mcpgear_core::merge::sha256_bytes;
+use mcpgear_core::locks::{
+    CatalogSnapshot, IntegrityVerdict, LockedPrompt, LockedResource, LockedTool, ToolAnnotations,
+    ToolRiskTier, classify_tool_risk, evaluate_catalog_integrity, load_signed_lock, lockfile_path,
+};
+use mcpgear_core::merge::{atomic_write_preserving_symlink, sha256_bytes};
 use mcpgear_core::policy::{
     ResolvedServer, ServerPolicyStatus, is_safe_tool_name, load_and_validate_machine_trust_root,
     resolve_effective_servers, sanitize_single_line_description,
 };
 use mcpgear_core::redact::{RedactChannel, SecretScrubber};
+use mcpgear_core::shaping::{
+    BlobSpillRef, DEFAULT_SPILL_TTL_SECS, prune_expired_spill_files, write_blob_spill_file,
+};
 use mcpgear_transports::{
     HttpMcpSession, JsonRpcRequest, JsonRpcResponse, MCPGEAR_HEALTH_TOOL_NAME, McpCallResult,
-    McpTool, StdioSession, TransportError, proxy_initialize_result, reserved_health_tool_schema,
+    McpPrompt, McpResource, McpTool, StdioSession, TransportError, proxy_initialize_result,
+    reserved_health_tool_schema,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -39,6 +53,8 @@ pub struct DaemonConfig {
     pub enforce_root_ownership: bool,
     pub startup_timeout: Duration,
     pub call_timeout: Duration,
+    /// Optional idle self-exit duration for socket-activated daemons.
+    pub idle_exit_secs: Option<u64>,
 }
 
 impl DaemonConfig {
@@ -48,6 +64,7 @@ impl DaemonConfig {
             enforce_root_ownership: true,
             startup_timeout: Duration::from_secs(10),
             call_timeout: Duration::from_secs(60),
+            idle_exit_secs: None,
         }
     }
 }
@@ -60,10 +77,14 @@ struct DaemonState {
     profiles: BTreeMap<String, ProfileConfig>,
     machine_overlay: MachineGitOverlay,
     http_client: Client,
+    oauth: OAuthFamilyManager,
+    presence: HumanPresenceGate,
+    tickets: Mutex<ConfirmTicketStore>,
     scrubber: RwLock<SecretScrubber>,
     breakers: Mutex<CircuitBreakerMap>,
     approvals: Mutex<ApprovalsStore>,
     mode_b_pool: ModeBStdioPool,
+    last_activity_epoch: AtomicU64,
 }
 
 impl DaemonState {
@@ -98,20 +119,70 @@ impl DaemonState {
         let mut headers_out = BTreeMap::new();
         let mut resolved_secrets = Vec::new();
 
-        if let AuthSpec::Bearer { secret_ref } = &srv.auth {
-            let secret = resolve_secret_ref_unregistered(
-                &self.machine,
-                &srv.id,
-                secret_ref,
-                &scrubber_snapshot,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            headers_out.insert(
-                "Authorization".to_string(),
-                format!("Bearer {}", secret.expose()),
-            );
-            resolved_secrets.push(secret);
+        match &srv.auth {
+            AuthSpec::Bearer { secret_ref } => {
+                let secret = resolve_secret_ref_unregistered(
+                    &self.machine,
+                    &srv.id,
+                    secret_ref,
+                    &scrubber_snapshot,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                headers_out.insert(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", secret.expose()),
+                );
+                resolved_secrets.push(secret);
+            }
+            AuthSpec::Oauth2 { client_id, cimd_url, .. } => {
+                let binding = self.machine.bindings.get(&srv.id).ok_or_else(|| {
+                    format!("missing OAuth2 binding for '{}'", srv.id)
+                })?;
+                let issuer = binding
+                    .issuer
+                    .as_deref()
+                    .ok_or_else(|| format!("missing OAuth2 issuer binding for '{}'", srv.id))?;
+                let canonical_origin = binding.canonical_origin.as_deref().ok_or_else(|| {
+                    format!("missing OAuth2 canonical_origin binding for '{}'", srv.id)
+                })?;
+                let url_fallback = match &srv.transport {
+                    TransportSpec::Http { url, .. } => url.as_str(),
+                    TransportSpec::Stdio { .. } => canonical_origin,
+                };
+                let resource = binding.resource.as_deref().unwrap_or(url_fallback);
+                // Look up by explicit client_id/cimd_url or match stored family for (issuer, resource)
+                let family_id = if let Some(cid) = client_id.as_deref().or(cimd_url.as_deref()) {
+                    compute_family_id(issuer, resource, cid, binding.expected_identity.as_ref())
+                } else {
+                    let records = self.oauth.list_records().await.map_err(|e| e.to_string())?;
+                    records
+                        .into_iter()
+                        .find(|r| {
+                            r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                                && r.resource.trim_end_matches('/')
+                                    == resource.trim_end_matches('/')
+                        })
+                        .map(|r| r.family_id)
+                        .ok_or_else(|| {
+                            format!(
+                                "OAuth2 token missing for '{}' — ask the user to run `mcpgear auth login {}`",
+                                srv.id, srv.id
+                            )
+                        })?
+                };
+                let (access_token, all_secrets) = self
+                    .oauth
+                    .resolve_fresh_access_token(&family_id, canonical_origin, issuer)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                headers_out.insert(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", access_token.expose()),
+                );
+                resolved_secrets.extend(all_secrets);
+            }
+            AuthSpec::None => {}
         }
 
         match &srv.transport {
@@ -178,6 +249,11 @@ impl DaemonState {
                     )
                 }),
                 input_schema: t.input_schema.clone(),
+                output_schema: t.output_schema.clone(),
+                annotations: t
+                    .annotations
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<ToolAnnotations>(v.clone()).ok()),
             })
             .collect();
         drop(scrubber);
@@ -194,9 +270,20 @@ impl DaemonState {
         );
         let _ = store.save(&self.cfg.paths.approvals_path());
     }
+    async fn touch_activity(&self) {
+        self.last_activity_epoch
+            .store(Utc::now().timestamp() as u64, Ordering::Relaxed);
+    }
+
+    fn policy_generation_tag(&self) -> String {
+        let local_bytes = std::fs::read(self.cfg.paths.local_override_path()).unwrap_or_default();
+        let local_hash = sha256_bytes(&local_bytes);
+        format!("{}:{}", &self.machine_hash[..12], &local_hash[..12])
+    }
 }
 
-/// Starts `mcpgeard` on `data.sock` and runs until `shutdown_rx` signals or SIGINT/SIGTERM arrives.
+/// Starts `mcpgeard` on `data.sock` and `control.sock` and runs until `shutdown_rx` signals,
+/// idle exit fires, or SIGINT/SIGTERM arrives.
 pub async fn run_daemon(
     cfg: DaemonConfig,
     mut shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -210,6 +297,11 @@ pub async fn run_daemon(
     let profiles = load_all_profiles(&cfg.paths.config_dir);
     let machine_overlay = load_machine_overlay(&cfg.paths.config_dir, &machine.machine_id);
     let approvals = ApprovalsStore::load(&cfg.paths.approvals_path()).unwrap_or_default();
+    let oauth = OAuthFamilyManager::new(cfg.paths.oauth_tokens_path())?;
+    let presence = HumanPresenceGate::from_machine(&machine);
+
+    // Clean up any expired 0600 spill files on startup
+    let _ = prune_expired_spill_files(&cfg.paths.spill_dir(), DEFAULT_SPILL_TTL_SECS);
 
     std::fs::create_dir_all(&cfg.paths.run_dir)?;
     #[cfg(unix)]
@@ -224,12 +316,20 @@ pub async fn run_daemon(
 
     let sock_path = cfg.paths.data_socket();
     prepare_socket_path(&sock_path).await?;
-
     let listener = UnixListener::bind(&sock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let ctrl_sock_path = cfg.paths.control_socket();
+    prepare_socket_path(&ctrl_sock_path).await?;
+    let ctrl_listener = UnixListener::bind(&ctrl_sock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ctrl_sock_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
     // CRITICAL: Disable HTTP redirects so `header_refs` secrets and POST bodies can NEVER
@@ -239,6 +339,7 @@ pub async fn run_daemon(
         .pool_idle_timeout(Duration::from_secs(90))
         .build()?;
 
+    let idle_exit_secs = cfg.idle_exit_secs;
     let state = Arc::new(DaemonState {
         cfg,
         machine,
@@ -247,21 +348,32 @@ pub async fn run_daemon(
         profiles,
         machine_overlay,
         http_client,
+        oauth,
+        presence,
+        tickets: Mutex::new(ConfirmTicketStore::default()),
         scrubber: RwLock::new(SecretScrubber::new()),
         breakers: Mutex::new(CircuitBreakerMap::default()),
         approvals: Mutex::new(approvals),
         mode_b_pool: ModeBStdioPool::new(),
+        last_activity_epoch: AtomicU64::new(Utc::now().timestamp() as u64),
     });
 
-    // Background idle reaper for Mode B stateless stdio children (every 30s)
+    // Background idle reaper for Mode B stateless stdio children & expired tickets (every 30s)
     let reaper_state = Arc::clone(&state);
     let reaper_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         loop {
             interval.tick().await;
             let _ = reaper_state.mode_b_pool.reap_idle().await;
+            reaper_state.tickets.lock().await.prune_expired();
+            let _ = prune_expired_spill_files(
+                &reaper_state.cfg.paths.spill_dir(),
+                DEFAULT_SPILL_TTL_SECS,
+            );
         }
     });
+
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(10));
 
     #[cfg(unix)]
     let mut sigterm =
@@ -271,10 +383,29 @@ pub async fn run_daemon(
         tokio::select! {
             accept_res = listener.accept() => {
                 if let Ok((stream, _)) = accept_res {
+                    state.touch_activity().await;
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _ = handle_client(stream, st).await;
                     });
+                }
+            }
+            ctrl_res = ctrl_listener.accept() => {
+                if let Ok((stream, _)) = ctrl_res {
+                    state.touch_activity().await;
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let _ = handle_control_client(stream, st).await;
+                    });
+                }
+            }
+            _ = idle_tick.tick() => {
+                if let Some(max_idle) = idle_exit_secs {
+                    let now = Utc::now().timestamp() as u64;
+                    let last = state.last_activity_epoch.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) >= max_idle {
+                        break;
+                    }
                 }
             }
             _ = async {
@@ -307,6 +438,7 @@ pub async fn run_daemon(
     reaper_handle.abort();
     state.mode_b_pool.shutdown_all().await;
     let _ = std::fs::remove_file(&sock_path);
+    let _ = std::fs::remove_file(&ctrl_sock_path);
     Ok(())
 }
 
@@ -429,10 +561,30 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
             tool,
             arguments,
             cwd,
+            ticket,
         } => {
-            let resp =
-                handle_mode_b_call(&state, peer_pid, cwd.as_deref(), &server, &tool, arguments)
-                    .await;
+            let resp = handle_mode_b_call(
+                &state,
+                peer_pid,
+                cwd.as_deref(),
+                &server,
+                &tool,
+                arguments,
+                ticket.as_deref(),
+            )
+            .await;
+            write_frame(&mut stream, &resp).await?;
+        }
+        DaemonRequest::ListResources { server, cwd } => {
+            let resp = handle_list_resources(&state, peer_pid, cwd.as_deref(), &server).await;
+            write_frame(&mut stream, &resp).await?;
+        }
+        DaemonRequest::ReadResource { server, uri, cwd } => {
+            let resp = handle_read_resource(&state, peer_pid, cwd.as_deref(), &server, &uri).await;
+            write_frame(&mut stream, &resp).await?;
+        }
+        DaemonRequest::SnapshotCatalog { server, cwd } => {
+            let resp = handle_snapshot_catalog(&state, cwd.as_deref(), &server).await;
             write_frame(&mut stream, &resp).await?;
         }
         DaemonRequest::ProxyAttach { server } => {
@@ -447,6 +599,179 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
         }
     }
 
+    Ok(())
+}
+
+/// Human-gated control plane served strictly on `control.sock` (`0600` + peer UID check).
+/// Every mutating action triggers `HumanPresenceGate::verify()` inside `mcpgeard`.
+async fn handle_control_client(
+    mut stream: UnixStream,
+    state: Arc<DaemonState>,
+) -> std::io::Result<()> {
+    let peer_pid = verify_peer_uid(&stream)?;
+    let req: ControlRequest = read_frame(&mut stream).await?;
+    let started = Instant::now();
+
+    let resp = match req {
+        ControlRequest::ApprovalTrigger { ticket_id } => {
+            let ticket_opt = state.tickets.lock().await.get(&ticket_id);
+            let Some(ticket) = ticket_opt else {
+                write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        exit_code: 7,
+                        message: format!("ticket '{ticket_id}' not found or expired"),
+                        hint: None,
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+            let outcome = state
+                .presence
+                .verify(&PresencePrompt {
+                    operation: ticket.operation.clone(),
+                    server: ticket.server.clone(),
+                    summary: format!("{}/{}", ticket.server, ticket.tool),
+                    args_sha256: ticket.canonical_args_sha256.clone(),
+                })
+                .await;
+            let scrubber = state.scrubber.read().await;
+            match outcome {
+                PresenceOutcome::Approved { method } => {
+                    let approved = state
+                        .tickets
+                        .lock()
+                        .await
+                        .mark_approved(&ticket_id, method.clone());
+                    append_audit_event(
+                        &state.cfg.paths.audit_log_path(),
+                        &scrubber,
+                        peer_pid,
+                        None,
+                        "control",
+                        &ticket.server,
+                        &ticket.tool,
+                        "ticket_approved",
+                        0,
+                        started.elapsed().as_millis(),
+                    );
+                    DaemonResponse::ControlOk {
+                        data: json!({
+                            "approved": true,
+                            "ticket_id": ticket_id,
+                            "method": method,
+                            "expires_at": approved.map(|t| t.expires_at.to_rfc3339()),
+                        }),
+                    }
+                }
+                PresenceOutcome::Denied { reason } => {
+                    append_audit_event(
+                        &state.cfg.paths.audit_log_path(),
+                        &scrubber,
+                        peer_pid,
+                        None,
+                        "control",
+                        &ticket.server,
+                        &ticket.tool,
+                        "ticket_denied",
+                        3,
+                        started.elapsed().as_millis(),
+                    );
+                    DaemonResponse::Error {
+                        exit_code: 3,
+                        message: format!("human presence denied for ticket '{ticket_id}': {reason}"),
+                        hint: None,
+                    }
+                }
+            }
+        }
+        ControlRequest::ServerToggle { server, enable } => {
+            let resolved = state.resolve_servers(None).unwrap_or_default();
+            let Some(srv) = resolved.get(&server) else {
+                write_frame(
+                    &mut stream,
+                    &DaemonResponse::Error {
+                        exit_code: 3,
+                        message: format!("unknown server '{server}'"),
+                        hint: None,
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+            // Enabling any non-public server requires OS human presence!
+            if enable && srv.credential_class != CredentialClass::Public {
+                let outcome = state
+                    .presence
+                    .verify(&PresencePrompt {
+                        operation: "server.enable".into(),
+                        server: server.clone(),
+                        summary: format!("enable non-public server '{server}'"),
+                        args_sha256: srv.descriptor_sha256.clone(),
+                    })
+                    .await;
+                if let PresenceOutcome::Denied { reason } = outcome {
+                    write_frame(
+                        &mut stream,
+                        &DaemonResponse::Error {
+                            exit_code: 3,
+                            message: format!("human presence denied enabling '{server}': {reason}"),
+                            hint: None,
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            let local_path = state.cfg.paths.local_override_path();
+            let mut local_ov = load_local_override(&local_path);
+            if enable {
+                local_ov.disabled.remove(&server);
+            } else {
+                local_ov.disabled.insert(server.clone());
+            }
+            if let Ok(yaml) = serde_yaml::to_string(&local_ov)
+                && atomic_write_preserving_symlink(&local_path, yaml.as_bytes()).is_ok()
+            {
+                DaemonResponse::ControlOk {
+                    data: json!({
+                        "server": server,
+                        "enabled": enable,
+                    }),
+                }
+            } else {
+                DaemonResponse::Error {
+                    exit_code: 1,
+                    message: "failed to persist local.override.yaml".into(),
+                    hint: None,
+                }
+            }
+        }
+        ControlRequest::AuthStatus => {
+            let records = state.oauth.list_records().await.unwrap_or_default();
+            let sanitized: Vec<Value> = records
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "family_id": &r.family_id[..12.min(r.family_id.len())],
+                        "generation": r.generation,
+                        "issuer": r.issuer,
+                        "resource": r.resource,
+                        "fresh": r.is_access_token_fresh(),
+                        "expires_at": r.expires_at.map(|d| d.to_rfc3339()),
+                        "has_refresh_token": r.refresh_token.is_some(),
+                        "verified_subject": r.verified_subject,
+                    })
+                })
+                .collect();
+            DaemonResponse::ControlOk {
+                data: json!({ "oauth_families": sanitized }),
+            }
+        }
+    };
+
+    write_frame(&mut stream, &resp).await?;
     Ok(())
 }
 
@@ -500,6 +825,10 @@ async fn build_brief(
             ExposeMode::Folder => format!("mcpgear call {} <tool> --stdin", srv.id),
             ExposeMode::Native => format!(
                 "native MCP '{}' (available only if child host loaded it)",
+                srv.id
+            ),
+            ExposeMode::Both => format!(
+                "mcpgear call {} <tool> --stdin (also native MCP)",
                 srv.id
             ),
         };
@@ -570,6 +899,7 @@ async fn handle_mode_b_call(
     server_id: &str,
     tool_name: &str,
     arguments: Value,
+    ticket_id: Option<&str>,
 ) -> DaemonResponse {
     let started = Instant::now();
     let resolved = match state.resolve_servers(cwd) {
@@ -741,6 +1071,209 @@ async fn handle_mode_b_call(
         };
     }
 
+    // Evaluate signed catalog lockfile (locks/<server>.json) before dispatch.
+    let lock_path = lockfile_path(&state.cfg.paths.locks_dir(), server_id);
+    let signed_lock = match load_signed_lock(&lock_path) {
+        Ok(l) => l,
+        Err(e) => {
+            if srv.catalog_integrity == CatalogIntegrityMode::Enforce {
+                let scrubber = state.scrubber.read().await;
+                append_audit_event(
+                    &state.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    peer_pid,
+                    cwd,
+                    "mode_b",
+                    server_id,
+                    tool_name,
+                    "lock_parse_error",
+                    5,
+                    started.elapsed().as_millis(),
+                );
+                return DaemonResponse::Error {
+                    exit_code: 5,
+                    message: format!("failed to load signed lockfile for '{server_id}': {e}"),
+                    hint: Some("Report catalog lock error to the human operator; do not run `mcpgear lock --approve`.".into()),
+                };
+            }
+            None
+        }
+    };
+
+    let cached_snapshot = build_cached_snapshot(state, srv).await;
+    let verified_lock = match evaluate_catalog_integrity(
+        srv.catalog_integrity,
+        server_id,
+        &cached_snapshot,
+        signed_lock.as_ref(),
+        &state.machine.approver_keys,
+    ) {
+        IntegrityVerdict::Verified { lock } => lock,
+        IntegrityVerdict::Warning {
+            reason: _,
+            approved_fallback,
+        } => {
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "catalog_integrity_warn",
+                0,
+                started.elapsed().as_millis(),
+            );
+            approved_fallback
+        }
+        IntegrityVerdict::Blocked { reason } => {
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "catalog_integrity_blocked",
+                5,
+                started.elapsed().as_millis(),
+            );
+            return DaemonResponse::Error {
+                exit_code: 5,
+                message: format!("catalog integrity check failed: {reason}"),
+                hint: Some("Report catalog drift to the human operator; do NOT run `mcpgear lock --approve`.".into()),
+            };
+        }
+    };
+
+    // Risk-tier classification using ONLY cryptographically verified locked annotations + explicit policy.
+    let verified_locked_tool = verified_lock
+        .as_ref()
+        .and_then(|l| l.snapshot.tools.get(tool_name));
+    let risk_tier = classify_tool_risk(
+        tool_name,
+        &srv.allow_tools,
+        &srv.confirm_tools,
+        &srv.deny_tools,
+        verified_locked_tool,
+    );
+    match risk_tier {
+        ToolRiskTier::Deny => {
+            let scrubber = state.scrubber.read().await;
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                tool_name,
+                "tool_denied_by_risk_tier",
+                3,
+                started.elapsed().as_millis(),
+            );
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: format!("tool '{tool_name}' is denied on server '{server_id}'"),
+                hint: None,
+            };
+        }
+        ToolRiskTier::Confirm => {
+            if state.presence.is_headless_denied() {
+                let scrubber = state.scrubber.read().await;
+                append_audit_event(
+                    &state.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    peer_pid,
+                    cwd,
+                    "mode_b",
+                    server_id,
+                    tool_name,
+                    "confirm_degraded_to_deny_headless",
+                    3,
+                    started.elapsed().as_millis(),
+                );
+                return DaemonResponse::Error {
+                    exit_code: 3,
+                    message: format!(
+                        "tool '{tool_name}' requires confirm-tier human presence, which degrades to deny on headless/CI hosts"
+                    ),
+                    hint: None,
+                };
+            }
+            let policy_gen = state.policy_generation_tag();
+            match ticket_id {
+                None => {
+                    let ticket = state.tickets.lock().await.issue(
+                        peer_pid,
+                        "call",
+                        server_id,
+                        tool_name,
+                        &arguments,
+                        &policy_gen,
+                    );
+                    let scrubber = state.scrubber.read().await;
+                    append_audit_event(
+                        &state.cfg.paths.audit_log_path(),
+                        &scrubber,
+                        peer_pid,
+                        cwd,
+                        "mode_b",
+                        server_id,
+                        tool_name,
+                        "confirm_ticket_issued",
+                        7,
+                        started.elapsed().as_millis(),
+                    );
+                    return DaemonResponse::ConfirmRequired {
+                        hint: format!(
+                            "Ask the human user to approve via OS human presence: `mcpgear approve {}`",
+                            ticket.ticket_id
+                        ),
+                        ticket_id: ticket.ticket_id,
+                        server: ticket.server,
+                        tool: ticket.tool,
+                        args_sha256: ticket.canonical_args_sha256,
+                        expires_at: ticket.expires_at.to_rfc3339(),
+                    };
+                }
+                Some(tid) => {
+                    if let Err(reason) = state.tickets.lock().await.verify_and_consume(
+                        tid,
+                        server_id,
+                        tool_name,
+                        &arguments,
+                        &policy_gen,
+                    ) {
+                        let scrubber = state.scrubber.read().await;
+                        append_audit_event(
+                            &state.cfg.paths.audit_log_path(),
+                            &scrubber,
+                            peer_pid,
+                            cwd,
+                            "mode_b",
+                            server_id,
+                            tool_name,
+                            "confirm_ticket_rejected",
+                            7,
+                            started.elapsed().as_millis(),
+                        );
+                        return DaemonResponse::Error {
+                            exit_code: 7,
+                            message: reason,
+                            hint: Some("Ask the human user to approve the ticket via `mcpgear approve <ticket_id>`.".into()),
+                        };
+                    }
+                }
+            }
+        }
+        ToolRiskTier::ReadOnly | ToolRiskTier::Write => {}
+    }
+
     // Resolve bound secrets
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
@@ -851,12 +1384,42 @@ async fn handle_mode_b_call(
                 scrubber.scrub_json(sc, channel);
             }
             let mut text_items = Vec::new();
+            let mut blobs = Vec::new();
+            let spill_dir = state.cfg.paths.spill_dir();
             for item in &mut res.content {
                 scrubber.scrub_json(item, channel);
-                if item.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(t) = item.get("text").and_then(Value::as_str)
-                {
-                    text_items.push(t.to_string());
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = item.get("text").and_then(Value::as_str) {
+                            text_items.push(t.to_string());
+                        }
+                    }
+                    Some("image" | "audio") => {
+                        if let Some(b64) = item.get("data").and_then(Value::as_str)
+                            && let Ok(raw_bytes) =
+                                base64::engine::general_purpose::STANDARD.decode(b64)
+                        {
+                            let mime = item
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("application/octet-stream");
+                            if let Ok(bref) = write_blob_spill_file(
+                                Some(&spill_dir),
+                                mime,
+                                &raw_bytes,
+                                DEFAULT_SPILL_TTL_SECS,
+                            ) {
+                                // Replace inline base64 payload with safe spill reference!
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.remove("data");
+                                    obj.insert("spill_path".into(), json!(bref.spill_path));
+                                    obj.insert("bytes".into(), json!(bref.bytes));
+                                }
+                                blobs.push(bref);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             let exit_code = if res.is_error { 1 } else { 0 };
@@ -876,6 +1439,8 @@ async fn handle_mode_b_call(
                 exit_code,
                 structured_content: res.structured_content,
                 text_items,
+                blobs,
+                raw_content: res.content,
                 stderr_hint: None,
             }
         }
@@ -988,6 +1553,452 @@ async fn build_minimal_schema_hint(
     )
 }
 
+async fn build_cached_snapshot(state: &DaemonState, srv: &ResolvedServer) -> CatalogSnapshot {
+    let approvals = state.approvals.lock().await;
+    let mut tools = BTreeMap::new();
+    if let Some(cached) = approvals.servers.get(&srv.id)
+        && cached.descriptor_sha256 == srv.descriptor_sha256
+    {
+        for t in &cached.tools {
+            tools.insert(
+                t.name.clone(),
+                LockedTool {
+                    name: t.name.clone(),
+                    title: t.title.clone(),
+                    description: t.description.clone(),
+                    input_schema: t.input_schema.clone(),
+                    output_schema: t.output_schema.clone(),
+                    annotations: t.annotations.clone(),
+                },
+            );
+        }
+    }
+    CatalogSnapshot {
+        schema_version: 1,
+        server_id: srv.id.clone(),
+        descriptor_sha256: srv.descriptor_sha256.clone(),
+        variant_hash: None,
+        server_instructions: None,
+        tools,
+        prompts: BTreeMap::new(),
+        resources: BTreeMap::new(),
+    }
+}
+
+async fn handle_list_resources(
+    state: &DaemonState,
+    peer_pid: Option<i32>,
+    cwd: Option<&str>,
+    server_id: &str,
+) -> DaemonResponse {
+    let started = Instant::now();
+    let resolved = match state.resolve_servers(cwd) {
+        Ok(r) => r,
+        Err(reason) => {
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: format!("policy resolution failed closed: {reason}"),
+                hint: None,
+            };
+        }
+    };
+    let Some(srv) = resolved.get(server_id) else {
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!("server '{server_id}' is not configured"),
+            hint: None,
+        };
+    };
+    if !srv.is_active() || !srv.supports_mode_b() {
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!("server '{server_id}' is not enabled for Mode B resources"),
+            hint: None,
+        };
+    }
+    let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let safe = state.scrub_and_cap_error(&err).await;
+            return DaemonResponse::Error {
+                exit_code: 4,
+                message: safe,
+                hint: None,
+            };
+        }
+    };
+    let res: Result<Vec<McpResource>, TransportError> = match &srv.transport {
+        TransportSpec::Stdio { command, args, .. } => {
+            match StdioSession::spawn_and_initialize(
+                command,
+                args,
+                &env_secrets,
+                state.cfg.startup_timeout,
+            )
+            .await
+            {
+                Ok(mut sess) => {
+                    let out = sess.list_resources(state.cfg.call_timeout).await;
+                    sess.shutdown().await;
+                    out
+                }
+                Err(e) => Err(e),
+            }
+        }
+        TransportSpec::Http { url, .. } => {
+            let mut http =
+                HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
+            match http.initialize(state.cfg.startup_timeout).await {
+                Ok(()) => http.list_resources(state.cfg.call_timeout).await,
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match res {
+        Ok(list) => {
+            let mut val = serde_json::to_value(&list).unwrap_or(json!([]));
+            let scrubber = state.scrubber.read().await;
+            scrubber.scrub_json(&mut val, RedactChannel::ToolResult);
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                "resources/list",
+                "ok",
+                0,
+                started.elapsed().as_millis(),
+            );
+            DaemonResponse::Resources { resources: val }
+        }
+        Err(e) => {
+            handle_transport_failure(state, peer_pid, cwd, server_id, "resources/list", &e, started)
+                .await
+        }
+    }
+}
+
+async fn handle_read_resource(
+    state: &DaemonState,
+    peer_pid: Option<i32>,
+    cwd: Option<&str>,
+    server_id: &str,
+    uri: &str,
+) -> DaemonResponse {
+    let started = Instant::now();
+    let resolved = match state.resolve_servers(cwd) {
+        Ok(r) => r,
+        Err(reason) => {
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: format!("policy resolution failed closed: {reason}"),
+                hint: None,
+            };
+        }
+    };
+    let Some(srv) = resolved.get(server_id) else {
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!("server '{server_id}' is not configured"),
+            hint: None,
+        };
+    };
+    if !srv.is_active() || !srv.supports_mode_b() {
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!("server '{server_id}' is not enabled for Mode B resource reads"),
+            hint: None,
+        };
+    }
+    let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let safe = state.scrub_and_cap_error(&err).await;
+            return DaemonResponse::Error {
+                exit_code: 4,
+                message: safe,
+                hint: None,
+            };
+        }
+    };
+    let res = match &srv.transport {
+        TransportSpec::Stdio { command, args, .. } => {
+            match StdioSession::spawn_and_initialize(
+                command,
+                args,
+                &env_secrets,
+                state.cfg.startup_timeout,
+            )
+            .await
+            {
+                Ok(mut sess) => {
+                    let out = sess.read_resource(uri, state.cfg.call_timeout).await;
+                    sess.shutdown().await;
+                    out
+                }
+                Err(e) => Err(e),
+            }
+        }
+        TransportSpec::Http { url, .. } => {
+            let mut http =
+                HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
+            match http.initialize(state.cfg.startup_timeout).await {
+                Ok(()) => http.read_resource(uri, state.cfg.call_timeout).await,
+                Err(e) => Err(e),
+            }
+        }
+    };
+    match res {
+        Ok(contents) => {
+            let scrubber = state.scrubber.read().await;
+            let spill_dir = state.cfg.paths.spill_dir();
+            let mut blobs: Vec<BlobSpillRef> = Vec::new();
+            let mut cleaned = Vec::new();
+            for item in contents {
+                if let Some(b64) = &item.blob
+                    && let Ok(raw_bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                {
+                    let mime = item
+                        .mime_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream");
+                    if let Ok(bref) = write_blob_spill_file(
+                        Some(&spill_dir),
+                        mime,
+                        &raw_bytes,
+                        DEFAULT_SPILL_TTL_SECS,
+                    ) {
+                        cleaned.push(json!({
+                            "uri": item.uri,
+                            "mimeType": item.mime_type,
+                            "spill_path": bref.spill_path,
+                            "bytes": bref.bytes,
+                        }));
+                        blobs.push(bref);
+                        continue;
+                    }
+                }
+                let mut val = serde_json::to_value(&item).unwrap_or(Value::Null);
+                scrubber.scrub_json(&mut val, RedactChannel::ToolResult);
+                cleaned.push(val);
+            }
+            append_audit_event(
+                &state.cfg.paths.audit_log_path(),
+                &scrubber,
+                peer_pid,
+                cwd,
+                "mode_b",
+                server_id,
+                "resources/read",
+                "ok",
+                0,
+                started.elapsed().as_millis(),
+            );
+            DaemonResponse::ResourceContents {
+                contents: Value::Array(cleaned),
+                blobs,
+            }
+        }
+        Err(e) => {
+            handle_transport_failure(state, peer_pid, cwd, server_id, "resources/read", &e, started)
+                .await
+        }
+    }
+}
+
+async fn handle_snapshot_catalog(
+    state: &DaemonState,
+    cwd: Option<&str>,
+    server_id: &str,
+) -> DaemonResponse {
+    let resolved = match state.resolve_servers(cwd) {
+        Ok(r) => r,
+        Err(reason) => {
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: format!("policy resolution failed closed: {reason}"),
+                hint: None,
+            };
+        }
+    };
+    let Some(srv) = resolved.get(server_id) else {
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!("server '{server_id}' is not configured"),
+            hint: None,
+        };
+    };
+    if !srv.is_active() {
+        return DaemonResponse::Error {
+            exit_code: 3,
+            message: format!("server '{server_id}' is blocked or disabled"),
+            hint: None,
+        };
+    }
+    let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let safe = state.scrub_and_cap_error(&err).await;
+            return DaemonResponse::Error {
+                exit_code: 4,
+                message: safe,
+                hint: None,
+            };
+        }
+    };
+
+    struct LiveCatalogDump {
+        instructions: Option<String>,
+        tools: Vec<McpTool>,
+        prompts: Vec<McpPrompt>,
+        resources: Vec<McpResource>,
+    }
+
+    let live: Result<LiveCatalogDump, TransportError> =
+        match &srv.transport {
+            TransportSpec::Stdio { command, args, .. } => {
+                match StdioSession::spawn_and_initialize(
+                    command,
+                    args,
+                    &env_secrets,
+                    state.cfg.startup_timeout,
+                )
+                .await
+                {
+                    Ok(mut sess) => {
+                        let instructions = sess.server_instructions().map(ToString::to_string);
+                        let tools = sess.list_tools(state.cfg.call_timeout).await;
+                        let prompts = sess.list_prompts(state.cfg.startup_timeout).await.unwrap_or_default();
+                        let resources = sess.list_resources(state.cfg.startup_timeout).await.unwrap_or_default();
+                        sess.shutdown().await;
+                        tools.map(|tools| LiveCatalogDump {
+                            instructions,
+                            tools,
+                            prompts,
+                            resources,
+                        })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            TransportSpec::Http { url, .. } => {
+                let mut http =
+                    HttpMcpSession::new(state.http_client.clone(), url.clone(), header_secrets);
+                match http.initialize(state.cfg.startup_timeout).await {
+                    Ok(()) => {
+                        let instructions = http.server_instructions().map(ToString::to_string);
+                        let tools = http.list_tools(state.cfg.call_timeout).await;
+                        let prompts = http.list_prompts(state.cfg.startup_timeout).await.unwrap_or_default();
+                        let resources = http.list_resources(state.cfg.startup_timeout).await.unwrap_or_default();
+                        tools.map(|tools| LiveCatalogDump {
+                            instructions,
+                            tools,
+                            prompts,
+                            resources,
+                        })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+
+    match live {
+        Ok(LiveCatalogDump {
+            instructions,
+            tools,
+            prompts,
+            resources,
+        }) => {
+            state.update_cached_catalog(srv, &tools).await;
+            let scrubber = state.scrubber.read().await;
+            let mut locked_tools = BTreeMap::new();
+            for t in tools {
+                if !is_safe_tool_name(&t.name) || t.name.starts_with("mcpgear_") {
+                    continue;
+                }
+                locked_tools.insert(
+                    t.name.clone(),
+                    LockedTool {
+                        name: t.name,
+                        title: t
+                            .title
+                            .as_deref()
+                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                        description: t
+                            .description
+                            .as_deref()
+                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                        input_schema: t.input_schema,
+                        output_schema: t.output_schema,
+                        annotations: t
+                            .annotations
+                            .as_ref()
+                            .and_then(|v| serde_json::from_value::<ToolAnnotations>(v.clone()).ok()),
+                    },
+                );
+            }
+            let mut locked_prompts = BTreeMap::new();
+            for p in prompts {
+                locked_prompts.insert(
+                    p.name.clone(),
+                    LockedPrompt {
+                        name: p.name,
+                        description: p
+                            .description
+                            .as_deref()
+                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                        arguments: p.arguments,
+                    },
+                );
+            }
+            let mut locked_resources = BTreeMap::new();
+            for r in resources {
+                locked_resources.insert(
+                    r.uri.clone(),
+                    LockedResource {
+                        uri: r.uri,
+                        name: r.name,
+                        description: r
+                            .description
+                            .as_deref()
+                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                        mime_type: r.mime_type,
+                    },
+                );
+            }
+            let snap = CatalogSnapshot {
+                schema_version: 1,
+                server_id: srv.id.clone(),
+                descriptor_sha256: srv.descriptor_sha256.clone(),
+                variant_hash: None,
+                server_instructions: instructions
+                    .as_deref()
+                    .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic)),
+                tools: locked_tools,
+                prompts: locked_prompts,
+                resources: locked_resources,
+            };
+            DaemonResponse::CatalogSnapshot {
+                snapshot: serde_json::to_value(&snap).unwrap_or(Value::Null),
+            }
+        }
+        Err(e) => {
+            let safe = state.scrub_and_cap_error(&e.to_string()).await;
+            DaemonResponse::Error {
+                exit_code: if matches!(e, TransportError::AuthRejected { .. }) {
+                    4
+                } else {
+                    6
+                },
+                message: format!("failed to snapshot catalog for '{server_id}': {safe}"),
+                hint: None,
+            }
+        }
+    }
+}
+
 enum NativeUpstream {
     Stdio(Box<StdioSession>),
     Http(HttpMcpSession),
@@ -1001,10 +2012,10 @@ async fn connect_native_upstream(
     let resolved = state.resolve_servers(None).unwrap_or_default();
     let srv = resolved.get(server_id).cloned();
 
-    // CRITICAL: Only `ExposeMode::Native` servers may attach via `mcpgear proxy`!
+    // CRITICAL: Only `ExposeMode::Native | Both` servers may attach via `mcpgear proxy`!
     // Folder-only servers MUST be blocked so agents cannot bypass Mode B allowlists.
     let upstream = match &srv {
-        Some(s) if s.is_active() && s.expose == ExposeMode::Native => {
+        Some(s) if s.is_active() && s.supports_native() => {
             match state.resolve_server_secrets(s).await {
                 Ok((env_secrets, header_secrets)) => match &s.transport {
                     TransportSpec::Stdio { command, args, .. } => {
@@ -1136,7 +2147,7 @@ async fn handle_native_proxy_stream(
                     .and_then(|m| m.get(server_id).cloned());
                 let native_permitted = current_srv
                     .as_ref()
-                    .is_some_and(|s| s.is_active() && s.expose == ExposeMode::Native);
+                    .is_some_and(|s| s.is_active() && s.supports_native());
 
                 if !native_permitted {
                     JsonRpcResponse::ok(
@@ -1180,6 +2191,7 @@ async fn handle_native_proxy_stream(
                                             title: ct.title.clone(),
                                             description: ct.description.clone(),
                                             input_schema: ct.input_schema.clone(),
+                                            output_schema: ct.output_schema.clone(),
                                             annotations: None,
                                         })
                                         .collect()
@@ -1523,6 +2535,7 @@ servers:
     expose: folder
     tools:
       allow: ["echo_secret"]
+      confirm: ["dangerous_op"]
 
   broken-srv:
     description: "Broken native MCP server"
@@ -1546,6 +2559,7 @@ servers:
             machine_toml: machine_toml_path,
         };
         let sock = paths.data_socket();
+        let ctrl_sock = paths.control_socket();
         let mut dcfg = DaemonConfig::from_paths(paths);
         dcfg.enforce_root_ownership = false;
 
@@ -1555,11 +2569,17 @@ servers:
         });
 
         for _ in 0..40 {
-            if sock.exists() {
+            if sock.exists() && ctrl_sock.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+
+        // 0. control.sock AuthStatus works over 0600 + peer UID
+        let auth_st = crate::ipc::send_control_request(&ctrl_sock, &ControlRequest::AuthStatus)
+            .await
+            .unwrap();
+        assert!(matches!(auth_st, DaemonResponse::ControlOk { .. }));
 
         // 1. Mode B allowlisted tool call: secret MUST be scrubbed!
         let call_ok = send_daemon_request(
@@ -1569,6 +2589,7 @@ servers:
                 tool: "echo_secret".into(),
                 arguments: json!({"msg": "hi"}),
                 cwd: None,
+                ticket: None,
             },
         )
         .await
@@ -1588,6 +2609,53 @@ servers:
             }
             other => panic!("unexpected response: {other:?}"),
         }
+
+        // 1b. Confirm-tier tool on interactive personal host returns ConfirmRequired (exit 7) with ticket!
+        let confirm_resp = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "mock-srv".into(),
+                tool: "dangerous_op".into(),
+                arguments: json!({"target": "all"}),
+                cwd: None,
+                ticket: None,
+            },
+        )
+        .await
+        .unwrap();
+        let issued_ticket = match confirm_resp {
+            DaemonResponse::ConfirmRequired { ticket_id, .. } => ticket_id,
+            other => panic!("expected ConfirmRequired, got {other:?}"),
+        };
+        // Passing an unapproved ticket MUST fail with exit 7!
+        let unapproved_resp = send_daemon_request(
+            &sock,
+            &DaemonRequest::CallTool {
+                server: "mock-srv".into(),
+                tool: "dangerous_op".into(),
+                arguments: json!({"target": "all"}),
+                cwd: None,
+                ticket: Some(issued_ticket),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            unapproved_resp,
+            DaemonResponse::Error { exit_code: 7, .. }
+        ));
+
+        // 1c. SnapshotCatalog returns structured snapshot for diff / lock --approve
+        let snap_resp = send_daemon_request(
+            &sock,
+            &DaemonRequest::SnapshotCatalog {
+                server: "mock-srv".into(),
+                cwd: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(snap_resp, DaemonResponse::CatalogSnapshot { .. }));
 
         // 2. Security regression: ProxyAttach MUST NOT bypass Mode B allowlist on folder-only `mock-srv`!
         {
@@ -1622,6 +2690,7 @@ servers:
                 tool: "echo_secret".into(),
                 arguments: json!({"msg": "hi"}),
                 cwd: Some(bad_ws.display().to_string()),
+                ticket: None,
             },
         )
         .await
@@ -1644,6 +2713,7 @@ servers:
                 tool: "echo_secret".into(),
                 arguments: json!({"msg": "hi"}),
                 cwd: None,
+                ticket: None,
             },
         )
         .await

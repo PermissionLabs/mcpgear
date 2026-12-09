@@ -10,6 +10,7 @@
 
 pub mod approvals;
 pub mod config;
+pub mod locks;
 pub mod merge;
 pub mod policy;
 pub mod redact;

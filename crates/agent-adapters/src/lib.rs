@@ -4,6 +4,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod hooks;
 pub mod skills;
 
 use mcpgear_core::config::{AgentKind, MachineConfig};

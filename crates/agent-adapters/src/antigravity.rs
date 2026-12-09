@@ -3,7 +3,7 @@
 
 use crate::claude::sync_json_mcp_servers;
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
-use mcpgear_core::config::{AgentKind, ExposeMode, MachineConfig};
+use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::ManagedState;
 use mcpgear_core::policy::ResolvedServer;
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ impl AgentAdapter for AntigravityAdapter {
         let mut ours = BTreeMap::new();
         for (id, srv) in servers {
             if srv.is_active()
-                && srv.expose == ExposeMode::Native
+                && srv.supports_native()
                 && srv.providers.contains(&AgentKind::Antigravity)
             {
                 ours.insert(id.clone(), Self::render_native_entry(mcpgear_bin, id));
@@ -130,7 +130,9 @@ mod tests {
                 proxy: ProxyMode::Uds,
                 providers: [AgentKind::Antigravity].into_iter().collect(),
                 allow_tools: BTreeSet::new(),
+                confirm_tools: BTreeSet::new(),
                 deny_tools: BTreeSet::new(),
+                catalog_integrity: CatalogIntegrityMode::Warn,
                 idle_timeout_secs: 300,
                 status: ServerPolicyStatus::Allowed,
                 descriptor_sha256: "abc".into(),

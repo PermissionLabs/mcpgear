@@ -1,7 +1,7 @@
 //! Claude Code adapter (`~/.claude.json`, `.mcp.json` shadow detection, `~/.claude/skills`).
 
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
-use mcpgear_core::config::{AgentKind, ExposeMode, MachineConfig};
+use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::{
     ManagedState, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink, sha256_bytes,
     three_way_merge_map,
@@ -88,7 +88,7 @@ impl AgentAdapter for ClaudeAdapter {
         let mut ours = BTreeMap::new();
         for (id, srv) in servers {
             if srv.is_active()
-                && srv.expose == ExposeMode::Native
+                && srv.supports_native()
                 && srv.providers.contains(&AgentKind::Claude)
             {
                 ours.insert(id.clone(), Self::render_native_entry(mcpgear_bin, id));
@@ -251,7 +251,9 @@ mod tests {
                 proxy: ProxyMode::Uds,
                 providers: [AgentKind::Claude].into_iter().collect(),
                 allow_tools: BTreeSet::new(),
+                confirm_tools: BTreeSet::new(),
                 deny_tools: BTreeSet::new(),
+                catalog_integrity: CatalogIntegrityMode::Warn,
                 idle_timeout_secs: 300,
                 status: ServerPolicyStatus::Allowed,
                 descriptor_sha256: "abc".into(),

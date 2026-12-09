@@ -31,6 +31,7 @@ pub enum ExposeMode {
     #[default]
     Native,
     Folder,
+    Both,
 }
 
 
@@ -275,6 +276,8 @@ pub struct ServerSpec {
     #[serde(default)]
     pub tools: ToolPolicySpec,
     #[serde(default)]
+    pub catalog_integrity: Option<CatalogIntegrityMode>,
+    #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
 }
 
@@ -308,6 +311,12 @@ pub enum AuthSpec {
     Oauth2 {
         #[serde(default)]
         scopes: Vec<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        cimd_url: Option<String>,
+        #[serde(default)]
+        quirk_profile: Option<String>,
     },
 }
 
@@ -323,9 +332,12 @@ pub struct ProviderFilter {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPolicySpec {
-    /// v0.1 Mode B is allowlist-only: only listed tools may be invoked via `mcpgear call`.
+    /// Mode B allowlist: explicitly allowed tools for `mcpgear call`.
     #[serde(default)]
     pub allow: BTreeSet<String>,
+    /// v0.2 confirm-tier tools requiring single-use OS human-presence approval (exit 7).
+    #[serde(default)]
+    pub confirm: BTreeSet<String>,
     #[serde(default)]
     pub deny: BTreeSet<String>,
 }
@@ -354,6 +366,8 @@ pub struct MachineGitOverlay {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalOverride {
+    #[serde(default)]
+    pub active_profiles: Option<BTreeSet<String>>,
     #[serde(default)]
     pub disabled: BTreeSet<String>,
     #[serde(default)]
@@ -440,8 +454,16 @@ impl McpgearPaths {
         self.run_dir.join("data.sock")
     }
 
+    pub fn control_socket(&self) -> PathBuf {
+        self.run_dir.join("control.sock")
+    }
+
     pub fn catalog_path(&self) -> PathBuf {
         self.config_dir.join("mcpgear.yaml")
+    }
+
+    pub fn locks_dir(&self) -> PathBuf {
+        self.config_dir.join("locks")
     }
 
     pub fn local_override_path(&self) -> PathBuf {
@@ -454,6 +476,18 @@ impl McpgearPaths {
 
     pub fn approvals_path(&self) -> PathBuf {
         self.state_dir.join("approvals.json")
+    }
+
+    pub fn oauth_tokens_path(&self) -> PathBuf {
+        self.state_dir.join("oauth-tokens.json")
+    }
+
+    pub fn trusted_repos_path(&self) -> PathBuf {
+        self.state_dir.join("trusted-repos.json")
+    }
+
+    pub fn spill_dir(&self) -> PathBuf {
+        self.state_dir.join("spill")
     }
 
     pub fn audit_log_path(&self) -> PathBuf {

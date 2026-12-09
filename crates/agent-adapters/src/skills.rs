@@ -6,7 +6,7 @@
 //! - Foreign-host skill detection for `mcpgear doctor`.
 
 use mcpgear_core::approvals::ApprovalsStore;
-use mcpgear_core::config::{AgentKind, ExposeMode, MachineConfig};
+use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::atomic_write_preserving_symlink;
 use mcpgear_core::policy::{ResolvedServer, is_safe_tool_name};
 use serde_json::json;
@@ -121,7 +121,7 @@ pub fn materialize_mode_b(
     // 1. Materialize `~/.mcpgear/servers/<id>/{TOOLS.md, manifest.json, schema/*.json}`
     let servers_root = materialized_dir.join("servers");
     for (id, srv) in servers {
-        if !srv.is_active() || srv.expose != ExposeMode::Folder {
+        if !srv.is_active() || !srv.supports_mode_b() {
             continue;
         }
         let srv_dir = servers_root.join(id);
@@ -158,7 +158,7 @@ pub fn materialize_mode_b(
         let mut active_skill_names = std::collections::BTreeSet::new();
         for (id, srv) in servers {
             if !srv.is_active()
-                || srv.expose != ExposeMode::Folder
+                || !srv.supports_mode_b()
                 || !srv.providers.contains(agent)
             {
                 continue;
@@ -267,7 +267,9 @@ mod tests {
             proxy: ProxyMode::Uds,
             providers: [AgentKind::Claude, AgentKind::Codex].into_iter().collect(),
             allow_tools: ["list_issues".into()].into_iter().collect(),
+            confirm_tools: Default::default(),
             deny_tools: Default::default(),
+            catalog_integrity: CatalogIntegrityMode::Warn,
             idle_timeout_secs: 300,
             status: ServerPolicyStatus::Allowed,
             descriptor_sha256: "abcdef0123456789".into(),
