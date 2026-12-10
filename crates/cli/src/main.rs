@@ -42,7 +42,7 @@ use mcpgear_daemon::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -854,22 +854,41 @@ async fn verify_human_presence(
     gate.verify(prompt).await
 }
 
-fn print_merge_conflict(agent: AgentKind, c: &MergeConflict, is_rollback: bool) {
+fn format_agent_target_label(
+    counts: &mut BTreeMap<&'static str, usize>,
+    agent: AgentKind,
+) -> String {
+    let n = counts.entry(agent.as_str()).or_insert(0);
+    *n += 1;
+    if *n == 1 {
+        format!("{agent:?}")
+    } else {
+        format!("{agent:?} (extra #{})", *n - 1)
+    }
+}
+
+fn print_merge_conflict(
+    target_label: &str,
+    agent: AgentKind,
+    c: &MergeConflict,
+    is_rollback: bool,
+) {
     let agent_flag = agent.as_str();
+    let _ = std::io::stdout().flush();
     match c {
         MergeConflict::UnmanagedCollision { id } => {
             eprintln!(
-                "  CONFLICT [{agent:?}] unmanaged entry '{id}' already exists — run `mcpgear adopt {id} --agent {agent_flag}` (or `--agent all`) then `mcpgear sync --dry-run --force {id}`"
+                "  CONFLICT [{target_label}] unmanaged entry '{id}' already exists — run `mcpgear adopt {id} --agent {agent_flag}` (or `--agent all`) then `mcpgear sync --dry-run --force {id}`"
             );
         }
         MergeConflict::ThreeWayConflict { id } => {
             if is_rollback {
                 eprintln!(
-                    "  CONFLICT [{agent:?}] managed entry '{id}' was modified externally since last sync; inspect or remove it manually in the provider config"
+                    "  CONFLICT [{target_label}] managed entry '{id}' was modified externally since last sync; inspect or remove it manually in the provider config"
                 );
             } else {
                 eprintln!(
-                    "  CONFLICT [{agent:?}] three-way config drift on '{id}' — run `mcpgear sync --dry-run --force {id}` to preview overwrite"
+                    "  CONFLICT [{target_label}] three-way config drift on '{id}' — run `mcpgear sync --dry-run --force {id}` to preview overwrite"
                 );
             }
         }
@@ -1436,10 +1455,11 @@ async fn cmd_sync(
             }))?
         );
     } else {
+        let mut label_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
         for rep in &reports {
+            let target_label = format_agent_target_label(&mut label_counts, rep.agent);
             println!(
-                "[{:?}] {} (wrote={}, changes={}, conflicts={})",
-                rep.agent,
+                "[{target_label}] {} (wrote={}, changes={}, conflicts={})",
                 rep.target_path.display(),
                 rep.wrote,
                 rep.changes.len(),
@@ -1460,7 +1480,7 @@ async fn cmd_sync(
                 }
             }
             for c in &rep.conflicts {
-                print_merge_conflict(rep.agent, c, false);
+                print_merge_conflict(&target_label, rep.agent, c, false);
             }
         }
         println!(
@@ -3070,6 +3090,7 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
     let adapters = default_adapters();
     let mut has_conflicts = false;
 
+    let mut rollback_label_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for adapter in &adapters {
         let enabled = adapter.is_enabled(&machine);
         // Inspect configured_paths even when disabled so previously managed entries are still rolled back!
@@ -3090,16 +3111,16 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
                 if !dry_run && rep.wrote {
                     state.save(&paths.managed_state_path())?;
                 }
+                let target_label = format_agent_target_label(&mut rollback_label_counts, rep.agent);
                 println!(
-                    "Rollback [{:?}] {} (wrote={}, changes={}, conflicts={})",
-                    rep.agent,
+                    "Rollback [{target_label}] {} (wrote={}, changes={}, conflicts={})",
                     rep.target_path.display(),
                     rep.wrote,
                     rep.changes.len(),
                     rep.conflicts.len()
                 );
                 for c in &rep.conflicts {
-                    print_merge_conflict(rep.agent, c, true);
+                    print_merge_conflict(&target_label, rep.agent, c, true);
                 }
             }
         }
@@ -3515,12 +3536,21 @@ async fn cmd_add(
                     ));
                 }
             }
+            let mut added_oidc_extras: Vec<&'static str> = Vec::new();
             if as_supported.iter().any(|s| s == "openid") && as_supported.iter().any(|s| s == "email") {
                 for extra in ["openid", "email"] {
                     if !out.iter().any(|s| s == extra) {
                         out.push(extra.to_string());
+                        added_oidc_extras.push(extra);
                     }
                 }
+            }
+            if !added_oidc_extras.is_empty() && !out.is_empty() {
+                scope_notice = Some(format!(
+                    "Auto-selected OAuth scopes '{}' (+ {} for OIDC identity; override with --oauth-scope)",
+                    out.join(","),
+                    added_oidc_extras.join(", ")
+                ));
             }
             (out, scope_notice)
         };

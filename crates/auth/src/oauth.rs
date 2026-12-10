@@ -1886,9 +1886,7 @@ fn open_browser_url(url: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        if std::env::var_os("SSH_CONNECTION").is_some()
-            && std::env::var_os("TERM_PROGRAM").is_none()
-        {
+        if crate::human_presence::is_ssh_non_gui_session() {
             return false;
         }
         std::process::Command::new("/usr/bin/open")
@@ -1920,7 +1918,28 @@ async fn await_callback_or_stdin(
     listener: TcpListener,
     tx: &OAuthTransaction,
 ) -> Result<String, OAuthError> {
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    // Read stdin paste-backs on a detached OS thread rather than `tokio::io::stdin()`
+    // so `Runtime::drop` never stalls waiting for fd 0 EOF once the browser callback succeeds.
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<String>(4);
+    let _ = std::thread::Builder::new()
+        .name("mcpgear-oauth-stdin".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            let mut reader = stdin.lock();
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if stdin_tx.blocking_send(buf.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
     let mut stdin_open = true;
     let timeout = tokio::time::sleep(std::time::Duration::from_secs(TRANSACTION_TTL_SECS as u64));
     tokio::pin!(timeout);
@@ -1980,13 +1999,13 @@ async fn await_callback_or_stdin(
                     }
                 }
             }
-            line_res = stdin_lines.next_line(), if stdin_open => {
-                match line_res {
-                    Ok(Some(line)) if !line.trim().is_empty() => {
+            line_opt = stdin_rx.recv(), if stdin_open => {
+                match line_opt {
+                    Some(line) if !line.trim().is_empty() => {
                         return tx.extract_and_verify_code(&line);
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
+                    Some(_) => {}
+                    None => {
                         // Disable stdin branch on EOF to avoid busy looping!
                         stdin_open = false;
                     }
@@ -2324,5 +2343,45 @@ mod tests {
         relogin.account_label = None;
         let saved2 = mgr.commit_record(relogin, Some(1)).await.unwrap();
         assert_eq!(saved2.account_label.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn await_callback_exits_promptly_without_blocking_tokio_shutdown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let code = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+            let tx = OAuthTransaction::new(
+                "https://auth.example.com".into(),
+                "cid".into(),
+                "https://mcp.example.com/mcp".into(),
+                redirect_uri,
+                "daemon-1".into(),
+            )
+            .unwrap();
+            let state = tx.state.clone();
+            tokio::spawn(async move {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                let req = format!(
+                    "GET /callback?code=authcode-1&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+            });
+            await_callback_or_stdin(listener, &tx).await.unwrap()
+        });
+        assert_eq!(code, "authcode-1");
+
+        let drop_start = std::time::Instant::now();
+        drop(rt);
+        assert!(
+            drop_start.elapsed() < std::time::Duration::from_secs(2),
+            "Tokio runtime shutdown stalled waiting on stdin"
+        );
     }
 }

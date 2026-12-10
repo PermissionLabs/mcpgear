@@ -176,9 +176,24 @@ fn read_c_err_buf(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..nul_pos]).trim().to_string()
 }
 
+fn is_real_ssh_connection_value(val: &str) -> bool {
+    let parts: Vec<&str> = val.split_whitespace().collect();
+    !(parts.len() == 4
+        && matches!(parts[0], "127.0.0.1" | "::1")
+        && matches!(parts[2], "127.0.0.1" | "::1")
+        && parts[1] == "0"
+        && parts[3] == "0")
+}
+
 #[cfg(target_os = "macos")]
-fn is_ssh_non_gui_session() -> bool {
-    std::env::var_os("SSH_CONNECTION").is_some() && std::env::var_os("TERM_PROGRAM").is_none()
+pub(crate) fn is_ssh_non_gui_session() -> bool {
+    if std::env::var_os("TERM_PROGRAM").is_some() {
+        return false;
+    }
+    match std::env::var_os("SSH_CONNECTION") {
+        Some(raw) => is_real_ssh_connection_value(&raw.to_string_lossy()),
+        None => false,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -381,5 +396,16 @@ mod tests {
             }
             GateAvailability::HeadlessDisabled => panic!("unexpected HeadlessDisabled"),
         }
+    }
+
+    #[test]
+    fn ssh_connection_helper_filters_synthetic_harness_only() {
+        assert!(!is_real_ssh_connection_value("127.0.0.1 0 127.0.0.1 0"));
+        assert!(!is_real_ssh_connection_value(" ::1 0 ::1 0 "));
+        assert!(is_real_ssh_connection_value("100.68.181.76 54321 100.64.238.58 22"));
+        assert!(is_real_ssh_connection_value("127.0.0.1 54321 127.0.0.1 22"));
+        assert!(is_real_ssh_connection_value("127.0.0.1 0 10.0.0.1 22"));
+        assert!(is_real_ssh_connection_value(""));
+        assert!(is_real_ssh_connection_value("malformed"));
     }
 }
