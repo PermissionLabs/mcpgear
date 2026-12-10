@@ -17,8 +17,8 @@ use mcpgear_auth::{
     GateAvailability, HumanPresenceGate, OAuthError, OAuthFamilyManager, OAuthQuirkRegistry,
     PresenceOutcome, PresencePrompt, build_oauth_http_client,
     collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
-    is_valid_oauth_scope_token, probe_oauth_discovery, run_oauth_login, sanitize_account_label,
-    sanitize_remote_display,
+    execute_oauth_login_record, is_valid_oauth_scope_token, probe_oauth_discovery,
+    run_oauth_login, sanitize_account_label, sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -2585,34 +2585,10 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
         AuthAction::Status { json: as_json } => {
             let records = oauth_mgr.list_records().await?;
             let items: Vec<Value> = records
-                .into_iter()
+                .iter()
                 .map(|r| {
-                    let matched_servers: Vec<String> = machine
-                        .bindings
-                        .iter()
-                        .filter_map(|(srv_id, b)| {
-                            let b_iss = b.issuer.as_deref()?;
-                            let b_id = b.expected_identity.as_ref()?;
-                            let b_digest = compute_identity_digest(b_id).ok()?;
-                            let url_fb = catalog.servers.get(srv_id).and_then(|spec| match &spec.transport {
-                                TransportSpec::Http { url, .. } => Some(url.as_str()),
-                                _ => None,
-                            });
-                            let b_res = b
-                                .resource
-                                .as_deref()
-                                .or(url_fb)
-                                .or(b.canonical_origin.as_deref())?;
-                            if b_iss.trim_end_matches('/') == r.issuer.trim_end_matches('/')
-                                && b_res.trim_end_matches('/') == r.resource.trim_end_matches('/')
-                                && b_digest == r.identity_digest
-                            {
-                                Some(srv_id.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
+                    let matched_servers =
+                        matched_servers_for_oauth_record(r, &records, &machine, &catalog);
                     json!({
                         "servers": matched_servers,
                         "family_id": &r.family_id[..12.min(r.family_id.len())],
@@ -3524,6 +3500,65 @@ fn validate_cli_oauth_client_flags(
     })
 }
 
+fn matched_servers_for_oauth_record(
+    record: &mcpgear_auth::OAuthFamilyRecord,
+    all_records: &[mcpgear_auth::OAuthFamilyRecord],
+    machine: &MachineConfig,
+    catalog: &CatalogConfig,
+) -> Vec<String> {
+    machine
+        .bindings
+        .iter()
+        .filter_map(|(srv_id, b)| {
+            let spec = catalog.servers.get(srv_id)?;
+            let AuthSpec::Oauth2 {
+                client_id,
+                cimd_url,
+                ..
+            } = &spec.auth
+            else {
+                return None;
+            };
+            if client_id.is_some() && cimd_url.is_some() {
+                return None;
+            }
+            let b_iss = b.issuer.as_deref()?;
+            let b_id = b.expected_identity.as_ref()?;
+            let b_digest = compute_identity_digest(b_id).ok()?;
+            let url_fb = match &spec.transport {
+                TransportSpec::Http { url, .. } => Some(url.as_str()),
+                TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
+            };
+            let b_res = b
+                .resource
+                .as_deref()
+                .or(url_fb)
+                .or(b.canonical_origin.as_deref())?;
+            if let Some(raw_cid) = client_id.as_deref() {
+                let cid = validate_oauth_client_id(raw_cid).ok()?;
+                (compute_family_id(b_iss, b_res, &cid, Some(b_id)) == record.family_id)
+                    .then(|| srv_id.clone())
+            } else if let Some(raw_cimd) = cimd_url.as_deref() {
+                let cimd = validate_cimd_url(raw_cimd).ok()?;
+                (compute_family_id(b_iss, b_res, &cimd, Some(b_id)) == record.family_id)
+                    .then(|| srv_id.clone())
+            } else {
+                let excluded = collect_other_pinned_oauth_families(srv_id, machine, catalog);
+                let mut eligible = all_records.iter().filter(|c| {
+                    !excluded.contains(&c.family_id)
+                        && c.issuer.trim_end_matches('/') == b_iss.trim_end_matches('/')
+                        && c.resource.trim_end_matches('/') == b_res.trim_end_matches('/')
+                        && c.identity_digest == b_digest
+                });
+                match (eligible.next(), eligible.next()) {
+                    (Some(only), None) if only.family_id == record.family_id => Some(srv_id.clone()),
+                    _ => None,
+                }
+            }
+        })
+        .collect()
+}
+
 async fn revoke_server_oauth_tokens(
     oauth_mgr: &OAuthFamilyManager,
     server: &str,
@@ -3580,13 +3615,15 @@ async fn revoke_server_oauth_tokens(
     }
 
     let excluded = collect_other_pinned_oauth_families(server, machine, catalog);
-    match oauth_mgr
-        .find_unique_family_excluding(issuer, resource, &identity_digest, &excluded)
-        .await?
-    {
-        Some(fid) => Ok(oauth_mgr.revoke_and_delete(&fid).await?),
-        None => Ok(false),
-    }
+    Ok(oauth_mgr
+        .revoke_unique_family_excluding(issuer, resource, &identity_digest, &excluded)
+        .await?)
+}
+
+struct FinalizedAddOutcome {
+    added: Vec<ImportedServerPlan>,
+    wrote: bool,
+    token_commit: std::result::Result<mcpgear_auth::OAuthFamilyRecord, OAuthError>,
 }
 
 async fn finalize_add_after_oauth_login(
@@ -3594,38 +3631,34 @@ async fn finalize_add_after_oauth_login(
     machine_toml_path: &Path,
     catalog_yaml_path: &Path,
     oauth_mgr: &OAuthFamilyManager,
-    rec: &mcpgear_auth::OAuthFamilyRecord,
-) -> Result<(Vec<ImportedServerPlan>, Vec<ImportedServerPlan>, bool)> {
+    record: mcpgear_auth::OAuthFamilyRecord,
+) -> Result<FinalizedAddOutcome> {
     match apply_import_plans(plans, machine_toml_path, catalog_yaml_path, false) {
-        Ok((added, skipped, true)) => Ok((added, skipped, true)),
+        Ok((added, _skipped, true)) => {
+            let token_commit = oauth_mgr.commit_record(record.clone(), None).await;
+            if token_commit.is_err() {
+                oauth_mgr.best_effort_revoke_record(&record).await;
+            }
+            Ok(FinalizedAddOutcome {
+                added,
+                wrote: true,
+                token_commit,
+            })
+        }
         Ok((_, skipped, false)) => {
-            let cleaned_token = if rec.generation == 1 {
-                oauth_mgr
-                    .revoke_and_delete_if_matches(rec)
-                    .await
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            oauth_mgr.best_effort_revoke_record(&record).await;
             let reason = skipped
                 .first()
                 .and_then(|p| p.skipped_reason.as_deref())
                 .unwrap_or("server already exists concurrently");
             bail!(
-                "could not finalize server addition after OAuth login ({reason}; fresh_token_cleaned={cleaned_token})"
+                "could not finalize server addition after OAuth login ({reason}; oauth_store_modified=false)"
             );
         }
         Err(write_err) => {
-            let cleaned_token = if rec.generation == 1 {
-                oauth_mgr
-                    .revoke_and_delete_if_matches(rec)
-                    .await
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            oauth_mgr.best_effort_revoke_record(&record).await;
             bail!(
-                "OAuth login succeeded, but writing mcpgear.yaml/machine.toml failed ({write_err}; fresh_token_cleaned={cleaned_token})"
+                "OAuth login succeeded, but writing mcpgear.yaml/machine.toml failed ({write_err}; oauth_store_modified=false)"
             );
         }
     }
@@ -4054,7 +4087,7 @@ async fn cmd_add(
     let mut login_completed = false;
     let mut login_subject: Option<String> = None;
     let is_oauth = matches!(plan.auth, Some(AuthSpec::Oauth2 { .. }));
-    let (added, _skipped, wrote) = if !dry_run && is_oauth && !no_login && !machine.headless {
+    let (added, wrote) = if !dry_run && is_oauth && !no_login && !machine.headless {
         let binding = plan.binding.as_ref().expect("checked");
         let resource_url = match plan.transport.as_ref() {
             Some(TransportSpec::Http { url, .. }) => url.as_str(),
@@ -4079,7 +4112,7 @@ async fn cmd_add(
         let quirk = quirks
             .resolve(quirk_profile, server, binding.issuer.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let rec = run_oauth_login(
+        let uncommitted_rec = execute_oauth_login_record(
             &oauth_mgr,
             binding,
             resource_url,
@@ -4097,18 +4130,31 @@ async fn cmd_add(
                 "OAuth login failed for '{server}' ({e}); mcpgear.yaml and machine.toml were not modified (pass --no-login to add without immediate login)"
             )
         })?;
-        login_completed = true;
-        login_subject = rec.verified_subject.clone();
-        finalize_add_after_oauth_login(
+        let finalized = finalize_add_after_oauth_login(
             &plans,
             &paths.machine_toml,
             &paths.catalog_path(),
             &oauth_mgr,
-            &rec,
+            uncommitted_rec,
         )
-        .await?
+        .await?;
+        match finalized.token_commit {
+            Ok(committed) => {
+                login_completed = true;
+                login_subject = committed.verified_subject.clone();
+                (finalized.added, finalized.wrote)
+            }
+            Err(commit_err) => {
+                if finalized.wrote {
+                    let _ = stop_daemon_if_running(paths).await;
+                }
+                bail!(
+                    "server '{server}' was added, but persisting OAuth token failed ({commit_err}); retry with `mcpgear auth login {server}`"
+                );
+            }
+        }
     } else {
-        let (added, skipped, wrote) = apply_import_plans(
+        let (added, _skipped, wrote) = apply_import_plans(
             &plans,
             &paths.machine_toml,
             &paths.catalog_path(),
@@ -4120,7 +4166,7 @@ async fn cmd_add(
                 "Headless host detected: run `mcpgear auth login {server} --headless` to complete OAuth login."
             );
         }
-        (added, skipped, wrote)
+        (added, wrote)
     };
 
     if wrote {
@@ -4640,20 +4686,23 @@ mod tests {
             "updated_at": "2026-12-10T00:00:00Z"
         }))
         .unwrap();
-        let rec = oauth_mgr.commit_record(rec, None).await.unwrap();
-        assert_eq!(rec.generation, 1);
 
-        let res = finalize_add_after_oauth_login(
+        let err = finalize_add_after_oauth_login(
             &[plan],
             &machine_toml_path,
             &catalog_yaml_path,
             &oauth_mgr,
-            &rec,
+            rec,
         )
-        .await;
-        assert!(res.is_err());
+        .await
+        .err()
+        .expect("concurrent entry must block finalize_add_after_oauth_login");
+        assert!(
+            err.to_string().contains("oauth_store_modified=false"),
+            "expected oauth_store_modified=false, got: {err}"
+        );
 
-        // Concurrent entry MUST remain intact, and the fresh generation==1 token MUST be removed!
+        // Concurrent entry MUST remain intact, and the token store MUST remain untouched (empty)!
         let after_cat: CatalogConfig = load_yaml(&catalog_yaml_path).unwrap();
         assert!(matches!(
             &after_cat.servers["expo"].transport,
@@ -4711,16 +4760,36 @@ mod tests {
         .unwrap();
 
         let plan_b = plan_a.clone();
-        let (_, _, wrote_b) = apply_import_plans(
+        let oauth_mgr = OAuthFamilyManager::new(oauth_store_path).unwrap();
+        let rec_b: mcpgear_auth::OAuthFamilyRecord = serde_json::from_value(json!({
+            "family_id": "fam-expo-shared",
+            "generation": 0,
+            "issuer": "https://mcp.expo.dev",
+            "resource": "https://mcp.expo.dev/mcp",
+            "canonical_origin": "https://mcp.expo.dev",
+            "identity_digest": "id-expo",
+            "client_id": "https://mcpgear.dev/oauth/client.json",
+            "token_endpoint": "https://mcp.expo.dev/oauth/token",
+            "access_token": "winner-access-tok",
+            "scopes": ["mcp:access"],
+            "verified_subject": "winner@permissionlabs.dev",
+            "updated_at": "2026-12-10T00:00:00Z"
+        }))
+        .unwrap();
+        let winner_finalized = finalize_add_after_oauth_login(
             &[plan_b],
             &machine_toml_path,
             &catalog_yaml_path,
-            false,
+            &oauth_mgr,
+            rec_b,
         )
+        .await
         .unwrap();
-        assert!(wrote_b);
+        assert!(winner_finalized.wrote);
+        let committed_winner = winner_finalized.token_commit.unwrap();
+        assert_eq!(committed_winner.generation, 1);
 
-        let oauth_mgr = OAuthFamilyManager::new(oauth_store_path).unwrap();
+        // Now losing add A finishes browser login later with its own uncommitted record on the same family_id.
         let rec_a: mcpgear_auth::OAuthFamilyRecord = serde_json::from_value(json!({
             "family_id": "fam-expo-shared",
             "generation": 0,
@@ -4732,40 +4801,37 @@ mod tests {
             "token_endpoint": "https://mcp.expo.dev/oauth/token",
             "access_token": "loser-access-tok",
             "scopes": ["mcp:access"],
-            "verified_subject": "opaque:expo",
-            "updated_at": "2026-12-10T00:00:00Z"
+            "verified_subject": "loser@permissionlabs.dev",
+            "updated_at": "2026-12-10T00:01:00Z"
         }))
         .unwrap();
-        let rec_a = oauth_mgr.commit_record(rec_a, None).await.unwrap();
-        assert_eq!(rec_a.generation, 1);
-
-        // Concurrent winner B commits generation 2 on the exact same family_id.
-        let mut rec_b = rec_a.clone();
-        rec_b.access_token = "winner-access-tok".into();
-        let rec_b = oauth_mgr.commit_record(rec_b, Some(1)).await.unwrap();
-        assert_eq!(rec_b.generation, 2);
 
         let err = finalize_add_after_oauth_login(
             &[plan_a],
             &machine_toml_path,
             &catalog_yaml_path,
             &oauth_mgr,
-            &rec_a,
+            rec_a,
         )
         .await
-        .unwrap_err();
+        .err()
+        .expect("losing add must fail after concurrent winner");
         assert!(
-            err.to_string().contains("fresh_token_cleaned=false"),
-            "expected concurrent winner token not to be cleaned, got: {err}"
+            err.to_string().contains("oauth_store_modified=false"),
+            "expected oauth_store_modified=false, got: {err}"
         );
 
         let kept = oauth_mgr
             .get_record("fam-expo-shared")
             .await
             .unwrap()
-            .expect("winner generation=2 record must remain in store");
-        assert_eq!(kept.generation, 2);
+            .expect("winner generation=1 record must remain intact in store");
+        assert_eq!(kept.generation, 1);
         assert_eq!(kept.access_token, "winner-access-tok");
+        assert_eq!(
+            kept.verified_subject.as_deref(),
+            Some("winner@permissionlabs.dev")
+        );
     }
 
     #[tokio::test]
@@ -4994,5 +5060,106 @@ mod tests {
                 .is_err()
         );
         assert!(oauth_mgr.get_record(&fid_cimd).await.unwrap().is_some());
+
+        // 4. auth status attribution MUST match daemon policy (never attribute pinned grant or ambiguous DCR grants)
+        let records = oauth_mgr.list_records().await.unwrap();
+        let cimd_rec = records
+            .iter()
+            .find(|r| r.family_id == fid_cimd)
+            .expect("fid_cimd present");
+        assert_eq!(
+            matched_servers_for_oauth_record(cimd_rec, &records, &machine, &catalog),
+            vec!["srv-cimd".to_string()]
+        );
+        let dcr_a_rec = records
+            .iter()
+            .find(|r| r.family_id == fid_dcr_a)
+            .expect("fid_dcr_a present");
+        assert!(matched_servers_for_oauth_record(dcr_a_rec, &records, &machine, &catalog).is_empty());
+
+        // Clear ambiguous DCR tokens and test with ONLY pinned families remaining
+        assert!(oauth_mgr.revoke_and_delete(&fid_dcr_a).await.unwrap());
+        assert!(oauth_mgr.revoke_and_delete(&fid_dcr_b).await.unwrap());
+
+        // 5. Conflicting sibling entry (`client_id` + `cimd_url` both set) MUST STILL exclude its pinned families
+        //    so unpinned `srv-dcr` can neither revoke them nor get attributed in `auth status`!
+        assert!(oauth_mgr.revoke_and_delete(&fid_cimd).await.unwrap());
+        let mut conflicting_catalog = catalog.clone();
+        let static_cid = "static-cid-prev";
+        let fid_static = compute_family_id(issuer, resource, static_cid, Some(&shared_identity));
+        oauth_mgr
+            .commit_record(
+                make_rec(fid_static.clone(), static_cid, "static-prev-tok"),
+                None,
+            )
+            .await
+            .unwrap();
+        conflicting_catalog.servers.insert(
+            "srv-cimd".into(),
+            ServerSpec {
+                description: "Conflicting sibling".into(),
+                transport: TransportSpec::Http {
+                    url: resource.into(),
+                    header_refs: BTreeMap::new(),
+                },
+                auth: AuthSpec::Oauth2 {
+                    scopes: vec!["mcp:access".into()],
+                    client_id: Some(static_cid.into()),
+                    cimd_url: Some(cimd_cid.into()),
+                    quirk_profile: None,
+                },
+                credential_class: Some(CredentialClass::Personal),
+                expose: Some(ExposeMode::Native),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
+                idle_timeout_secs: None,
+            },
+        );
+        // Only `fid_static` exists in store -> unpinned `srv-dcr` MUST NOT see it as sole match!
+        let revoked_conflict_static =
+            revoke_server_oauth_tokens(&oauth_mgr, "srv-dcr", &machine, &conflicting_catalog)
+                .await
+                .unwrap();
+        assert!(!revoked_conflict_static);
+        assert!(oauth_mgr.get_record(&fid_static).await.unwrap().is_some());
+
+        // Add `fid_cimd` as well -> BOTH previously pinned families stay excluded and preserved!
+        oauth_mgr
+            .commit_record(make_rec(fid_cimd.clone(), cimd_cid, "cimd-tok"), None)
+            .await
+            .unwrap();
+        let revoked_conflict =
+            revoke_server_oauth_tokens(&oauth_mgr, "srv-dcr", &machine, &conflicting_catalog)
+                .await
+                .unwrap();
+        assert!(!revoked_conflict);
+        assert!(oauth_mgr.get_record(&fid_static).await.unwrap().is_some());
+        assert!(oauth_mgr.get_record(&fid_cimd).await.unwrap().is_some());
+
+        let all_after_conflict = oauth_mgr.list_records().await.unwrap();
+        let static_rec = all_after_conflict
+            .iter()
+            .find(|r| r.family_id == fid_static)
+            .unwrap();
+        let cimd_rec2 = all_after_conflict
+            .iter()
+            .find(|r| r.family_id == fid_cimd)
+            .unwrap();
+        assert!(matched_servers_for_oauth_record(
+            static_rec,
+            &all_after_conflict,
+            &machine,
+            &conflicting_catalog
+        )
+        .is_empty());
+        assert!(matched_servers_for_oauth_record(
+            cimd_rec2,
+            &all_after_conflict,
+            &machine,
+            &conflicting_catalog
+        )
+        .is_empty());
     }
 }

@@ -763,7 +763,7 @@ impl OAuthFamilyManager {
         Ok((SecretString::new(tok.access_token), secrets_to_scrub))
     }
 
-    async fn best_effort_revoke(&self, r: &OAuthFamilyRecord) {
+    pub async fn best_effort_revoke_record(&self, r: &OAuthFamilyRecord) {
         if let Some(rev_ep) = &r.revocation_endpoint
             && parse_canonical_origin(rev_ep).is_ok()
         {
@@ -797,7 +797,58 @@ impl OAuthFamilyManager {
         };
 
         if let Some(r) = rec {
-            self.best_effort_revoke(&r).await;
+            self.best_effort_revoke_record(&r).await;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Atomically checks under `file_lock` + interprocess `flock` that at most ONE non-excluded
+    /// family matches `(issuer, resource, identity_digest)`, removes & persists it if unique,
+    /// fails closed with `OAuthError::AuthRequired` if multiple families match, and invokes
+    /// best-effort RFC 7009 revocation only after releasing the file locks.
+    pub async fn revoke_unique_family_excluding(
+        &self,
+        issuer: &str,
+        resource: &str,
+        identity_digest: &str,
+        excluded_family_ids: &BTreeSet<String>,
+    ) -> Result<bool, OAuthError> {
+        let rec = {
+            let _fg = self.file_lock.lock().await;
+            let _flock = lock_oauth_store_file(&self.store_path)?;
+            let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+            let matching_ids: Vec<String> = store
+                .families
+                .values()
+                .filter(|r| {
+                    !excluded_family_ids.contains(&r.family_id)
+                        && r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                        && r.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                        && r.identity_digest == identity_digest
+                })
+                .map(|r| r.family_id.clone())
+                .collect();
+            match matching_ids.len() {
+                0 => None,
+                1 => {
+                    let removed = store.families.remove(&matching_ids[0]);
+                    if removed.is_some() {
+                        store.save_0600(&self.store_path)?;
+                    }
+                    removed
+                }
+                n => {
+                    return Err(OAuthError::AuthRequired(format!(
+                        "ambiguous OAuth binding ({n} families matched {issuer}/{resource}); specify explicit client_id"
+                    )));
+                }
+            }
+        };
+
+        if let Some(r) = rec {
+            self.best_effort_revoke_record(&r).await;
             Ok(true)
         } else {
             Ok(false)
@@ -836,7 +887,7 @@ impl OAuthFamilyManager {
         };
 
         if let Some(r) = rec {
-            self.best_effort_revoke(&r).await;
+            self.best_effort_revoke_record(&r).await;
             Ok(true)
         } else {
             Ok(false)
@@ -866,9 +917,6 @@ pub fn collect_other_pinned_oauth_families(
         else {
             continue;
         };
-        if client_id.is_some() && cimd_url.is_some() {
-            continue;
-        }
         let Some(other_binding) = machine.bindings.get(other_id) else {
             continue;
         };
@@ -899,7 +947,8 @@ pub fn collect_other_pinned_oauth_families(
                 &cid,
                 Some(other_identity),
             ));
-        } else if let Some(raw_cimd) = cimd_url.as_deref()
+        }
+        if let Some(raw_cimd) = cimd_url.as_deref()
             && let Ok(cimd) = validate_cimd_url(raw_cimd)
         {
             out.insert(compute_family_id(
@@ -1642,6 +1691,11 @@ pub async fn resolve_client_id(
                     "DCR server returned non-array grant_types".into(),
                 ));
             };
+            if !arr.iter().all(|v| v.as_str().is_some()) {
+                return Err(OAuthError::RegistrationFailed(
+                    "DCR server returned non-string entry in grant_types".into(),
+                ));
+            }
             if !arr.iter().any(|v| v.as_str() == Some("authorization_code")) {
                 return Err(OAuthError::RegistrationFailed(
                     "DCR server response omitted 'authorization_code' from grant_types".into(),
@@ -1783,9 +1837,11 @@ pub fn verify_expected_identity(
     Ok(sub)
 }
 
-/// Interactive/Headless OAuth 2.1 login orchestrator.
+/// Interactive/Headless OAuth 2.1 login orchestrator that exchanges tokens and verifies
+/// `expected_identity`, returning the uncommitted `OAuthFamilyRecord` without modifying
+/// `oauth-tokens.json`.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_oauth_login(
+pub async fn execute_oauth_login_record(
     manager: &OAuthFamilyManager,
     binding: &ServerBinding,
     resource_url: &str,
@@ -2110,6 +2166,37 @@ pub async fn run_oauth_login(
         updated_at: Utc::now(),
     };
 
+    Ok(record)
+}
+
+/// Interactive/Headless OAuth 2.1 login orchestrator that executes login and commits the
+/// resulting token family to `oauth-tokens.json`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_oauth_login(
+    manager: &OAuthFamilyManager,
+    binding: &ServerBinding,
+    resource_url: &str,
+    scopes: &[String],
+    configured_client_id: Option<&str>,
+    cimd_url: Option<&str>,
+    quirk: Option<&OAuthProviderQuirk>,
+    headless_relay: bool,
+    daemon_instance: &str,
+    account_label: Option<&str>,
+) -> Result<OAuthFamilyRecord, OAuthError> {
+    let record = execute_oauth_login_record(
+        manager,
+        binding,
+        resource_url,
+        scopes,
+        configured_client_id,
+        cimd_url,
+        quirk,
+        headless_relay,
+        daemon_instance,
+        account_label,
+    )
+    .await?;
     manager.commit_record(record, None).await
 }
 
@@ -2649,7 +2736,7 @@ mod tests {
         let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded_srv = recorded.clone();
         let srv = tokio::spawn(async move {
-            for idx in 0..9 {
+            for idx in 0..11 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -2670,7 +2757,9 @@ mod tests {
                     5 => r#"{"client_id":"dcr-num-auth","token_endpoint_auth_method":123}"#.to_string(),
                     6 => r#"{"client_id":"dcr-has-secret","token_endpoint_auth_method":"none","client_secret":"top-secret"}"#.to_string(),
                     7 => r#"{"client_id":"dcr-empty-secret","token_endpoint_auth_method":"none","client_secret":""}"#.to_string(),
-                    _ => r#"{"client_id":"dcr-num-secret","token_endpoint_auth_method":"none","client_secret":123}"#.to_string(),
+                    8 => r#"{"client_id":"dcr-num-secret","token_endpoint_auth_method":"none","client_secret":123}"#.to_string(),
+                    9 => r#"{"client_id":"dcr-mixed-gt","token_endpoint_auth_method":"none","grant_types":["authorization_code",123]}"#.to_string(),
+                    _ => r#"{"client_id":"dcr-nonarr-gt","token_endpoint_auth_method":"none","grant_types":"authorization_code"}"#.to_string(),
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2723,8 +2812,8 @@ mod tests {
         .unwrap();
         assert_eq!(cid3, "dcr-omitted-gt");
 
-        // Responses with confidential/missing/non-string auth method or any client_secret field MUST fail closed!
-        for _ in 3..9 {
+        // Responses with confidential/missing/non-string auth method, any client_secret field, or invalid/mixed grant_types MUST fail closed!
+        for _ in 3..11 {
             assert!(matches!(
                 resolve_client_id(
                     &http,
@@ -2741,7 +2830,7 @@ mod tests {
         srv.await.unwrap();
 
         let payloads = recorded.lock().await;
-        assert_eq!(payloads.len(), 9);
+        assert_eq!(payloads.len(), 11);
         assert_eq!(payloads[0]["grant_types"], json!(["authorization_code"]));
         assert_eq!(
             payloads[1]["grant_types"],
