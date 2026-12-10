@@ -129,6 +129,26 @@ pub(crate) fn sync_json_mcp_servers(
     force_ids: &BTreeSet<String>,
     dry_run: bool,
 ) -> Result<TargetSyncReport, AdapterError> {
+    sync_json_key(
+        agent,
+        "mcpServers",
+        target_path,
+        ours,
+        state,
+        force_ids,
+        dry_run,
+    )
+}
+
+pub(crate) fn sync_json_key(
+    agent: AgentKind,
+    json_key: &str,
+    target_path: &Path,
+    ours: &BTreeMap<String, Value>,
+    state: &mut ManagedState,
+    force_ids: &BTreeSet<String>,
+    dry_run: bool,
+) -> Result<TargetSyncReport, AdapterError> {
     let key = target_path.display().to_string();
     let (mut root, prev_sha) = if target_path.exists() {
         let bytes = std::fs::read(target_path).map_err(|source| AdapterError::Io {
@@ -142,7 +162,7 @@ pub(crate) fn sync_json_mcp_servers(
         })?;
         (val, sha)
     } else {
-        (json!({ "mcpServers": {} }), None)
+        (json!({ json_key: {} }), None)
     };
 
     let root_obj = root
@@ -152,13 +172,13 @@ pub(crate) fn sync_json_mcp_servers(
             reason: "root JSON must be an object".into(),
         })?;
 
-    let theirs = match root_obj.get("mcpServers") {
+    let theirs = match root_obj.get(json_key) {
         None => Map::new(),
         Some(Value::Object(m)) => m.clone(),
         Some(_) => {
             return Err(AdapterError::InvalidStructure {
                 path: target_path.to_path_buf(),
-                reason: "'mcpServers' field must be a JSON object".into(),
+                reason: format!("'{json_key}' field must be a JSON object"),
             });
         }
     };
@@ -177,7 +197,7 @@ pub(crate) fn sync_json_mcp_servers(
         });
     }
 
-    root_obj.insert("mcpServers".into(), Value::Object(outcome.merged_map));
+    root_obj.insert(json_key.into(), Value::Object(outcome.merged_map));
     let rendered =
         serde_json::to_vec_pretty(&root).map_err(|source| AdapterError::Json {
             path: target_path.to_path_buf(),

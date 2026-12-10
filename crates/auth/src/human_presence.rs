@@ -259,6 +259,7 @@ mod tests {
             env_allowlist: Default::default(),
             adapters: Default::default(),
             bindings: BTreeMap::new(),
+            gateway: None,
         };
         let gate = HumanPresenceGate::from_machine(&machine);
         assert!(gate.is_headless_denied());

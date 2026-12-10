@@ -84,6 +84,8 @@ pub enum PolicyError {
     InvalidBrokerRegex { name: String, reason: String },
     #[error("machine_id '{0}' contains invalid characters")]
     InvalidMachineId(String),
+    #[error("invalid machine.toml gateway config: {0}")]
+    InvalidGatewayConfig(String),
     #[error("failed to load trust root {path}: {reason}")]
     TrustRootIo { path: String, reason: String },
 }
@@ -250,7 +252,71 @@ fn validate_machine_trust_root_with_meta(
         }
     }
 
+    if let Some(gw) = &machine.gateway {
+        validate_gateway_hub_config(machine, gw)?;
+    }
+
     Ok(())
+}
+
+/// Validates Option B Tailnet Dev Gateway hub invariants:
+/// 1. Hub's own trust_tier MUST NOT be `Personal` and `max_credential_classes` MUST be `<= Dev`.
+/// 2. `listen_addr` MUST be an explicit Tailnet (`100.64.0.0/10`) or loopback IP:port (NEVER wildcard `0.0.0.0` / `::`).
+pub fn validate_gateway_hub_config(
+    machine: &MachineConfig,
+    gw: &GatewayHubConfig,
+) -> Result<(), PolicyError> {
+    if machine.trust_tier == TrustTier::Personal
+        || machine
+            .max_credential_classes
+            .iter()
+            .any(|c| *c > CredentialClass::Dev)
+    {
+        return Err(PolicyError::InvalidGatewayConfig(
+            "Tailnet Dev Gateway hub ceiling must be at most `dev` (personal/prod credentials are structurally unexportable)"
+                .into(),
+        ));
+    }
+    let sock_addr: std::net::SocketAddr = gw.listen_addr.parse().map_err(|e| {
+        PolicyError::InvalidGatewayConfig(format!(
+            "listen_addr '{}' must be a valid IP:port ({e})",
+            gw.listen_addr
+        ))
+    })?;
+    let ip = sock_addr.ip();
+    if ip.is_unspecified() {
+        return Err(PolicyError::InvalidGatewayConfig(
+            "gateway listen_addr must NOT bind wildcard 0.0.0.0 / ::; bind a Tailnet or loopback IP"
+                .into(),
+        ));
+    }
+    if !ip.is_loopback() && !is_tailscale_cgnat_ip(ip) {
+        return Err(PolicyError::InvalidGatewayConfig(format!(
+            "gateway listen_addr '{ip}' must be a Tailscale CGNAT (100.64.0.0/10) or loopback address"
+        )));
+    }
+    for (peer_label, peer) in &gw.peers {
+        if peer.node_name.trim().is_empty() {
+            return Err(PolicyError::InvalidGatewayConfig(format!(
+                "gateway peer '{peer_label}' must specify a non-empty enrolled node_name"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_tailscale_cgnat_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 100 && (64..=127).contains(&oct[1])
+        }
+        std::net::IpAddr::V6(v6) => {
+            // Tailscale IPv6 ULA prefix: fd7a:115c:a1e0::/48
+            let seg = v6.segments();
+            seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+        }
+    }
 }
 
 /// Resolves effective server states by merging `machine.toml` ceiling + bindings,
@@ -403,7 +469,7 @@ pub fn resolve_effective_servers(
 
         let descriptor_sha256 = compute_descriptor_digest(id, spec);
 
-        let all_agents = [AgentKind::Claude, AgentKind::Codex, AgentKind::Antigravity];
+        let all_agents = AgentKind::all();
         let mut providers: BTreeSet<AgentKind> = if spec.providers.include.is_empty() {
             all_agents.into_iter().collect()
         } else {
@@ -420,6 +486,18 @@ pub fn resolve_effective_servers(
         }
         if !machine.adapters.antigravity.enabled {
             providers.remove(&AgentKind::Antigravity);
+        }
+        if !machine.adapters.cursor.enabled {
+            providers.remove(&AgentKind::Cursor);
+        }
+        if !machine.adapters.gemini_cli.enabled {
+            providers.remove(&AgentKind::GeminiCli);
+        }
+        if !machine.adapters.opencode.enabled {
+            providers.remove(&AgentKind::OpenCode);
+        }
+        if !machine.adapters.windsurf.enabled {
+            providers.remove(&AgentKind::Windsurf);
         }
 
         let status = if !enabled {
@@ -438,8 +516,10 @@ pub fn resolve_effective_servers(
                 validate_binding(machine, spec, binding)
             }
         } else {
-            let requires_binding = matches!(spec.transport, TransportSpec::Stdio { .. })
-                || !matches!(spec.auth, AuthSpec::None)
+            let requires_binding = matches!(
+                spec.transport,
+                TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. }
+            ) || !matches!(spec.auth, AuthSpec::None)
                 || has_secret_refs(&spec.transport);
 
             if !machine.max_credential_classes.contains(&credential_class) {
@@ -493,6 +573,7 @@ fn has_secret_refs(transport: &TransportSpec) -> bool {
     match transport {
         TransportSpec::Stdio { env_refs, .. } => !env_refs.is_empty(),
         TransportSpec::Http { header_refs, .. } => !header_refs.is_empty(),
+        TransportSpec::Gateway { .. } => false,
     }
 }
 
@@ -508,6 +589,7 @@ fn collect_all_secret_refs(spec: &ServerSpec) -> Vec<&str> {
         TransportSpec::Http { header_refs, .. } => {
             refs.extend(header_refs.values().map(|s| s.as_str()));
         }
+        TransportSpec::Gateway { .. } => {}
     }
     refs
 }
@@ -706,9 +788,80 @@ fn validate_binding(
                 }
             }
         }
+        TransportSpec::Gateway {
+            hub_url,
+            remote_server,
+        } => {
+            if !is_safe_server_id(remote_server) {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: format!("invalid gateway remote_server '{remote_server}'"),
+                };
+            }
+            if binding.credential_class > CredentialClass::Dev {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: "gateway transport is restricted to public/dev credential classes only"
+                        .into(),
+                };
+            }
+            let url_origin = match parse_gateway_origin(hub_url) {
+                Ok(o) => o,
+                Err(reason) => return ServerPolicyStatus::BindingInvalid { reason },
+            };
+            let Some(pinned_raw) = &binding.canonical_origin else {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: "Gateway binding must pin canonical_origin".into(),
+                };
+            };
+            let pinned_origin = match parse_gateway_origin(pinned_raw) {
+                Ok(o) => o,
+                Err(reason) => {
+                    return ServerPolicyStatus::BindingInvalid {
+                        reason: format!("invalid pinned gateway canonical_origin: {reason}"),
+                    };
+                }
+            };
+            if url_origin != pinned_origin {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: format!(
+                        "gateway hub_url origin {:?} does not match pinned canonical_origin {:?}",
+                        url_origin, pinned_origin
+                    ),
+                };
+            }
+        }
     }
 
     ServerPolicyStatus::Allowed
+}
+
+/// Parses a Tailnet Dev Gateway hub URL: allows `https://`, loopback `http://`,
+/// or `http://` strictly over Tailscale CGNAT (`100.64.0.0/10`) / `.ts.net` (WireGuard encrypted).
+pub fn parse_gateway_origin(raw: &str) -> Result<(String, String, u16), String> {
+    let parsed = Url::parse(raw).map_err(|e| format!("invalid gateway URL '{raw}': {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("gateway URL must not contain userinfo".into());
+    }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!("unsupported gateway scheme '{scheme}'"));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "gateway URL missing host".to_string())?
+        .to_ascii_lowercase();
+    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1";
+    let is_tailnet = host.ends_with(".ts.net")
+        || host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(is_tailscale_cgnat_ip);
+    if scheme == "http" && !is_loopback && !is_tailnet {
+        return Err("gateway HTTP URLs are only permitted on loopback or Tailscale Tailnet hosts".into());
+    }
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "gateway URL missing known port".to_string())?;
+    Ok((scheme, host, port))
 }
 
 fn make_blocked_server(
@@ -822,6 +975,7 @@ mod tests {
             env_allowlist: EnvAllowlist::default(),
             adapters: AdapterMachineConfigs::default(),
             bindings,
+            gateway: None,
         }
     }
 

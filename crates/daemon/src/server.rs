@@ -30,9 +30,9 @@ use mcpgear_core::shaping::{
     BlobSpillRef, DEFAULT_SPILL_TTL_SECS, prune_expired_spill_files, write_blob_spill_file,
 };
 use mcpgear_transports::{
-    HttpMcpSession, JsonRpcRequest, JsonRpcResponse, MCPGEAR_HEALTH_TOOL_NAME, McpCallResult,
-    McpPrompt, McpResource, McpTool, StdioSession, TransportError, proxy_initialize_result,
-    reserved_health_tool_schema,
+    GatewayMcpSession, HttpMcpSession, JsonRpcRequest, JsonRpcResponse, MCPGEAR_HEALTH_TOOL_NAME,
+    McpCallResult, McpPrompt, McpResource, McpTool, StdioSession, TransportError,
+    proxy_initialize_result, reserved_health_tool_schema,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -70,9 +70,9 @@ impl DaemonConfig {
     }
 }
 
-struct DaemonState {
-    cfg: DaemonConfig,
-    machine: MachineConfig,
+pub(crate) struct DaemonState {
+    pub(crate) cfg: DaemonConfig,
+    pub(crate) machine: MachineConfig,
     machine_hash: String,
     catalog: CatalogConfig,
     profiles: BTreeMap<String, ProfileConfig>,
@@ -81,7 +81,7 @@ struct DaemonState {
     oauth: OAuthFamilyManager,
     presence: HumanPresenceGate,
     tickets: Mutex<ConfirmTicketStore>,
-    scrubber: RwLock<SecretScrubber>,
+    pub(crate) scrubber: RwLock<SecretScrubber>,
     breakers: Mutex<CircuitBreakerMap>,
     approvals: Mutex<ApprovalsStore>,
     mode_b_pool: ModeBStdioPool,
@@ -172,7 +172,7 @@ impl DaemonState {
                     compute_identity_digest(expected_identity).map_err(|e| e.to_string())?;
                 let url_fallback = match &srv.transport {
                     TransportSpec::Http { url, .. } => url.as_str(),
-                    TransportSpec::Stdio { .. } => canonical_origin,
+                    TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => canonical_origin,
                 };
                 let resource = binding.resource.as_deref().unwrap_or(url_fallback);
                 // Look up by explicit client_id/cimd_url OR exact unique (issuer, resource, identity_digest) match!
@@ -233,6 +233,7 @@ impl DaemonState {
                     resolved_secrets.push(secret);
                 }
             }
+            TransportSpec::Gateway { .. } => {}
         }
 
         if !resolved_secrets.is_empty() {
@@ -314,6 +315,482 @@ impl DaemonState {
             lock_digest.unwrap_or("none"),
         );
         sha256_bytes(combined.as_bytes())
+    }
+}
+
+#[cfg(feature = "tailnet-gateway")]
+pub(crate) struct GatewayToolDispatch<'a> {
+    pub(crate) server_id: &'a str,
+    pub(crate) tool_name: &'a str,
+    pub(crate) arguments: Value,
+    pub(crate) allow_write: bool,
+    pub(crate) peer_audit_tag: &'a str,
+    pub(crate) started: Instant,
+}
+
+#[cfg(feature = "tailnet-gateway")]
+impl DaemonState {
+    /// Narrow-only live reload of `[gateway]` from `machine.toml`.
+    /// Revocations (`enabled = false`, removed peers/servers/tools, lowered rate limits,
+    /// `allow_write: true -> false`) take effect immediately; widening changes require a restart.
+    pub(crate) fn reload_gateway_config(&self) -> Result<GatewayHubConfig, String> {
+        let base_gw = self
+            .machine
+            .gateway
+            .as_ref()
+            .ok_or_else(|| "gateway is not configured on startup".to_string())?;
+        let (reloaded_machine, _) = load_and_validate_machine_trust_root(
+            &self.cfg.paths.machine_toml,
+            self.cfg.enforce_root_ownership,
+        )
+        .map_err(|e| e.to_string())?;
+        let reloaded_gw = reloaded_machine
+            .gateway
+            .as_ref()
+            .ok_or_else(|| "gateway disabled in live machine.toml".to_string())?;
+        mcpgear_core::policy::validate_gateway_hub_config(&reloaded_machine, reloaded_gw)
+            .map_err(|e| e.to_string())?;
+
+        // Intersect reloaded peers with startup peers (narrow-only!)
+        let mut effective = base_gw.clone();
+        effective.peers.clear();
+        for (peer_label, base_peer) in &base_gw.peers {
+            let Some(live_peer) = reloaded_gw.peers.get(peer_label) else {
+                continue;
+            };
+            if !base_peer.enabled || !live_peer.enabled {
+                continue;
+            }
+            if !base_peer
+                .node_name
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(live_peer.node_name.trim_end_matches('.'))
+            {
+                continue;
+            }
+            let mut narrowed_servers = BTreeMap::new();
+            for (srv_id, base_tools) in &base_peer.allowed_servers {
+                if let Some(live_tools) = live_peer.allowed_servers.get(srv_id) {
+                    let intersect: std::collections::BTreeSet<String> = base_tools
+                        .iter()
+                        .filter(|t| live_tools.contains(*t))
+                        .cloned()
+                        .collect();
+                    if !intersect.is_empty() {
+                        narrowed_servers.insert(srv_id.clone(), intersect);
+                    }
+                }
+            }
+            effective.peers.insert(
+                peer_label.clone(),
+                GatewayPeerPolicy {
+                    node_name: base_peer.node_name.clone(),
+                    enabled: true,
+                    allow_write: base_peer.allow_write && live_peer.allow_write,
+                    max_requests_per_minute: base_peer
+                        .max_requests_per_minute
+                        .min(live_peer.max_requests_per_minute),
+                    allowed_servers: narrowed_servers,
+                },
+            );
+        }
+        Ok(effective)
+    }
+
+    pub(crate) async fn gateway_list_tools(
+        &self,
+        server_id: &str,
+        peer_allowed_tools: &std::collections::BTreeSet<String>,
+        peer_allow_write: bool,
+    ) -> Result<Vec<McpTool>, (u16, String)> {
+        let resolved = self.resolve_servers(None).map_err(|e| (403, e))?;
+        let srv = resolved
+            .get(server_id)
+            .ok_or_else(|| (403, format!("server '{server_id}' is not configured")))?;
+        if !srv.is_active() {
+            return Err((403, format!("server '{server_id}' is blocked or disabled")));
+        }
+        if srv.credential_class > CredentialClass::Dev {
+            return Err((
+                403,
+                "gateway structurally blocks personal/prod credential classes".into(),
+            ));
+        }
+        if matches!(srv.transport, TransportSpec::Gateway { .. }) {
+            return Err((
+                403,
+                "transitive gateway-to-gateway chaining is forbidden".into(),
+            ));
+        }
+
+        let (env_secrets, header_secrets) = self
+            .resolve_server_secrets(srv)
+            .await
+            .map_err(|e| (502, e))?;
+
+        let live_snap = match &srv.transport {
+            TransportSpec::Stdio { command, args, .. } => {
+                let mut sess = StdioSession::spawn_and_initialize(
+                    command,
+                    args,
+                    &env_secrets,
+                    self.cfg.startup_timeout,
+                )
+                .await
+                .map_err(|e| (502, e.to_string()))?;
+                let snap_res = fetch_live_snapshot_stdio(&mut sess, srv, self).await;
+                sess.shutdown().await;
+                snap_res.map_err(|e| (502, e.to_string()))?
+            }
+            TransportSpec::Http { url, .. } => {
+                let mut http = HttpMcpSession::new(
+                    self.http_client.clone(),
+                    url.clone(),
+                    header_secrets,
+                );
+                http.initialize(self.cfg.startup_timeout)
+                    .await
+                    .map_err(|e| (502, e.to_string()))?;
+                fetch_live_snapshot_http(&mut http, srv, self)
+                    .await
+                    .map_err(|e| (502, e.to_string()))?
+            }
+            TransportSpec::Gateway { .. } => {
+                return Err((403, "transitive gateway chaining is forbidden".into()));
+            }
+        };
+
+        let (verified_lock, _) = verify_live_catalog_for_server(self, srv, &live_snap)
+            .await
+            .map_err(|e| (403, format!("catalog integrity check failed: {e}")))?;
+
+        let mut out = Vec::new();
+        for tool in live_snap.tools.values() {
+            if !peer_allowed_tools.contains(&tool.name) {
+                continue;
+            }
+            let locked_tool = verified_lock
+                .as_ref()
+                .and_then(|l| l.snapshot.tools.get(&tool.name));
+            if crate::gateway::check_gateway_tool_eligibility(
+                srv.credential_class,
+                &tool.name,
+                &srv.allow_tools,
+                &srv.confirm_tools,
+                &srv.deny_tools,
+                locked_tool,
+                peer_allow_write,
+            )
+            .is_ok()
+            {
+                out.push(McpTool {
+                    name: tool.name.clone(),
+                    title: tool.title.clone(),
+                    description: tool.description.clone(),
+                    input_schema: tool.input_schema.clone(),
+                    output_schema: tool.output_schema.clone(),
+                    annotations: tool
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| serde_json::to_value(a).ok()),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn gateway_dispatch_tool(
+        &self,
+        req: GatewayToolDispatch<'_>,
+    ) -> Result<McpCallResult, (u16, String)> {
+        let audit_err = |scrubber: &SecretScrubber, outcome: &str, exit_code: i32| {
+            append_audit_event(
+                &self.cfg.paths.audit_log_path(),
+                scrubber,
+                None,
+                Some(req.peer_audit_tag),
+                "tailnet_gateway",
+                req.server_id,
+                req.tool_name,
+                outcome,
+                exit_code,
+                req.started.elapsed().as_millis(),
+            );
+        };
+
+        if !req.arguments.is_object() {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "invalid_args_type", 2);
+            return Err((400, "arguments must be a JSON object".into()));
+        }
+
+        let resolved = match self.resolve_servers(None) {
+            Ok(r) => r,
+            Err(e) => {
+                let scrubber = self.scrubber.read().await;
+                audit_err(&scrubber, "policy_failed_closed", 3);
+                return Err((403, e));
+            }
+        };
+        let Some(srv) = resolved.get(req.server_id) else {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "unknown_server", 3);
+            return Err((403, format!("server '{}' is not configured", req.server_id)));
+        };
+        if !srv.is_active() {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "server_blocked_or_disabled", 3);
+            return Err((403, format!("server '{}' is blocked or disabled", req.server_id)));
+        }
+        if srv.credential_class > CredentialClass::Dev {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "credential_class_blocked", 3);
+            return Err((
+                403,
+                "gateway structurally blocks personal/prod credential classes".into(),
+            ));
+        }
+        if matches!(
+            srv.transport,
+            TransportSpec::Stdio {
+                lifecycle: StdioLifecycle::Stateful,
+                ..
+            }
+        ) {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "stateful_server_blocked", 3);
+            return Err((
+                403,
+                "stateful stdio servers cannot be exported over Tailnet Gateway".into(),
+            ));
+        }
+        if matches!(srv.transport, TransportSpec::Gateway { .. }) {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "transitive_gateway_blocked", 3);
+            return Err((
+                403,
+                "transitive gateway-to-gateway chaining is forbidden".into(),
+            ));
+        }
+
+        let (env_secrets, header_secrets) = match self.resolve_server_secrets(srv).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let scrubber = self.scrubber.read().await;
+                audit_err(&scrubber, "secret_resolution_failed", 4);
+                return Err((502, e));
+            }
+        };
+
+        let call_res = match &srv.transport {
+            TransportSpec::Stdio { command, args, .. } => {
+                let key = PoolKey {
+                    server_id: srv.id.clone(),
+                    descriptor_sha256: srv.descriptor_sha256.clone(),
+                };
+                let sess_arc = if let Some(existing) = self.mode_b_pool.get(&key).await {
+                    existing
+                } else {
+                    match StdioSession::spawn_and_initialize(
+                        command,
+                        args,
+                        &env_secrets,
+                        self.cfg.startup_timeout,
+                    )
+                    .await
+                    {
+                        Ok(fresh) => {
+                            self.mode_b_pool
+                                .insert(
+                                    key.clone(),
+                                    fresh,
+                                    Duration::from_secs(srv.idle_timeout_secs),
+                                )
+                                .await
+                        }
+                        Err(e) => {
+                            let scrubber = self.scrubber.read().await;
+                            audit_err(&scrubber, "upstream_spawn_failed", 6);
+                            return Err((502, e.to_string()));
+                        }
+                    }
+                };
+                let mut guard = sess_arc.lock().await;
+                let live_snap = match fetch_live_snapshot_stdio(&mut guard, srv, self).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        drop(guard);
+                        self.mode_b_pool.remove(&key).await;
+                        let scrubber = self.scrubber.read().await;
+                        audit_err(&scrubber, "upstream_list_failed", 6);
+                        return Err((502, e.to_string()));
+                    }
+                };
+                self.gateway_pre_dispatch_check(srv, &req, &live_snap)
+                    .await?;
+                let res = guard
+                    .call_tool(req.tool_name, req.arguments.clone(), self.cfg.call_timeout)
+                    .await;
+                if res.is_err() {
+                    drop(guard);
+                    self.mode_b_pool.remove(&key).await;
+                }
+                res
+            }
+            TransportSpec::Http { url, .. } => {
+                let mut http = HttpMcpSession::new(
+                    self.http_client.clone(),
+                    url.clone(),
+                    header_secrets,
+                );
+                if let Err(e) = http.initialize(self.cfg.startup_timeout).await {
+                    let scrubber = self.scrubber.read().await;
+                    audit_err(&scrubber, "upstream_init_failed", 6);
+                    return Err((502, e.to_string()));
+                }
+                let live_snap = match fetch_live_snapshot_http(&mut http, srv, self).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let scrubber = self.scrubber.read().await;
+                        audit_err(&scrubber, "upstream_list_failed", 6);
+                        return Err((502, e.to_string()));
+                    }
+                };
+                self.gateway_pre_dispatch_check(srv, &req, &live_snap)
+                    .await?;
+                http.call_tool(req.tool_name, req.arguments.clone(), self.cfg.call_timeout)
+                    .await
+            }
+            TransportSpec::Gateway { .. } => {
+                return Err((403, "transitive gateway chaining is forbidden".into()));
+            }
+        };
+
+        match call_res {
+            Ok(mut res) => {
+                let scrubber = self.scrubber.read().await;
+                let ch = if res.is_error {
+                    RedactChannel::Diagnostic
+                } else {
+                    RedactChannel::ToolResult
+                };
+                if let Some(sc) = res.structured_content.as_mut() {
+                    scrubber.scrub_json(sc, ch);
+                }
+                for item in &mut res.content {
+                    scrubber.scrub_json(item, ch);
+                }
+                append_audit_event(
+                    &self.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    None,
+                    Some(req.peer_audit_tag),
+                    "tailnet_gateway",
+                    req.server_id,
+                    req.tool_name,
+                    if res.is_error { "tool_error" } else { "ok" },
+                    if res.is_error { 1 } else { 0 },
+                    req.started.elapsed().as_millis(),
+                );
+                Ok(res)
+            }
+            Err(e) => {
+                let scrubber = self.scrubber.read().await;
+                audit_err(&scrubber, "transport_error", 6);
+                Err((502, e.to_string()))
+            }
+        }
+    }
+
+    async fn gateway_pre_dispatch_check(
+        &self,
+        srv: &ResolvedServer,
+        req: &GatewayToolDispatch<'_>,
+        live_snap: &CatalogSnapshot,
+    ) -> Result<(), (u16, String)> {
+        // 1. Validate required schema arguments BEFORE dispatch
+        if let Some(live_tool) = live_snap.tools.get(req.tool_name)
+            && let Some(req_keys) = live_tool.input_schema.get("required").and_then(Value::as_array)
+            && let Some(obj) = req.arguments.as_object()
+        {
+            let missing: Vec<String> = req_keys
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|k| !obj.contains_key(*k))
+                .map(ToString::to_string)
+                .collect();
+            if !missing.is_empty() {
+                let scrubber = self.scrubber.read().await;
+                append_audit_event(
+                    &self.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    None,
+                    Some(req.peer_audit_tag),
+                    "tailnet_gateway",
+                    req.server_id,
+                    req.tool_name,
+                    "missing_required_args",
+                    2,
+                    req.started.elapsed().as_millis(),
+                );
+                return Err((
+                    400,
+                    format!("missing required argument(s): {}", missing.join(", ")),
+                ));
+            }
+        }
+
+        // 2. Verify live catalog integrity
+        let (verified_lock, _) = match verify_live_catalog_for_server(self, srv, live_snap).await {
+            Ok(v) => v,
+            Err(reason) => {
+                let scrubber = self.scrubber.read().await;
+                append_audit_event(
+                    &self.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    None,
+                    Some(req.peer_audit_tag),
+                    "tailnet_gateway",
+                    req.server_id,
+                    req.tool_name,
+                    "catalog_integrity_blocked",
+                    5,
+                    req.started.elapsed().as_millis(),
+                );
+                return Err((403, format!("catalog integrity check failed: {reason}")));
+            }
+        };
+
+        // 3. Enforce dev-only, non-confirm, and read-only-by-default risk tier
+        let locked_tool = verified_lock
+            .as_ref()
+            .and_then(|l| l.snapshot.tools.get(req.tool_name));
+        if let Err(reason) = crate::gateway::check_gateway_tool_eligibility(
+            srv.credential_class,
+            req.tool_name,
+            &srv.allow_tools,
+            &srv.confirm_tools,
+            &srv.deny_tools,
+            locked_tool,
+            req.allow_write,
+        ) {
+            let scrubber = self.scrubber.read().await;
+            append_audit_event(
+                &self.cfg.paths.audit_log_path(),
+                &scrubber,
+                None,
+                Some(req.peer_audit_tag),
+                "tailnet_gateway",
+                req.server_id,
+                req.tool_name,
+                "gateway_policy_denied",
+                3,
+                req.started.elapsed().as_millis(),
+            );
+            return Err((403, reason));
+        }
+
+        Ok(())
     }
 }
 
@@ -423,6 +900,19 @@ pub async fn run_daemon(
         active_connections: AtomicUsize::new(0),
     });
 
+    // Start optional Phase 3 Option B Tailnet Dev Gateway when compiled with `--features tailnet-gateway`
+    #[cfg(feature = "tailnet-gateway")]
+    let gateway_shutdown_tx = if let Some(gw_cfg) = state.machine.gateway.clone() {
+        let (gw_tx, gw_rx) = tokio::sync::oneshot::channel();
+        let auth = Arc::new(crate::gateway::TailscaleLocalApiWhoIs::discover(
+            gw_cfg.tailscale_socket.clone(),
+        ));
+        crate::gateway::run_gateway_server(Arc::clone(&state), gw_cfg, auth, gw_rx).await?;
+        Some(gw_tx)
+    } else {
+        None
+    };
+
     // Background idle reaper for Mode B stateless stdio children & expired tickets (every 30s)
     let reaper_state = Arc::clone(&state);
     let reaper_handle = tokio::spawn(async move {
@@ -506,6 +996,10 @@ pub async fn run_daemon(
         }
     }
 
+    #[cfg(feature = "tailnet-gateway")]
+    if let Some(tx) = gateway_shutdown_tx {
+        let _ = tx.send(());
+    }
     reaper_handle.abort();
     state.mode_b_pool.shutdown_all().await;
     if !inherited {
@@ -1332,6 +1826,43 @@ async fn handle_mode_b_call(
             http.call_tool(tool_name, arguments, state.cfg.call_timeout)
                 .await
         }
+        TransportSpec::Gateway {
+            hub_url,
+            remote_server,
+        } => {
+            let gw = GatewayMcpSession::new(
+                state.http_client.clone(),
+                hub_url.clone(),
+                remote_server.clone(),
+            );
+            let live_snap = match fetch_live_snapshot_gateway(&gw, srv, state).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return handle_transport_failure(
+                        state, peer_pid, cwd, server_id, tool_name, &e, started,
+                    )
+                    .await;
+                }
+            };
+            if let Some(err_resp) = pre_dispatch_gate_after_live_snapshot(
+                state,
+                peer_pid,
+                cwd,
+                srv,
+                tool_name,
+                &arguments,
+                ticket_id,
+                &live_snap,
+                &mut warning_hint,
+                started,
+            )
+            .await
+            {
+                return err_resp;
+            }
+            gw.call_tool(tool_name, arguments, state.cfg.call_timeout)
+                .await
+        }
     };
 
     match call_result {
@@ -1647,6 +2178,17 @@ async fn fetch_live_snapshot_http(
         &resources,
         &scrubber,
     ))
+}
+
+async fn fetch_live_snapshot_gateway(
+    gw: &GatewayMcpSession,
+    srv: &ResolvedServer,
+    state: &DaemonState,
+) -> Result<CatalogSnapshot, TransportError> {
+    let tools = gw.list_tools(state.cfg.startup_timeout).await?;
+    state.update_cached_catalog(srv, &tools).await;
+    let scrubber = state.scrubber.read().await;
+    Ok(build_canonical_snapshot(srv, None, &tools, &[], &[], &scrubber))
 }
 
 /// Verifies a live `CatalogSnapshot` against signed `locks/<server>.json`.
@@ -2022,6 +2564,13 @@ async fn handle_list_resources(
                 Err(e) => Err(e),
             }
         }
+        TransportSpec::Gateway { .. } => {
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: "Tailnet Dev Gateway exports tool discovery and tool calls only (resources/list is not exported)".into(),
+                hint: None,
+            };
+        }
     };
     match res {
         Ok(list) => {
@@ -2153,6 +2702,13 @@ async fn handle_read_resource(
                 }
                 Err(e) => Err(e),
             }
+        }
+        TransportSpec::Gateway { .. } => {
+            return DaemonResponse::Error {
+                exit_code: 3,
+                message: "Tailnet Dev Gateway exports tool discovery and tool calls only (resources/read is not exported)".into(),
+                hint: None,
+            };
         }
     };
     match res {
@@ -2288,6 +2844,17 @@ async fn handle_snapshot_catalog(
                 Err(e) => Err(e),
             }
         }
+        TransportSpec::Gateway {
+            hub_url,
+            remote_server,
+        } => {
+            let gw = GatewayMcpSession::new(
+                state.http_client.clone(),
+                hub_url.clone(),
+                remote_server.clone(),
+            );
+            fetch_live_snapshot_gateway(&gw, srv, state).await
+        }
     };
 
     match live {
@@ -2312,6 +2879,7 @@ async fn handle_snapshot_catalog(
 enum NativeUpstream {
     Stdio(Box<StdioSession>),
     Http(HttpMcpSession),
+    Gateway(GatewayMcpSession),
     Degraded,
 }
 
@@ -2377,6 +2945,33 @@ async fn connect_native_upstream(
                                     dstate,
                                     format!(
                                         "Ask the user to verify '{server_id}' credentials/connectivity via `mcpgear doctor` ({safe})."
+                                    ),
+                                );
+                                NativeUpstream::Degraded
+                            }
+                        }
+                    }
+                    TransportSpec::Gateway {
+                        hub_url,
+                        remote_server,
+                    } => {
+                        let gw = GatewayMcpSession::new(
+                            state.http_client.clone(),
+                            hub_url.clone(),
+                            remote_server.clone(),
+                        );
+                        match gw.list_tools(state.cfg.startup_timeout).await {
+                            Ok(_) => {
+                                state.breakers.lock().await.mark_healthy(server_id);
+                                NativeUpstream::Gateway(gw)
+                            }
+                            Err(e) => {
+                                let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    "upstream_unreachable",
+                                    format!(
+                                        "Ask the user to verify Tailnet Dev Gateway hub connectivity for '{server_id}' ({safe})."
                                     ),
                                 );
                                 NativeUpstream::Degraded
@@ -2472,6 +3067,9 @@ async fn handle_native_proxy_stream(
                         }
                         NativeUpstream::Http(sess) => {
                             fetch_live_snapshot_http(sess, s, &state).await.ok()
+                        }
+                        NativeUpstream::Gateway(gw) => {
+                            fetch_live_snapshot_gateway(gw, s, &state).await.ok()
                         }
                         NativeUpstream::Degraded => None,
                     };
@@ -2612,6 +3210,9 @@ async fn handle_native_proxy_stream(
                             NativeUpstream::Http(sess) => {
                                 Some(fetch_live_snapshot_http(sess, s, &state).await)
                             }
+                            NativeUpstream::Gateway(gw) => {
+                                Some(fetch_live_snapshot_gateway(gw, s, &state).await)
+                            }
                             NativeUpstream::Degraded => None,
                         };
                         if let Some(Ok(snap)) = live_snap_res {
@@ -2661,6 +3262,9 @@ async fn handle_native_proxy_stream(
                             }
                             NativeUpstream::Http(sess) => {
                                 sess.call_tool(tool_name, args, state.cfg.call_timeout).await
+                            }
+                            NativeUpstream::Gateway(gw) => {
+                                gw.call_tool(tool_name, args, state.cfg.call_timeout).await
                             }
                             NativeUpstream::Degraded => {
                                 let payload =
@@ -3439,5 +4043,362 @@ servers:
 
         let _ = tx.send(());
         let _ = handle.await;
+    }
+
+    #[cfg(feature = "tailnet-gateway")]
+    #[tokio::test]
+    async fn end_to_end_tailnet_dev_gateway_auth_policy_scrub_ratelimit_and_live_revocation() {
+        use crate::gateway::{AuthenticatedPeer, TailscalePeerAuthenticator, run_gateway_server};
+        use std::future::Future;
+        use std::net::SocketAddr;
+        use std::pin::Pin;
+
+        struct SwitchableWhoIs(Arc<Mutex<Result<AuthenticatedPeer, String>>>);
+
+        impl TailscalePeerAuthenticator for SwitchableWhoIs {
+            fn whois<'a>(
+                &'a self,
+                _peer_addr: SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedPeer, String>> + Send + 'a>>
+            {
+                Box::pin(async move { self.0.lock().await.clone() })
+            }
+        }
+
+        let tmp = tempfile::Builder::new()
+            .prefix("mg-gw-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("st");
+        let run_dir = tmp.path().join("run");
+        let mat_dir = tmp.path().join("mat");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Ephemeral Ed25519 keypair to sign the dev gateway server's catalog lockfile
+        let key_path = tmp.path().join("id_ed25519");
+        let key_status = std::process::Command::new("/usr/bin/ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-C",
+                "approver@mcpgear",
+                "-f",
+                &key_path.display().to_string(),
+            ])
+            .status()
+            .unwrap();
+        assert!(key_status.success());
+        let pub_key = std::fs::read_to_string(tmp.path().join("id_ed25519.pub"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mock_server = tmp.path().join("mock_gw_mcp.py");
+        std::fs::write(
+            &mock_server,
+            r#"import sys, json, os
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"gw-mock","version":"0.1"}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[
+            {"name":"read_issue","description":"Reads a dev issue","inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}},"annotations":{"readOnlyHint":True}},
+            {"name":"write_comment","description":"Writes a comment","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":False}},
+            {"name":"delete_project","description":"Destructive confirm-tier op","inputSchema":{"type":"object"},"annotations":{"destructiveHint":True}}
+        ]}}
+    elif m == "tools/call":
+        name = req["params"]["name"]
+        args = req["params"].get("arguments", {})
+        sec = os.environ.get("GW_DEV_TOKEN", "")
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"structuredContent":{"tool":name,"id":args.get("id"),"leaked":sec},"content":[{"type":"text","text":"tok="+sec}],"isError":False}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let py_bin = "/usr/bin/python3";
+        let machine_toml_path = state_dir.join("machine.toml");
+        let make_machine_toml = |peer_enabled: bool, max_rpm: u32| {
+            format!(
+                r#"schema_version = 1
+machine_id = "hub-dev"
+trust_tier = "dev-headless"
+headless = true
+lock_write = false
+max_credential_classes = ["public", "dev"]
+approver_keys = ["approver@mcpgear {pub_key}"]
+
+[secret_brokers.devbroker]
+argv = ["/bin/echo", "gw_dev_secret_token_abc_987654"]
+key_pattern = "[a-z_]+"
+
+[bindings.gw-dev]
+credential_class = "dev"
+allowed_secret_refs = ["exec://devbroker/tok"]
+allowed_env_refs = {{ GW_DEV_TOKEN = "exec://devbroker/tok" }}
+command = "{py_bin}"
+argv = ["{}"]
+
+[gateway]
+listen_addr = "127.0.0.1:0"
+required_tailnet = "example.ts.net"
+
+[gateway.peers.worker1]
+node_name = "worker-1.example.ts.net"
+enabled = {peer_enabled}
+allow_write = false
+max_requests_per_minute = {max_rpm}
+allowed_servers = {{ gw-dev = ["read_issue", "write_comment", "delete_project"] }}
+"#,
+                mock_server.display()
+            )
+        };
+        std::fs::write(&machine_toml_path, make_machine_toml(true, 6)).unwrap();
+
+        let catalog_yaml = format!(
+            r#"apiVersion: mcpgear/v1alpha1
+servers:
+  gw-dev:
+    description: "Mock dev gateway server"
+    expose: folder
+    credential_class: dev
+    catalog_integrity: enforce
+    transport:
+      type: stdio
+      command: {py_bin}
+      args: ["{}"]
+      lifecycle: stateless
+      env_refs:
+        GW_DEV_TOKEN: exec://devbroker/tok
+    tools:
+      allow: ["read_issue", "write_comment"]
+      confirm: ["delete_project"]
+"#,
+            mock_server.display()
+        );
+        std::fs::write(config_dir.join("mcpgear.yaml"), catalog_yaml).unwrap();
+
+        let paths = McpgearPaths {
+            config_dir: config_dir.clone(),
+            state_dir: state_dir.clone(),
+            run_dir: run_dir.clone(),
+            materialized_dir: mat_dir.clone(),
+            machine_toml: machine_toml_path.clone(),
+        };
+
+        let (machine, machine_bytes) =
+            load_and_validate_machine_trust_root(&paths.machine_toml, false).unwrap();
+        let gw_cfg = machine.gateway.clone().unwrap();
+
+        // 0. Hub ceiling guard: a Personal-tier machine MUST be rejected by validate_gateway_hub_config!
+        let mut personal_machine = machine.clone();
+        personal_machine
+            .max_credential_classes
+            .insert(CredentialClass::Personal);
+        assert!(
+            mcpgear_core::policy::validate_gateway_hub_config(&personal_machine, &gw_cfg).is_err(),
+            "gateway hub MUST refuse to start with Personal/Prod credential ceiling"
+        );
+
+        let catalog = paths.load_catalog().unwrap();
+        let http_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let state = Arc::new(DaemonState {
+            cfg: DaemonConfig {
+                paths: paths.clone(),
+                enforce_root_ownership: false,
+                startup_timeout: Duration::from_secs(10),
+                call_timeout: Duration::from_secs(10),
+                idle_exit_secs: None,
+            },
+            machine: machine.clone(),
+            machine_hash: sha256_bytes(&machine_bytes),
+            catalog,
+            profiles: BTreeMap::new(),
+            machine_overlay: MachineGitOverlay::default(),
+            http_client: http_client.clone(),
+            oauth: OAuthFamilyManager::new(paths.oauth_tokens_path()).unwrap(),
+            presence: HumanPresenceGate::from_machine(&machine),
+            tickets: Mutex::new(ConfirmTicketStore::default()),
+            scrubber: RwLock::new(SecretScrubber::new()),
+            breakers: Mutex::new(CircuitBreakerMap::default()),
+            approvals: Mutex::new(ApprovalsStore::default()),
+            mode_b_pool: ModeBStdioPool::new(),
+            last_activity_epoch: AtomicU64::new(0),
+            active_connections: AtomicUsize::new(0),
+        });
+
+        let whois_state = Arc::new(Mutex::new(Err::<AuthenticatedPeer, String>(
+            "unknown peer".into(),
+        )));
+
+        // Sign the live catalog snapshot for `gw-dev` so `readOnlyHint: true` is cryptographically verified!
+        {
+            let resolved_map = state.resolve_servers(None).unwrap();
+            let srv = resolved_map.get("gw-dev").unwrap();
+            let (env_s, _) = state.resolve_server_secrets(srv).await.unwrap();
+            let mut sess = StdioSession::spawn_and_initialize(
+                py_bin,
+                &[mock_server.display().to_string()],
+                &env_s,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            let snap = fetch_live_snapshot_stdio(&mut sess, srv, &state)
+                .await
+                .unwrap();
+            sess.shutdown().await;
+            let signed = mcpgear_core::locks::sign_catalog_snapshot(
+                snap,
+                &key_path,
+                "approver@mcpgear",
+                true,
+            )
+            .unwrap();
+            mcpgear_core::locks::save_signed_lock(
+                &lockfile_path(&paths.locks_dir(), "gw-dev"),
+                &signed,
+            )
+            .unwrap();
+        }
+        let auth = Arc::new(SwitchableWhoIs(Arc::clone(&whois_state)));
+        let (gw_tx, gw_rx) = tokio::sync::oneshot::channel();
+        let bound_addr = run_gateway_server(Arc::clone(&state), gw_cfg, auth, gw_rx)
+            .await
+            .unwrap();
+        let hub_url = format!("http://{bound_addr}");
+
+        // 1. Non-exported endpoint MUST return 404
+        let bad_ep = http_client
+            .post(format!("{hub_url}/v1/gateway/resources/read"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ep.status().as_u16(), 404);
+
+        // 2. Unauthenticated peer MUST be rejected with 403 even with spoofed headers!
+        let unauth = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .header("X-Tailscale-Node", "worker-1.example.ts.net")
+            .header("X-Forwarded-For", "100.64.0.10")
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 403);
+
+        // 3. Wrong-tailnet peer MUST be rejected with 403
+        *whois_state.lock().await = Ok(AuthenticatedPeer {
+            node_name: "worker-1.evil.ts.net".into(),
+            tailnet: "evil.ts.net".into(),
+            user_login: None,
+        });
+        let wrong_tn = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_tn.status().as_u16(), 403);
+
+        // 4. Enrolled read-only peer: tools/list returns ONLY read_issue (confirm & write filtered!)
+        *whois_state.lock().await = Ok(AuthenticatedPeer {
+            node_name: "worker-1.example.ts.net".into(),
+            tailnet: "example.ts.net".into(),
+            user_login: Some("ci@example.com".into()),
+        });
+        let gw_client = GatewayMcpSession::new(
+            http_client.clone(),
+            hub_url.clone(),
+            "gw-dev".into(),
+        );
+        let listed = gw_client
+            .list_tools(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["read_issue"]);
+
+        // 5. Confirm-tier tool MUST be rejected with 403
+        let confirm_res = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/call"))
+            .json(&json!({"server": "gw-dev", "tool": "delete_project", "arguments": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirm_res.status().as_u16(), 403);
+
+        // 6. Write-tier tool on read-only peer (`allow_write = false`) MUST be rejected with 403
+        let write_res = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/call"))
+            .json(&json!({"server": "gw-dev", "tool": "write_comment", "arguments": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(write_res.status().as_u16(), 403);
+
+        // 7. Missing required argument MUST be rejected with 400 BEFORE dispatch
+        let missing_arg = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/call"))
+            .json(&json!({"server": "gw-dev", "tool": "read_issue", "arguments": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_arg.status().as_u16(), 400);
+
+        // 8. Valid read-only call via GatewayMcpSession succeeds, SCRUBS secret, and logs peer attribution!
+        let call_ok = gw_client
+            .call_tool("read_issue", json!({"id": "DEV-42"}), Duration::from_secs(10))
+            .await
+            .unwrap();
+        let sc_str = call_ok.structured_content.unwrap().to_string();
+        assert!(sc_str.contains("DEV-42"));
+        assert!(!sc_str.contains("gw_dev_secret_token_abc_987654"));
+        assert!(sc_str.contains("[REDACTED:gw-dev]"));
+        let audit_text = std::fs::read_to_string(paths.audit_log_path()).unwrap();
+        assert!(audit_text.contains("gateway_peer=worker1(worker-1.example.ts.net)"));
+        assert!(audit_text.contains("tailnet_gateway"));
+
+        // 9. Per-peer rate limit (max_requests_per_minute = 6; we used 5 so 1 more ok, then 429!)
+        let _sixth = gw_client
+            .list_tools(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let rl_resp = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rl_resp.status().as_u16(), 429);
+
+        // 10. Live peer revocation (`enabled = false` in machine.toml) takes effect immediately WITHOUT restart!
+        std::fs::write(&machine_toml_path, make_machine_toml(false, 60)).unwrap();
+        let revoked_resp = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_resp.status().as_u16(), 403);
+
+        let _ = gw_tx.send(());
     }
 }

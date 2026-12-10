@@ -1,0 +1,10 @@
+{
+  "theme": "Default",
+  "selectedAuthType": "oauth-personal",
+  "mcpServers": {
+    "user-gemini-tool": {
+      "command": "/usr/local/bin/gemini-tool",
+      "args": []
+    }
+  }
+}

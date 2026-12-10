@@ -67,11 +67,15 @@ pub enum CatalogIntegrityMode {
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AgentKind {
     Claude,
     Codex,
     Antigravity,
+    Cursor,
+    GeminiCli,
+    OpenCode,
+    Windsurf,
 }
 
 impl AgentKind {
@@ -80,7 +84,23 @@ impl AgentKind {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
+            Self::GeminiCli => "gemini-cli",
+            Self::OpenCode => "opencode",
+            Self::Windsurf => "windsurf",
         }
+    }
+
+    pub fn all() -> [Self; 7] {
+        [
+            Self::Claude,
+            Self::Codex,
+            Self::Antigravity,
+            Self::Cursor,
+            Self::GeminiCli,
+            Self::OpenCode,
+            Self::Windsurf,
+        ]
     }
 }
 
@@ -107,6 +127,51 @@ pub struct MachineConfig {
     pub adapters: AdapterMachineConfigs,
     #[serde(default)]
     pub bindings: BTreeMap<String, ServerBinding>,
+    /// Phase 3 opt-in Option B Tailnet Dev Gateway hub config (requires `--features tailnet-gateway`).
+    /// Structurally restricted to `max_credential_classes <= Dev` (never Personal/Prod!).
+    #[serde(default)]
+    pub gateway: Option<GatewayHubConfig>,
+}
+
+/// Option B Tailnet / Shared Dev Gateway hub configuration (non-Git, machine-local only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayHubConfig {
+    /// Listen socket address (MUST be a Tailnet or loopback IP:port; NEVER `0.0.0.0` or `::`).
+    pub listen_addr: String,
+    /// Optional explicit Tailscale LocalAPI Unix socket path (defaults to platform standard).
+    #[serde(default)]
+    pub tailscale_socket: Option<PathBuf>,
+    /// Required Tailnet MagicDNS suffix (e.g. `tailnet-name.ts.net`) verified against WhoIs.
+    #[serde(default)]
+    pub required_tailnet: Option<String>,
+    /// Machine-local enrolled peer policies keyed by logical peer label.
+    #[serde(default)]
+    pub peers: BTreeMap<String, GatewayPeerPolicy>,
+}
+
+/// Non-Git machine-local per-peer allowlist for Option B Tailnet Dev Gateway.
+/// Read-only by default; `confirm`-tier tools are NEVER exported remotely.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPeerPolicy {
+    /// Exact enrolled Tailscale DNSName (trailing dot optional) or NodeKey verified via WhoIs.
+    pub node_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Read-only by default! Must be explicitly `true` to permit non-readonly allowlisted tools.
+    #[serde(default)]
+    pub allow_write: bool,
+    /// Explicit map of `server_id -> allowed tool names` exported to this peer.
+    #[serde(default)]
+    pub allowed_servers: BTreeMap<String, BTreeSet<String>>,
+    /// Sliding-window per-peer rate limit (requests per minute).
+    #[serde(default = "default_gateway_rpm")]
+    pub max_requests_per_minute: u32,
+}
+
+fn default_gateway_rpm() -> u32 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,7 +203,7 @@ pub struct EnvAllowlist {
     pub vars: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterMachineConfigs {
     #[serde(default)]
@@ -147,6 +212,37 @@ pub struct AdapterMachineConfigs {
     pub codex: ProviderMachineConfig,
     #[serde(default)]
     pub antigravity: ProviderMachineConfig,
+    #[serde(default = "disabled_provider_config")]
+    pub cursor: ProviderMachineConfig,
+    #[serde(default = "disabled_provider_config")]
+    pub gemini_cli: ProviderMachineConfig,
+    #[serde(default = "disabled_provider_config")]
+    pub opencode: ProviderMachineConfig,
+    #[serde(default = "disabled_provider_config")]
+    pub windsurf: ProviderMachineConfig,
+}
+
+impl Default for AdapterMachineConfigs {
+    fn default() -> Self {
+        Self {
+            claude: ProviderMachineConfig::default(),
+            codex: ProviderMachineConfig::default(),
+            antigravity: ProviderMachineConfig::default(),
+            cursor: disabled_provider_config(),
+            gemini_cli: disabled_provider_config(),
+            opencode: disabled_provider_config(),
+            windsurf: disabled_provider_config(),
+        }
+    }
+}
+
+fn disabled_provider_config() -> ProviderMachineConfig {
+    ProviderMachineConfig {
+        enabled: false,
+        config_path: None,
+        skills_dir: None,
+        extra_config_paths: Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +393,11 @@ pub enum TransportSpec {
         url: String,
         #[serde(default)]
         header_refs: BTreeMap<String, String>,
+    },
+    /// Outbound client transport targeting an Option B Tailnet Dev Gateway hub (`credential_class <= Dev`).
+    Gateway {
+        hub_url: String,
+        remote_server: String,
     },
 }
 

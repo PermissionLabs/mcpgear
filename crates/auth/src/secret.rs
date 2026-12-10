@@ -301,6 +301,7 @@ mod tests {
             env_allowlist: EnvAllowlist::default(),
             adapters: AdapterMachineConfigs::default(),
             bindings,
+            gateway: None,
         };
         let mut scrubber = SecretScrubber::new();
         let secret = resolve_secret_ref(&machine, "demo", "exec://echo-broker/api_key", &mut scrubber)

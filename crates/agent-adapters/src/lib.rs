@@ -3,7 +3,9 @@
 
 pub mod antigravity;
 pub mod claude;
+pub mod codegen;
 pub mod codex;
+pub mod extra_adapters;
 pub mod hooks;
 pub mod skills;
 
@@ -51,6 +53,11 @@ pub enum AdapterError {
 pub trait AgentAdapter {
     fn kind(&self) -> AgentKind;
 
+    /// Whether this adapter is enabled on the current host (opt-in editors default to `false`).
+    fn is_enabled(&self, machine: &MachineConfig) -> bool {
+        !self.target_paths(machine).is_empty()
+    }
+
     /// Primary and optional extra config paths for this agent on the current host.
     fn target_paths(&self, machine: &MachineConfig) -> Vec<PathBuf>;
 
@@ -83,5 +90,9 @@ pub fn default_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(claude::ClaudeAdapter),
         Box::new(codex::CodexAdapter),
         Box::new(antigravity::AntigravityAdapter),
+        Box::new(extra_adapters::CursorAdapter),
+        Box::new(extra_adapters::GeminiCliAdapter),
+        Box::new(extra_adapters::OpenCodeAdapter),
+        Box::new(extra_adapters::WindsurfAdapter),
     ]
 }

@@ -289,6 +289,33 @@ lock_write = false
 | `mcpgear permissions export` | v0.2 | Emit Claude Code `PreToolUse` / Codex `hooks.json` rules for `mcpgear call` |
 | `mcpgear trust <repo>` | v0.2 | Pin content hash for a server-defining `.mcpgear.yaml` (human-presence gated) |
 | `mcpgear resources <id>` / `read <id> <uri>` | v0.2 | List and read MCP resources through `mcpgeard` |
+| `mcpgear codegen [--lang py\|ts\|all] [--server <id>]` | v0.3 | Generate thin zero-dependency Python/TypeScript Mode B wrappers (`--stdin --envelope`) |
+
+### Opt-In Additional Agent Adapters (`v0.3`)
+
+In addition to **Claude Code**, **Codex CLI**, and **Antigravity** (enabled by default), `mcpgear` ships opt-in 3-way-merge adapters for **Cursor**, **Gemini CLI**, **OpenCode**, and **Windsurf** (`enabled = false` by default in `machine.toml` so uninstalled editors are never touched):
+
+```toml
+# Enable only the extra editors installed on this machine
+[adapters.cursor]
+enabled = true
+
+[adapters.gemini_cli]
+enabled = true
+
+[adapters.opencode]
+enabled = true
+
+[adapters.windsurf]
+enabled = true
+```
+
+### Feature-Gated Tailnet Dev Gateway (`--features tailnet-gateway`, `v0.3`)
+
+For multi-host dev setups where worker nodes connect to a shared dev-only hub over Tailscale:
+
+- Build with `cargo build --release --features tailnet-gateway`.
+- Hardened hub invariants: hub ceiling MUST be `<= dev` (never `personal`/`prod`), peers are authenticated strictly via Tailscale LocalAPI `WhoIs` (never HTTP headers), narrow `/v1/gateway/tools/{list,call}` surface only, read-only by default (`allow_write = false`), `confirm`-tier tools are never exported remotely, per-peer sliding-window rate limits, egress secret scrubbing, and live narrow-only revocation via `machine.toml`.
 
 ---
 

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use mcpgear_agent_adapters::claude::ClaudeAdapter;
+use mcpgear_agent_adapters::codegen::{CodegenLang, generate_sdk_wrappers};
 use mcpgear_agent_adapters::default_adapters;
 use mcpgear_agent_adapters::hooks::{
     export_permissions_for_agent, render_launchd_plist, render_pretool_guard_script,
@@ -71,6 +72,11 @@ enum CliAgent {
     Claude,
     Codex,
     Antigravity,
+    Cursor,
+    GeminiCli,
+    #[value(name = "opencode")]
+    OpenCode,
+    Windsurf,
 }
 
 impl From<CliAgent> for AgentKind {
@@ -79,6 +85,29 @@ impl From<CliAgent> for AgentKind {
             CliAgent::Claude => AgentKind::Claude,
             CliAgent::Codex => AgentKind::Codex,
             CliAgent::Antigravity => AgentKind::Antigravity,
+            CliAgent::Cursor => AgentKind::Cursor,
+            CliAgent::GeminiCli => AgentKind::GeminiCli,
+            CliAgent::OpenCode => AgentKind::OpenCode,
+            CliAgent::Windsurf => AgentKind::Windsurf,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCodegenLang {
+    #[value(alias = "python")]
+    Py,
+    #[value(alias = "typescript")]
+    Ts,
+    All,
+}
+
+impl From<CliCodegenLang> for CodegenLang {
+    fn from(v: CliCodegenLang) -> Self {
+        match v {
+            CliCodegenLang::Py => CodegenLang::Python,
+            CliCodegenLang::Ts => CodegenLang::TypeScript,
+            CliCodegenLang::All => CodegenLang::All,
         }
     }
 }
@@ -190,6 +219,20 @@ enum Commands {
         raw: bool,
         #[arg(long)]
         envelope: bool,
+    },
+    /// Generate thin Python/TypeScript Mode B SDK wrappers (`mcpgear call --stdin --envelope`)
+    Codegen {
+        /// Language target (`py`, `ts`, or `all`)
+        #[arg(long, value_enum, default_value = "all")]
+        lang: CliCodegenLang,
+        /// Optional single server ID to generate wrappers for
+        #[arg(long)]
+        server: Option<String>,
+        /// Output directory (defaults to `~/.mcpgear/sdk`)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Unified OAuth 2.1 PKCE login, status, and revocation (human-gated)
     Auth {
@@ -428,6 +471,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             raw,
             envelope,
         } => cmd_read(&paths, &server, &uri, max_bytes, raw, envelope).await,
+        Commands::Codegen {
+            lang,
+            server,
+            out,
+            json: as_json,
+        } => cmd_codegen(&paths, lang.into(), server.as_deref(), out.as_deref(), as_json),
         Commands::Auth { action } => cmd_auth(&paths, action).await,
         Commands::Diff {
             server,
@@ -551,6 +600,11 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
 
     let mut binding_errors = Vec::new();
+    if let Some(gw) = &machine.gateway
+        && let Err(e) = mcpgear_core::policy::validate_gateway_hub_config(&machine, gw)
+    {
+        binding_errors.push(format!("gateway: {e}"));
+    }
     for srv in resolved.values() {
         if let mcpgear_core::policy::ServerPolicyStatus::BindingInvalid { reason } = &srv.status {
             binding_errors.push(format!("{}: {reason}", srv.id));
@@ -697,6 +751,9 @@ async fn cmd_sync(
     let mut has_conflicts = false;
 
     for adapter in &adapters {
+        if !adapter.is_enabled(&machine) {
+            continue;
+        }
         provider_skill_dirs.push((adapter.kind(), adapter.skills_dir(&machine)));
         for target in adapter.target_paths(&machine) {
             let rep = adapter.sync_target(
@@ -1662,7 +1719,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 };
                 let url = match &spec.transport {
                     TransportSpec::Http { url, .. } => url.as_str(),
-                    TransportSpec::Stdio { .. } => binding
+                    TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => binding
                         .canonical_origin
                         .as_deref()
                         .unwrap_or("https://localhost"),
@@ -1708,7 +1765,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             // Use the EXACT same resource fallback as `auth login`: binding.resource -> HTTP url -> canonical_origin!
             let url_fallback = catalog.servers.get(&server).and_then(|spec| match &spec.transport {
                 TransportSpec::Http { url, .. } => Some(url.as_str()),
-                TransportSpec::Stdio { .. } => None,
+                TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
             });
             let resource = binding
                 .resource
@@ -2044,6 +2101,9 @@ fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) -> Res
     let adapters = default_adapters();
 
     for adapter in &adapters {
+        if !adapter.is_enabled(&machine) {
+            continue;
+        }
         for target in adapter.target_paths(&machine) {
             if target.exists() {
                 let rep = adapter.rollback_target(&target, &mut state, dry_run)?;
@@ -2097,6 +2157,9 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
             Err(e) => trust_err = Some(e.to_string()),
         }
         for adapter in default_adapters() {
+            if !adapter.is_enabled(machine) {
+                continue;
+            }
             let sdir = adapter.skills_dir(machine);
             foreign_skills.extend(detect_foreign_host_skills(&sdir, &machine.machine_id));
         }
@@ -2142,6 +2205,57 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     } else {
         ExitCode::from(1)
     })
+}
+
+fn cmd_codegen(
+    paths: &McpgearPaths,
+    lang: CodegenLang,
+    filter_server: Option<&str>,
+    out_override: Option<&Path>,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    let catalog = paths.load_catalog()?;
+    let profiles = load_profiles_map(&paths.config_dir);
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let resolved =
+        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+    let approvals = ApprovalsStore::load(&paths.approvals_path()).unwrap_or_default();
+    let out_dir = out_override
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.materialized_dir.join("sdk"));
+
+    let report = generate_sdk_wrappers(&resolved, &approvals, &out_dir, lang, filter_server)?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "out_dir": out_dir.display().to_string(),
+                "written_files": report
+                    .written_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
+            }))?
+        );
+    } else if report.written_files.is_empty() {
+        println!(
+            "No active Mode B servers matched for codegen (out: {}).",
+            out_dir.display()
+        );
+    } else {
+        println!(
+            "Generated {} Mode B SDK wrapper file(s) in {}:",
+            report.written_files.len(),
+            out_dir.display()
+        );
+        for f in &report.written_files {
+            println!("  - {}", f.display());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn load_profiles_map(config_dir: &Path) -> BTreeMap<String, ProfileConfig> {

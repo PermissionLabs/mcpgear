@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "user-windsurf-tool": {
+      "command": "/usr/local/bin/windsurf-tool",
+      "args": ["--serve"]
+    }
+  }
+}

@@ -131,8 +131,8 @@ pub fn export_permissions_for_agent(
             "native_servers": native_servers,
             "data_socket": paths.data_socket().display().to_string(),
         }),
-        AgentKind::Antigravity => json!({
-            "schema_version": "mcpgear.permissions.antigravity.v1",
+        other => json!({
+            "schema_version": format!("mcpgear.permissions.{}.v1", other.as_str()),
             "allowed_mode_b_commands": allow_bash_rules,
             "denied_commands": deny_bash_rules,
             "confirm_tier_tools": confirm_rules,

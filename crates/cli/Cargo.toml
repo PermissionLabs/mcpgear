@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+tailnet-gateway = ["mcpgear-daemon/tailnet-gateway"]
+
 [[bin]]
 name = "mcpgear"
 path = "src/main.rs"

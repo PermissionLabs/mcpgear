@@ -7,6 +7,8 @@
 pub mod audit;
 pub mod breaker;
 pub mod confirm;
+#[cfg(feature = "tailnet-gateway")]
+pub mod gateway;
 pub mod ipc;
 pub mod pool;
 pub mod server;
