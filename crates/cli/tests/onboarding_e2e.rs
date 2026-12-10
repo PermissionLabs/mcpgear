@@ -216,6 +216,41 @@ servers:
     assert!(claude_after_sync["mcpServers"]["user-unmanaged"].is_object());
     assert!(claude_after_sync["mcpServers"]["demo"].is_object());
 
+    // 4b. Re-running `mcpgear sync` with no changes must NOT rewrite any IDE config or skill!
+    let claude_bytes = std::fs::read(home.join(".claude.json")).unwrap();
+    let codex_bytes = std::fs::read(home.join(".codex/config.toml")).unwrap();
+    let ag_bytes = std::fs::read(home.join(".gemini/config/mcp_config.json")).unwrap();
+    let sync2 = mcpgear_cmd(home, &run_dir)
+        .args(["sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        sync2.status.success(),
+        "second sync failed: {}",
+        String::from_utf8_lossy(&sync2.stderr)
+    );
+    let sync2_json: Value = serde_json::from_slice(&sync2.stdout).unwrap();
+    assert_eq!(sync2_json["has_conflicts"], false);
+    assert_eq!(
+        sync2_json["skills_written"].as_array().unwrap().len(),
+        0,
+        "second sync rewrote unchanged skills: {sync2_json}"
+    );
+    for t in sync2_json["targets"].as_array().unwrap() {
+        assert_eq!(t["wrote"], false, "second sync rewrote unchanged target: {t}");
+        assert_eq!(
+            t["changes"].as_array().unwrap().len(),
+            0,
+            "second sync reported noop changes: {t}"
+        );
+    }
+    assert_eq!(std::fs::read(home.join(".claude.json")).unwrap(), claude_bytes);
+    assert_eq!(std::fs::read(home.join(".codex/config.toml")).unwrap(), codex_bytes);
+    assert_eq!(
+        std::fs::read(home.join(".gemini/config/mcp_config.json")).unwrap(),
+        ag_bytes
+    );
+
     // 5. `mcpgear call` AUTO-STARTS mcpgeard without running `mcpgear daemon start`!
     let mut call_child = mcpgear_cmd(home, &run_dir)
         .args(["call", "demo", "hello", "--stdin", "--envelope"])

@@ -126,6 +126,14 @@ Invoke via: `mcpgear call {} <tool> --stdin`\n\n\
     out
 }
 
+fn write_if_changed(path: &Path, content: &[u8]) -> std::io::Result<bool> {
+    if std::fs::read(path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+    atomic_write_preserving_symlink(path, content)?;
+    Ok(true)
+}
+
 /// Materializes `~/.mcpgear/servers/<id>/` and flat per-server `SKILL.md` copies
 /// into each enabled provider's skills directory. Never overwrites user-owned skills.
 pub fn materialize_mode_b(
@@ -153,14 +161,14 @@ pub fn materialize_mode_b(
         if !dry_run {
             std::fs::create_dir_all(&schema_dir)?;
             let tools_md = render_tools_md(srv, approvals);
-            atomic_write_preserving_symlink(&srv_dir.join("TOOLS.md"), tools_md.as_bytes())?;
+            write_if_changed(&srv_dir.join("TOOLS.md"), tools_md.as_bytes())?;
             let manifest = json!({
                 "server_id": srv.id,
                 "host": machine.machine_id,
                 "descriptor_sha256": srv.descriptor_sha256,
                 "allow_tools": srv.allow_tools,
             });
-            atomic_write_preserving_symlink(
+            write_if_changed(
                 &srv_dir.join("manifest.json"),
                 &serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
             )?;
@@ -170,7 +178,7 @@ pub fn materialize_mode_b(
                         let schema_path = schema_dir.join(format!("{}.json", tool.name));
                         let bytes =
                             serde_json::to_vec_pretty(&tool.input_schema).unwrap_or_default();
-                        atomic_write_preserving_symlink(&schema_path, &bytes)?;
+                        write_if_changed(&schema_path, &bytes)?;
                     }
                 }
             }
@@ -199,6 +207,9 @@ pub fn materialize_mode_b(
             }
 
             let content = render_server_skill_md(&machine.machine_id, srv);
+            if std::fs::read(&skill_file).ok().as_deref() == Some(content.as_bytes()) {
+                continue;
+            }
             if !dry_run {
                 std::fs::create_dir_all(&skill_dir)?;
                 atomic_write_preserving_symlink(&skill_file, content.as_bytes())?;

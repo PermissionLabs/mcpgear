@@ -151,8 +151,61 @@ mod tests {
             )
             .unwrap();
         assert!(rep.wrote);
+        assert_eq!(rep.changes.len(), 1);
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
         assert!(parsed["mcpServers"].get("t3-code").is_some());
         assert_eq!(parsed["mcpServers"]["playwright"]["disabled"], json!(false));
+
+        // Second sync must be a strict no-op (wrote=false, changes=0, bytes unchanged)
+        let bytes_before = std::fs::read(&target).unwrap();
+        let rep2 = AntigravityAdapter
+            .sync_target(
+                &target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!rep2.wrote);
+        assert!(rep2.changes.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes_before);
+
+        // Opt-in extra_config_paths (e.g. T3-managed Antigravity profile) is included in target_paths
+        let extra = dir.path().join("t3-antigravity").join("mcp_config.json");
+        let mut machine: MachineConfig = toml::from_str(
+            "schema_version = 1\nmachine_id = \"test-host\"\ntrust_tier = \"personal\"\nmax_credential_classes = [\"public\"]\n",
+        )
+        .unwrap();
+        machine.adapters.antigravity.config_path = Some(target.clone());
+        machine.adapters.antigravity.extra_config_paths = vec![extra.clone()];
+        assert_eq!(
+            AntigravityAdapter.target_paths(&machine),
+            vec![target.clone(), extra.clone()]
+        );
+        let extra_rep = AntigravityAdapter
+            .sync_target(
+                &extra,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(extra_rep.wrote);
+        let extra_rep2 = AntigravityAdapter
+            .sync_target(
+                &extra,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!extra_rep2.wrote);
+        assert!(extra_rep2.changes.is_empty());
     }
 }

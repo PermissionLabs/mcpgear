@@ -3,8 +3,8 @@
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
 use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::{
-    ManagedState, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink, sha256_bytes,
-    three_way_merge_map,
+    ManagedState, MergeChange, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink,
+    sha256_bytes, three_way_merge_map,
 };
 use mcpgear_core::policy::ResolvedServer;
 use serde_json::{Map, Value, json};
@@ -185,14 +185,46 @@ pub(crate) fn sync_json_key(
 
     let ledger = state.targets.get(&key).cloned().unwrap_or_default();
     let outcome = three_way_merge_map(&ledger.owned_entries, &theirs, ours, force_ids);
+    let has_file_mutations = outcome.changes.iter().any(MergeChange::mutates_target);
+    let visible_changes: Vec<MergeChange> = outcome
+        .changes
+        .into_iter()
+        .filter(|c| !c.is_noop())
+        .collect();
 
     if !outcome.conflicts.is_empty() || dry_run {
         return Ok(TargetSyncReport {
             agent,
             target_path: target_path.to_path_buf(),
             dry_run,
-            changes: outcome.changes,
+            changes: visible_changes,
             conflicts: outcome.conflicts,
+            wrote: false,
+        });
+    }
+
+    if !has_file_mutations {
+        // Update ownership ledger only if ownership metadata changed (e.g., dropping
+        // externally deleted entries), without rewriting or creating the IDE config file.
+        if outcome.next_owned != ledger.owned_entries {
+            if outcome.next_owned.is_empty() && !target_path.exists() {
+                state.targets.remove(&key);
+            } else {
+                state.targets.insert(
+                    key,
+                    TargetLedger {
+                        owned_entries: outcome.next_owned,
+                        last_target_sha256: prev_sha,
+                    },
+                );
+            }
+        }
+        return Ok(TargetSyncReport {
+            agent,
+            target_path: target_path.to_path_buf(),
+            dry_run: false,
+            changes: visible_changes,
+            conflicts: Vec::new(),
             wrote: false,
         });
     }
@@ -234,7 +266,7 @@ pub(crate) fn sync_json_key(
         agent,
         target_path: target_path.to_path_buf(),
         dry_run: false,
-        changes: outcome.changes,
+        changes: visible_changes,
         conflicts: Vec::new(),
         wrote: true,
     })
@@ -306,7 +338,59 @@ mod tests {
             json!("/opt/homebrew/bin/mcpgear")
         );
 
-        // Rollback removes playwright while leaving t3-code & projects intact
+        // Second sync with no changes must be a true no-op: no rewrite, no reported changes
+        let bytes_before = std::fs::read(&target).unwrap();
+        let noop_rep = ClaudeAdapter
+            .sync_target(
+                &target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!noop_rep.wrote);
+        assert!(noop_rep.changes.is_empty());
+        assert!(noop_rep.conflicts.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes_before);
+
+        // External edit to managed entry is preserved without rewriting the file
+        let edited_json = r#"{ "z_last": true, "numStartups": 42, "mcpServers": { "t3-code": { "command": "/usr/local/bin/t3-mcp" }, "playwright": { "type": "stdio", "command": "/custom/bin/mcpgear", "args": ["proxy", "playwright"] } } }"#;
+        std::fs::write(&target, edited_json).unwrap();
+        let preserve_rep = ClaudeAdapter
+            .sync_target(
+                &target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!preserve_rep.wrote);
+        assert_eq!(
+            preserve_rep.changes,
+            vec![MergeChange::PreserveExternalEdit {
+                id: "playwright".into()
+            }]
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), edited_json);
+
+        // Re-sync with --force restores managed entry cleanly
+        let forced_rep = ClaudeAdapter
+            .sync_target(
+                &target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &["playwright".to_string()].into_iter().collect(),
+                false,
+            )
+            .unwrap();
+        assert!(forced_rep.wrote);
+
+        // Rollback removes playwright while leaving t3-code & non-MCP state intact
         let rb = ClaudeAdapter
             .rollback_target(&target, &mut state, false)
             .unwrap();
@@ -315,5 +399,21 @@ mod tests {
         assert!(rolled["mcpServers"].get("playwright").is_none());
         assert!(rolled["mcpServers"].get("t3-code").is_some());
         assert_eq!(rolled["numStartups"], json!(42));
+
+        // Empty desired servers must not create a missing config file
+        let missing_target = dir.path().join("never_created.json");
+        let empty_rep = ClaudeAdapter
+            .sync_target(
+                &missing_target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &BTreeMap::new(),
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!empty_rep.wrote);
+        assert!(empty_rep.changes.is_empty());
+        assert!(!missing_target.exists());
     }
 }

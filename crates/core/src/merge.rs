@@ -40,6 +40,21 @@ pub enum MergeChange {
     Noop { id: String },
 }
 
+impl MergeChange {
+    /// Returns `true` if applying this change actually mutates the target provider config file.
+    pub fn mutates_target(&self) -> bool {
+        matches!(
+            self,
+            MergeChange::Insert { .. } | MergeChange::Update { .. } | MergeChange::Delete { .. }
+        )
+    }
+
+    /// Returns `true` if this entry represents an unchanged no-op.
+    pub fn is_noop(&self) -> bool {
+        matches!(self, MergeChange::Noop { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MergeConflict {

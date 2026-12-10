@@ -4,8 +4,8 @@
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
 use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::{
-    ManagedState, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink, sha256_bytes,
-    three_way_merge_map,
+    ManagedState, MergeChange, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink,
+    sha256_bytes, three_way_merge_map,
 };
 use mcpgear_core::policy::ResolvedServer;
 use serde_json::{Map, Value, json};
@@ -147,13 +147,47 @@ fn sync_codex_toml(
     }
 
     let outcome = three_way_merge_map(&ledger.owned_entries, &theirs, &adjusted_ours, force_ids);
+    let has_file_mutations = outcome.changes.iter().any(MergeChange::mutates_target);
+    let visible_changes: Vec<MergeChange> = outcome
+        .changes
+        .iter()
+        .filter(|c| !c.is_noop())
+        .cloned()
+        .collect();
+
     if !outcome.conflicts.is_empty() || dry_run {
         return Ok(TargetSyncReport {
             agent: AgentKind::Codex,
             target_path: target_path.to_path_buf(),
             dry_run,
-            changes: outcome.changes,
+            changes: visible_changes,
             conflicts: outcome.conflicts,
+            wrote: false,
+        });
+    }
+
+    if !has_file_mutations {
+        // Persist ownership updates (e.g., adopted Codex `enabled = false` or externally
+        // deleted entries) without rewriting or creating `config.toml`.
+        if outcome.next_owned != ledger.owned_entries {
+            if outcome.next_owned.is_empty() && !target_path.exists() {
+                state.targets.remove(&key);
+            } else {
+                state.targets.insert(
+                    key,
+                    TargetLedger {
+                        owned_entries: outcome.next_owned,
+                        last_target_sha256: prev_sha,
+                    },
+                );
+            }
+        }
+        return Ok(TargetSyncReport {
+            agent: AgentKind::Codex,
+            target_path: target_path.to_path_buf(),
+            dry_run: false,
+            changes: visible_changes,
+            conflicts: Vec::new(),
             wrote: false,
         });
     }
@@ -167,7 +201,6 @@ fn sync_codex_toml(
     }
 
     if let Some(mcp_tbl) = doc.get_mut("mcp_servers").and_then(Item::as_table_mut) {
-        use mcpgear_core::merge::MergeChange;
         for ch in &outcome.changes {
             match ch {
                 MergeChange::Delete { id } => {
@@ -218,7 +251,7 @@ fn sync_codex_toml(
         agent: AgentKind::Codex,
         target_path: target_path.to_path_buf(),
         dry_run: false,
-        changes: outcome.changes,
+        changes: visible_changes,
         conflicts: Vec::new(),
         wrote: true,
     })
@@ -356,6 +389,44 @@ mod tests {
         assert!(after.contains("[mcp_servers.playwright]"));
         assert!(after.contains("disabled_tools = [\"browser_evaluate\"]"));
 
+        // Second sync with no changes must not rewrite config.toml or report changes
+        let bytes_before = std::fs::read(&target).unwrap();
+        let noop_rep = CodexAdapter
+            .sync_target(
+                &target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!noop_rep.wrote);
+        assert!(noop_rep.changes.is_empty());
+        assert!(noop_rep.conflicts.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes_before);
+
+        // Adopting Codex UI `enabled = false` updates ledger without rewriting config.toml
+        let disabled_toml = after.replace("enabled = true", "enabled = false");
+        std::fs::write(&target, &disabled_toml).unwrap();
+        let adopt_disabled = CodexAdapter
+            .sync_target(
+                &target,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &servers,
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!adopt_disabled.wrote);
+        assert!(adopt_disabled.changes.is_empty());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), disabled_toml);
+        assert_eq!(
+            state.targets[&target.display().to_string()].owned_entries["playwright"]["enabled"],
+            json!(false)
+        );
+
         // Rollback removes playwright while keeping comment & t3-code intact
         let rb = CodexAdapter
             .rollback_target(&target, &mut state, false)
@@ -365,5 +436,21 @@ mod tests {
         assert!(rolled.contains("# User Codex CLI configuration"));
         assert!(rolled.contains("[mcp_servers.t3-code]"));
         assert!(!rolled.contains("[mcp_servers.playwright]"));
+
+        // Empty desired servers must not create a missing config.toml
+        let missing = dir.path().join("missing_config.toml");
+        let empty_rep = CodexAdapter
+            .sync_target(
+                &missing,
+                Path::new("/opt/homebrew/bin/mcpgear"),
+                &BTreeMap::new(),
+                &mut state,
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+        assert!(!empty_rep.wrote);
+        assert!(empty_rep.changes.is_empty());
+        assert!(!missing.exists());
     }
 }
