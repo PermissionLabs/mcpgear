@@ -1,27 +1,38 @@
 //! OS human-presence verification for `confirm`-tier tools and human-gated
-//! control operations (`v0.2`).
+//! control operations (`v0.2+`).
 //!
 //! Security invariants:
 //! - NEVER rely on TTY presence or Unix socket separation alone.
 //! - On headless / CI hosts (`machine.headless == true` or `DevHeadless | Ci`):
 //!   interactive human presence is unavailable and ALWAYS degrades to `Denied`.
-//! - On macOS desktop: invokes native `LocalAuthentication` (`LAContext`) via
-//!   `/usr/bin/osascript -l JavaScript` with `touchIDAuthenticationAllowableReuseDuration = 0`
-//!   (forcing fresh biometric/password authentication) and an operation-specific
-//!   `localizedReason` showing the exact operation, server, summary, and `args_sha256`
-//!   (passed via environment variable to prevent any script injection).
+//! - On macOS desktop: invokes native `LocalAuthentication.framework` (`LAContext`)
+//!   directly via Objective-C FFI (`src/macos_auth.m`, zero `osascript` subprocess)
+//!   with `touchIDAuthenticationAllowableReuseDuration = 0.0` (forcing fresh biometric
+//!   or password authentication) and an operation-specific `localizedReason` showing
+//!   the exact operation, server, summary, and `args_sha256`.
 //! - On Linux desktop: invokes `/usr/bin/pkcheck` with dedicated action
 //!   `dev.mcpgear.human-presence` and explicit `--detail` fields (never generic `policykit.exec`).
 
 use mcpgear_core::config::{MachineConfig, TrustTier};
+#[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::process::Stdio;
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresenceOutcome {
     Approved { method: String },
     Denied { reason: String },
+}
+
+/// Non-prompting availability probe result for `mcpgear doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateAvailability {
+    Available { method: String },
+    HeadlessDisabled,
+    Unavailable { reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -34,10 +45,10 @@ pub struct PresencePrompt {
 
 impl PresencePrompt {
     pub fn format_reason(&self) -> String {
-        let short_hash: String = self.args_sha256.chars().take(16).collect();
+        let short_digest = &self.args_sha256[..16.min(self.args_sha256.len())];
         format!(
-            "mcpgear approve {} on '{}' — {} (digest: {})",
-            self.operation, self.server, self.summary, short_hash
+            "mcpgear {}: server={} · {} [digest {}]",
+            self.operation, self.server, self.summary, short_digest
         )
     }
 }
@@ -70,10 +81,40 @@ impl HumanPresenceGate {
     }
 
     #[cfg(test)]
-    pub fn for_test(allow: bool) -> Self {
+    pub fn with_test_override(allow: bool) -> Self {
         Self {
             headless_deny: false,
             test_override: Some(allow),
+        }
+    }
+
+    /// Checks whether the OS human-presence gate can evaluate prompts on this host
+    /// WITHOUT displaying any interactive dialog (used by `mcpgear doctor`).
+    pub fn probe_availability(&self) -> GateAvailability {
+        if self.headless_deny {
+            return GateAvailability::HeadlessDisabled;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            probe_macos_local_auth()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if Path::new("/usr/bin/pkcheck").exists() {
+                GateAvailability::Available {
+                    method: "linux_polkit_mcpgear".into(),
+                }
+            } else {
+                GateAvailability::Unavailable {
+                    reason: "polkit /usr/bin/pkcheck not found".into(),
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            GateAvailability::Unavailable {
+                reason: "OS human presence is unsupported on this platform".into(),
+            }
         }
     }
 
@@ -119,73 +160,116 @@ impl HumanPresenceGate {
 }
 
 #[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn mcpgear_macos_can_evaluate_auth(err_buf: *mut std::ffi::c_char, err_buf_len: usize) -> i32;
+    fn mcpgear_macos_evaluate_auth(
+        reason_utf8: *const std::ffi::c_char,
+        timeout_secs: u64,
+        err_buf: *mut std::ffi::c_char,
+        err_buf_len: usize,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+fn read_c_err_buf(buf: &[u8]) -> String {
+    let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..nul_pos]).trim().to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn is_ssh_non_gui_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some() && std::env::var_os("TERM_PROGRAM").is_none()
+}
+
+#[cfg(target_os = "macos")]
+pub fn probe_macos_local_auth() -> GateAvailability {
+    if is_ssh_non_gui_session() {
+        return GateAvailability::Unavailable {
+            reason: "macOS LocalAuthentication requires an interactive desktop session (SSH detected)".into(),
+        };
+    }
+    let mut err_buf = [0u8; 512];
+    // SAFETY: `err_buf` is valid writable memory of length `err_buf.len()`; the Objective-C
+    // function writes a NUL-terminated UTF-8 error description within bounds.
+    let rc = unsafe {
+        mcpgear_macos_can_evaluate_auth(err_buf.as_mut_ptr() as *mut std::ffi::c_char, err_buf.len())
+    };
+    if rc == 0 {
+        GateAvailability::Available {
+            method: "macos_local_authentication".into(),
+        }
+    } else {
+        let detail = read_c_err_buf(&err_buf);
+        GateAvailability::Unavailable {
+            reason: if detail.is_empty() {
+                "macOS LocalAuthentication policy unavailable".into()
+            } else {
+                format!("macOS LocalAuthentication unavailable: {detail}")
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn verify_macos(prompt: &PresencePrompt) -> PresenceOutcome {
-    // Reject if running outside an interactive Aqua GUI session (e.g., SSH/launchd daemon).
-    if std::env::var_os("SSH_CONNECTION").is_some() && std::env::var_os("TERM_PROGRAM").is_none() {
+    if is_ssh_non_gui_session() {
         return PresenceOutcome::Denied {
             reason: "macOS LocalAuthentication requires an interactive desktop session (SSH detected)".into(),
         };
     }
 
-    let osascript_bin = "/usr/bin/osascript";
-    if !Path::new(osascript_bin).exists() {
+    let sanitized_reason = prompt.format_reason().replace('\0', " ");
+    let Ok(c_reason) = std::ffi::CString::new(sanitized_reason) else {
         return PresenceOutcome::Denied {
-            reason: "macOS /usr/bin/osascript unavailable for LocalAuthentication".into(),
+            reason: "invalid prompt text for macOS LocalAuthentication".into(),
         };
-    }
+    };
 
-    // Native macOS LocalAuthentication (`LAContext`) via JXA:
-    // - `touchIDAuthenticationAllowableReuseDuration = 0` forces FRESH auth every time!
-    // - Displays exact operation-specific `localizedReason` read from env (no string interpolation).
-    const JXA_LOCAL_AUTH: &str = r#"
-ObjC.import('Foundation');
-ObjC.import('LocalAuthentication');
-ObjC.import('stdlib');
+    let eval_fut = tokio::task::spawn_blocking(move || {
+        let mut err_buf = [0u8; 512];
+        // SAFETY: `c_reason` is a valid NUL-terminated C string and `err_buf` is valid
+        // writable memory of length `err_buf.len()`.
+        let rc = unsafe {
+            mcpgear_macos_evaluate_auth(
+                c_reason.as_ptr(),
+                60,
+                err_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                err_buf.len(),
+            )
+        };
+        (rc, read_c_err_buf(&err_buf))
+    });
 
-var reason = $.NSProcessInfo.processInfo.environment.objectForKey('MCPGEAR_AUTH_REASON');
-if (!reason || reason.isNil()) { $.exit(2); }
-
-var ctx = $.LAContext.alloc.init;
-ctx.touchIDAuthenticationAllowableReuseDuration = 0;
-
-var policy = 2; // LAPolicyDeviceOwnerAuthentication (Touch ID / system password)
-var canErr = Ref();
-if (!ctx.canEvaluatePolicyError(policy, canErr)) {
-    $.exit(3);
-}
-
-var sem = $.dispatch_semaphore_create(0);
-var approved = false;
-ctx.evaluatePolicyLocalizedReasonReply(policy, reason, function(success, err) {
-    approved = Boolean(success);
-    $.dispatch_semaphore_signal(sem);
-});
-$.dispatch_semaphore_wait(sem, $.dispatch_time(0, 60 * 1000000000));
-$.exit(approved ? 0 : 1);
-"#;
-
-    let reason = prompt.format_reason();
-    let mut cmd = Command::new(osascript_bin);
-    cmd.args(["-l", "JavaScript", "-e", JXA_LOCAL_AUTH])
-        .env("MCPGEAR_AUTH_REASON", reason)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    match tokio::time::timeout(std::time::Duration::from_secs(65), cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => PresenceOutcome::Approved {
+    match tokio::time::timeout(std::time::Duration::from_secs(65), eval_fut).await {
+        Ok(Ok((0, _))) => PresenceOutcome::Approved {
             method: "macos_local_authentication".into(),
         },
-        Ok(Ok(out)) => PresenceOutcome::Denied {
-            reason: format!(
-                "macOS LocalAuthentication rejected (exit {:?}): {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
+        Ok(Ok((1, detail))) => PresenceOutcome::Denied {
+            reason: if detail.is_empty() {
+                "macOS LocalAuthentication cancelled or rejected by user".into()
+            } else {
+                format!("macOS LocalAuthentication rejected: {detail}")
+            },
+        },
+        Ok(Ok((2, detail))) => PresenceOutcome::Denied {
+            reason: if detail.is_empty() {
+                "macOS LocalAuthentication unavailable on this session".into()
+            } else {
+                format!("macOS LocalAuthentication unavailable: {detail}")
+            },
+        },
+        Ok(Ok((3, _))) => PresenceOutcome::Denied {
+            reason: "macOS LocalAuthentication prompt timed out after 60s".into(),
+        },
+        Ok(Ok((code, detail))) => PresenceOutcome::Denied {
+            reason: if detail.is_empty() {
+                format!("macOS LocalAuthentication error (code {code})")
+            } else {
+                format!("macOS LocalAuthentication error (code {code}): {detail}")
+            },
         },
         Ok(Err(e)) => PresenceOutcome::Denied {
-            reason: format!("failed to invoke LocalAuthentication: {e}"),
+            reason: format!("macOS LocalAuthentication worker failed: {e}"),
         },
         Err(_) => PresenceOutcome::Denied {
             reason: "macOS LocalAuthentication prompt timed out".into(),
@@ -267,6 +351,7 @@ mod tests {
         };
         let gate = HumanPresenceGate::from_machine(&machine);
         assert!(gate.is_headless_denied());
+        assert_eq!(gate.probe_availability(), GateAvailability::HeadlessDisabled);
         let prompt = PresencePrompt {
             operation: "call".into(),
             server: "sentry-dev".into(),
@@ -278,5 +363,23 @@ mod tests {
         assert!(prompt.format_reason().contains("abcdef0123456789"));
         let res = gate.verify(&prompt).await;
         assert!(matches!(res, PresenceOutcome::Denied { .. }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_local_auth_probe_links_and_runs_without_prompting() {
+        // Non-prompting native LAContext::canEvaluatePolicy check: verifies Objective-C FFI
+        // compiles, links LocalAuthentication.framework, and returns a structured result
+        // (either Available on desktop Macs or Unavailable on headless/CI macOS runners).
+        let res = probe_macos_local_auth();
+        match res {
+            GateAvailability::Available { method } => {
+                assert_eq!(method, "macos_local_authentication");
+            }
+            GateAvailability::Unavailable { reason } => {
+                assert!(!reason.is_empty());
+            }
+            GateAvailability::HeadlessDisabled => panic!("unexpected HeadlessDisabled"),
+        }
     }
 }

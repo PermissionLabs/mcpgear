@@ -13,9 +13,9 @@ use mcpgear_agent_adapters::import::{
 };
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
-    HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome, PresencePrompt,
-    build_oauth_http_client, compute_family_id, compute_identity_digest, probe_oauth_discovery,
-    run_oauth_login, sanitize_remote_display,
+    GateAvailability, HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome,
+    PresencePrompt, build_oauth_http_client, compute_family_id, compute_identity_digest,
+    probe_oauth_discovery, run_oauth_login, sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -2744,11 +2744,27 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let mut trust_err = None;
     let mut foreign_skills = Vec::new();
     let mut mcpjson_shadows = Vec::new();
+    let mut gate_status = "unknown".to_string();
+    let mut gate_detail: Option<String> = None;
 
     if let Ok(machine) = &machine_res {
         match validate_machine_trust_root(machine, &paths.machine_toml, true) {
             Ok(()) => trust_ok = true,
             Err(e) => trust_err = Some(e.to_string()),
+        }
+        match HumanPresenceGate::from_machine(machine).probe_availability() {
+            GateAvailability::Available { method } => {
+                gate_status = "ok".into();
+                gate_detail = Some(method);
+            }
+            GateAvailability::HeadlessDisabled => {
+                gate_status = "headless_disabled".into();
+                gate_detail = Some("confirm/human-gated writes disabled on headless host".into());
+            }
+            GateAvailability::Unavailable { reason } => {
+                gate_status = "unavailable".into();
+                gate_detail = Some(reason);
+            }
         }
         for adapter in default_adapters() {
             if !adapter.is_enabled(machine) {
@@ -2771,6 +2787,8 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         "machine_toml": paths.machine_toml.display().to_string(),
         "trust_root_ok": trust_ok,
         "trust_root_error": trust_err,
+        "human_presence_gate": gate_status,
+        "human_presence_detail": gate_detail,
         "mcpjson_shadows_in_cwd": mcpjson_shadows,
         "foreign_host_skills": foreign_skills.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     });
@@ -2785,6 +2803,18 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         println!("  trust root:   {} ({})", paths.machine_toml.display(), if trust_ok { "OK" } else { "ERROR" });
         if let Some(e) = &trust_err {
             println!("    detail:     {e}");
+        }
+        match gate_status.as_str() {
+            "ok" => println!(
+                "  human gate:   OK ({})",
+                gate_detail.as_deref().unwrap_or("native")
+            ),
+            "headless_disabled" => println!("  human gate:   headless (interactive confirm disabled)"),
+            "unavailable" => println!(
+                "  human gate:   WARNING: unavailable ({})",
+                gate_detail.as_deref().unwrap_or("unknown")
+            ),
+            _ => {}
         }
         if !mcpjson_shadows.is_empty() {
             println!("  WARNING: .mcp.json in CWD shadows managed servers: {:?}", mcpjson_shadows);
