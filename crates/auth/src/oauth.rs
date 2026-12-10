@@ -364,7 +364,30 @@ pub struct OAuthFamilyRecord {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Validates and normalizes an optional human-friendly OAuth account label (non-secret metadata).
+pub fn sanitize_account_label(raw: &str) -> Result<String, OAuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OAuthError::InvalidBinding(
+            "account label cannot be empty".into(),
+        ));
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(OAuthError::InvalidBinding(
+            "account label exceeds 64 character limit".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(OAuthError::InvalidBinding(
+            "account label contains control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 impl OAuthFamilyRecord {
@@ -373,6 +396,11 @@ impl OAuthFamilyRecord {
             Some(exp) => Utc::now() + Duration::seconds(REFRESH_SKEW_SECS) < exp,
             None => true,
         }
+    }
+
+    pub fn expires_at_short(&self) -> Option<String> {
+        self.expires_at
+            .map(|d| d.format("%Y-%m-%dT%H:%MZ").to_string())
     }
 }
 
@@ -747,8 +775,11 @@ fn default_device_interval() -> u64 {
     5
 }
 
+const MCPGEAR_USER_AGENT: &str = concat!("mcpgear/", env!("CARGO_PKG_VERSION"));
+
 pub fn build_oauth_http_client() -> Result<reqwest::Client, OAuthError> {
     reqwest::Client::builder()
+        .user_agent(MCPGEAR_USER_AGENT)
         .timeout(std::time::Duration::from_secs(OAUTH_HTTP_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -953,6 +984,7 @@ async fn build_pinned_discovery_client(
             return Err("refused loopback discovery target from non-loopback resource".into());
         }
         return reqwest::Client::builder()
+            .user_agent(MCPGEAR_USER_AGENT)
             .timeout(std::time::Duration::from_secs(DISCOVERY_PER_REQ_TIMEOUT_SECS))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -978,6 +1010,7 @@ async fn build_pinned_discovery_client(
         }
     }
     reqwest::Client::builder()
+        .user_agent(MCPGEAR_USER_AGENT)
         .timeout(std::time::Duration::from_secs(DISCOVERY_PER_REQ_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host_unbracketed, &resolved)
@@ -1455,7 +1488,9 @@ pub async fn run_oauth_login(
     quirk: Option<&OAuthProviderQuirk>,
     headless_relay: bool,
     daemon_instance: &str,
+    account_label: Option<&str>,
 ) -> Result<OAuthFamilyRecord, OAuthError> {
+    let sanitized_label = account_label.map(sanitize_account_label).transpose()?;
     let expected_issuer = binding
         .issuer
         .as_deref()
@@ -1764,6 +1799,7 @@ pub async fn run_oauth_login(
             .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
             .unwrap_or(effective_scopes),
         verified_subject,
+        account_label: sanitized_label,
         updated_at: Utc::now(),
     };
 
@@ -2000,6 +2036,7 @@ mod tests {
             expires_at: Some(Utc::now() + Duration::hours(1)),
             scopes: vec!["read".into()],
             verified_subject: Some("acct-prod".into()),
+            account_label: None,
             updated_at: Utc::now(),
         };
         mgr.commit_record(rec, None).await.unwrap();
@@ -2047,6 +2084,7 @@ mod tests {
             expires_at: Some(Utc::now() + Duration::hours(1)),
             scopes: vec!["read".into()],
             verified_subject: Some("dev-1".into()),
+            account_label: None,
             updated_at: Utc::now(),
         };
         let saved1 = mgr.commit_record(rec, None).await.unwrap();
@@ -2115,6 +2153,11 @@ mod tests {
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("user-agent: mcpgear/")),
+                    "expected explicit User-Agent header, got:\n{req}"
+                );
                 let path = req
                     .lines()
                     .next()
@@ -2156,5 +2199,16 @@ mod tests {
         assert!(report.warnings.is_empty());
 
         srv.abort();
+    }
+
+    #[test]
+    fn sanitize_account_label_accepts_safe_labels_and_rejects_invalid() {
+        assert_eq!(
+            sanitize_account_label("  work-linear  ").unwrap(),
+            "work-linear"
+        );
+        assert!(sanitize_account_label("   ").is_err());
+        assert!(sanitize_account_label("bad\nlabel").is_err());
+        assert!(sanitize_account_label(&"a".repeat(65)).is_err());
     }
 }

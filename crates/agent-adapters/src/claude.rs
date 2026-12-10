@@ -59,10 +59,18 @@ impl AgentAdapter for ClaudeAdapter {
             .adapters
             .claude
             .config_path
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".claude.json"));
         let mut paths = vec![primary];
-        paths.extend(machine.adapters.claude.extra_config_paths.clone());
+        paths.extend(
+            machine
+                .adapters
+                .claude
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         paths
     }
 
@@ -72,7 +80,8 @@ impl AgentAdapter for ClaudeAdapter {
             .adapters
             .claude
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".claude").join("skills"))
     }
 

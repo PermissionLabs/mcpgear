@@ -345,7 +345,37 @@ servers:
     assert!(plist_txt.contains("SuccessfulExit"));
     assert!(!plist_txt.contains("--idle-exit-secs"));
 
-    // 9. `mcpgear codegen --lang all` + `mcpgear doctor`
+    // 9. `mcpgear --version` includes build SHA, `adopt` validates catalog, `codegen` & `doctor` work
+    let ver = mcpgear_cmd(home, &run_dir)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(ver.status.success());
+    let ver_txt = String::from_utf8(ver.stdout).unwrap();
+    assert!(
+        ver_txt.starts_with("mcpgear 0.3.0 ("),
+        "expected git SHA in --version output, got: {ver_txt}"
+    );
+
+    // Adopting an unenrolled ID must fail closed so `sync --force` cannot delete unmanaged entries!
+    let adopt_missing = mcpgear_cmd(home, &run_dir)
+        .args(["adopt", "does-not-exist", "--agent", "all"])
+        .output()
+        .unwrap();
+    assert!(!adopt_missing.status.success());
+
+    // Adopting an enrolled server with `--agent all` succeeds idempotently across enabled providers
+    let adopt_demo = mcpgear_cmd(home, &run_dir)
+        .args(["adopt", "demo", "--agent", "all"])
+        .output()
+        .unwrap();
+    assert!(
+        adopt_demo.status.success(),
+        "adopt demo --agent all failed: {}",
+        String::from_utf8_lossy(&adopt_demo.stderr)
+    );
+
+    // 9b. `mcpgear codegen --lang all` + `mcpgear doctor`
     let cg = mcpgear_cmd(home, &run_dir)
         .args(["codegen", "--lang", "all"])
         .output()
@@ -615,6 +645,48 @@ url = "https://other.example.com/mcp"
         .output()
         .unwrap();
     assert!(!rem_missing.status.success());
+
+    // `mcpgear add --label` validates label early, and `--auth auto` fallback warns in notices
+    let bad_label = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http-bad",
+            "http://127.0.0.1:54321/mcp",
+            "--label",
+            "   ",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_label.status.success());
+
+    let auto_fallback = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http-auto",
+            "http://127.0.0.1:1/mcp",
+            "--credential-class",
+            "public",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        auto_fallback.status.success(),
+        "add auto fallback --dry-run failed: {}",
+        String::from_utf8_lossy(&auto_fallback.stderr)
+    );
+    let auto_val: Value = serde_json::from_slice(&auto_fallback.stdout).unwrap();
+    assert_eq!(auto_val["server"]["auth"]["type"], "none");
+    assert!(
+        auto_val["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("auth=none")),
+        "expected auth=none fallback notice in: {auto_val}"
+    );
 
     // Confirm zero writes after all --dry-run commands
     assert_eq!(

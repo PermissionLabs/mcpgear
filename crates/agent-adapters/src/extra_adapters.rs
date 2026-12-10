@@ -46,10 +46,18 @@ impl AgentAdapter for CursorAdapter {
             .adapters
             .cursor
             .config_path
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".cursor").join("mcp.json"));
         let mut out = vec![primary];
-        out.extend(machine.adapters.cursor.extra_config_paths.clone());
+        out.extend(
+            machine
+                .adapters
+                .cursor
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         out
     }
 
@@ -59,7 +67,8 @@ impl AgentAdapter for CursorAdapter {
             .adapters
             .cursor
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".cursor").join("skills"))
     }
 
@@ -131,10 +140,18 @@ impl AgentAdapter for GeminiCliAdapter {
             .adapters
             .gemini_cli
             .config_path
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".gemini").join("settings.json"));
         let mut out = vec![primary];
-        out.extend(machine.adapters.gemini_cli.extra_config_paths.clone());
+        out.extend(
+            machine
+                .adapters
+                .gemini_cli
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         out
     }
 
@@ -144,7 +161,8 @@ impl AgentAdapter for GeminiCliAdapter {
             .adapters
             .gemini_cli
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".gemini").join("skills"))
     }
 
@@ -227,10 +245,18 @@ impl AgentAdapter for OpenCodeAdapter {
             .adapters
             .opencode
             .config_path
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".config").join("opencode").join("opencode.json"));
         let mut out = vec![primary];
-        out.extend(machine.adapters.opencode.extra_config_paths.clone());
+        out.extend(
+            machine
+                .adapters
+                .opencode
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         out
     }
 
@@ -240,7 +266,8 @@ impl AgentAdapter for OpenCodeAdapter {
             .adapters
             .opencode
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".config").join("opencode").join("skills"))
     }
 
@@ -323,10 +350,18 @@ impl AgentAdapter for WindsurfAdapter {
             .adapters
             .windsurf
             .config_path
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".codeium").join("windsurf").join("mcp_config.json"));
         let mut out = vec![primary];
-        out.extend(machine.adapters.windsurf.extra_config_paths.clone());
+        out.extend(
+            machine
+                .adapters
+                .windsurf
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         out
     }
 
@@ -336,7 +371,8 @@ impl AgentAdapter for WindsurfAdapter {
             .adapters
             .windsurf
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".codeium").join("windsurf").join("skills"))
     }
 

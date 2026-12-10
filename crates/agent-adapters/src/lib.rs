@@ -93,6 +93,20 @@ pub trait AgentAdapter {
     ) -> Result<TargetSyncReport, AdapterError>;
 }
 
+/// Expands a leading `~` or `~/` path prefix using the current user's home directory.
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}
+
 pub fn default_adapters() -> Vec<Box<dyn AgentAdapter>> {
     vec![
         Box::new(claude::ClaudeAdapter),
@@ -103,4 +117,23 @@ pub fn default_adapters() -> Vec<Box<dyn AgentAdapter>> {
         Box::new(extra_adapters::OpenCodeAdapter),
         Box::new(extra_adapters::WindsurfAdapter),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_expands_home_and_leaves_absolute_paths_untouched() {
+        let abs = Path::new("/tmp/custom/mcp_config.json");
+        assert_eq!(expand_tilde(abs), abs);
+        let rel = Path::new("relative/path.json");
+        assert_eq!(expand_tilde(rel), rel);
+        let tilde_sub = Path::new("~/.gemini/config/mcp_config.json");
+        let expanded = expand_tilde(tilde_sub);
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expanded, home.join(".gemini/config/mcp_config.json"));
+            assert_eq!(expand_tilde(Path::new("~")), home);
+        }
+    }
 }

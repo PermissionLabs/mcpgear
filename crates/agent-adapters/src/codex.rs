@@ -38,16 +38,29 @@ impl AgentAdapter for CodexAdapter {
         if !machine.adapters.codex.enabled {
             return Vec::new();
         }
-        let primary = machine.adapters.codex.config_path.clone().unwrap_or_else(|| {
-            if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
-                PathBuf::from(codex_home).join("config.toml")
-            } else {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                home.join(".codex").join("config.toml")
-            }
-        });
+        let primary = machine
+            .adapters
+            .codex
+            .config_path
+            .as_deref()
+            .map(crate::expand_tilde)
+            .unwrap_or_else(|| {
+                if let Some(codex_home) = std::env::var_os("CODEX_HOME") {
+                    PathBuf::from(codex_home).join("config.toml")
+                } else {
+                    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                    home.join(".codex").join("config.toml")
+                }
+            });
         let mut paths = vec![primary];
-        paths.extend(machine.adapters.codex.extra_config_paths.clone());
+        paths.extend(
+            machine
+                .adapters
+                .codex
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         paths
     }
 
@@ -57,7 +70,8 @@ impl AgentAdapter for CodexAdapter {
             .adapters
             .codex
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".agents").join("skills"))
     }
 

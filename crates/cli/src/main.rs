@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use mcpgear_agent_adapters::claude::ClaudeAdapter;
 use mcpgear_agent_adapters::codegen::{CodegenLang, generate_sdk_wrappers};
-use mcpgear_agent_adapters::default_adapters;
+use mcpgear_agent_adapters::{default_adapters, expand_tilde};
 use mcpgear_agent_adapters::hooks::{
     export_permissions_for_agent, render_launchd_plist, render_pretool_guard_script,
     render_systemd_units,
@@ -16,7 +16,7 @@ use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mod
 use mcpgear_auth::{
     GateAvailability, HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome,
     PresencePrompt, build_oauth_http_client, compute_family_id, compute_identity_digest,
-    probe_oauth_discovery, run_oauth_login, sanitize_remote_display,
+    probe_oauth_discovery, run_oauth_login, sanitize_account_label, sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -25,7 +25,7 @@ use mcpgear_core::locks::{
     sign_catalog_snapshot, verify_signed_lock,
 };
 use mcpgear_core::merge::{
-    ManagedState, MergeChange, atomic_write_preserving_symlink, sha256_bytes,
+    ManagedState, MergeChange, MergeConflict, atomic_write_preserving_symlink, sha256_bytes,
 };
 use mcpgear_core::policy::{
     is_safe_oauth_url_chars, resolve_effective_servers, validate_machine_trust_root,
@@ -50,7 +50,7 @@ use tokio::net::UnixStream;
 #[derive(Parser)]
 #[command(
     name = "mcpgear",
-    version,
+    version = env!("MCPGEAR_BUILD_VERSION"),
     about = "Ultra-lightweight Rust switchgear for MCP across Claude Code, Codex CLI, and Antigravity"
 )]
 struct Cli {
@@ -97,6 +97,34 @@ impl From<CliAgent> for AgentKind {
             CliAgent::GeminiCli => AgentKind::GeminiCli,
             CliAgent::OpenCode => AgentKind::OpenCode,
             CliAgent::Windsurf => AgentKind::Windsurf,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliAdoptAgent {
+    All,
+    Claude,
+    Codex,
+    Antigravity,
+    Cursor,
+    GeminiCli,
+    #[value(name = "opencode")]
+    OpenCode,
+    Windsurf,
+}
+
+impl CliAdoptAgent {
+    fn into_single(self) -> Option<AgentKind> {
+        match self {
+            CliAdoptAgent::All => None,
+            CliAdoptAgent::Claude => Some(AgentKind::Claude),
+            CliAdoptAgent::Codex => Some(AgentKind::Codex),
+            CliAdoptAgent::Antigravity => Some(AgentKind::Antigravity),
+            CliAdoptAgent::Cursor => Some(AgentKind::Cursor),
+            CliAdoptAgent::GeminiCli => Some(AgentKind::GeminiCli),
+            CliAdoptAgent::OpenCode => Some(AgentKind::OpenCode),
+            CliAdoptAgent::Windsurf => Some(AgentKind::Windsurf),
         }
     }
 }
@@ -214,6 +242,9 @@ enum Commands {
         /// Optional pinned expected OAuth2 tenant/org ID
         #[arg(long)]
         expected_tenant_id: Option<String>,
+        /// Optional human-friendly non-secret account label (e.g. work, personal)
+        #[arg(long)]
+        label: Option<String>,
         /// Skip immediate browser OAuth login after adding an OAuth2 server
         #[arg(long)]
         no_login: bool,
@@ -311,7 +342,7 @@ enum Commands {
     Adopt {
         server: String,
         #[arg(long, value_enum)]
-        agent: CliAgent,
+        agent: CliAdoptAgent,
     },
     /// Show server exposure mode, policy status, and daemon health
     Status {
@@ -490,6 +521,9 @@ enum AuthAction {
         all: bool,
         #[arg(long)]
         headless: bool,
+        /// Optional human-friendly non-secret account label (e.g. work, personal)
+        #[arg(long)]
+        label: Option<String>,
     },
     /// Show OAuth refresh-token family status (never prints tokens)
     Status {
@@ -554,6 +588,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             expected_email_domain,
             expected_account_id,
             expected_tenant_id,
+            label,
             no_login,
             dry_run,
             json: as_json,
@@ -582,6 +617,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     email_domain: expected_email_domain,
                     opaque_grant_server: None,
                 },
+                label,
                 no_login,
                 dry_run,
                 as_json,
@@ -720,7 +756,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             force_ids,
             json: as_json,
         } => cmd_sync(&paths, dry_run, force_ids, as_json).await,
-        Commands::Adopt { server, agent } => cmd_adopt(&paths, &server, agent.into()),
+        Commands::Adopt { server, agent } => cmd_adopt(&paths, &server, agent),
         Commands::Status { json: as_json } => cmd_status(&paths, as_json).await,
         Commands::Brief {
             for_agent,
@@ -801,6 +837,33 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
+async fn verify_human_presence(
+    gate: &HumanPresenceGate,
+    prompt: &PresencePrompt,
+    quiet: bool,
+) -> PresenceOutcome {
+    if !quiet && !gate.is_headless_denied() {
+        eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
+    }
+    gate.verify(prompt).await
+}
+
+fn print_merge_conflict(agent: AgentKind, c: &MergeConflict) {
+    let agent_flag = agent.as_str();
+    match c {
+        MergeConflict::UnmanagedCollision { id } => {
+            eprintln!(
+                "  CONFLICT [{agent:?}] unmanaged entry '{id}' already exists — run `mcpgear adopt {id} --agent {agent_flag}` (or `--agent all`) then `mcpgear sync --dry-run --force {id}`"
+            );
+        }
+        MergeConflict::ThreeWayConflict { id } => {
+            eprintln!(
+                "  CONFLICT [{agent:?}] three-way config drift on '{id}' — run `mcpgear sync --dry-run --force {id}` to preview overwrite"
+            );
+        }
+    }
+}
+
 async fn cmd_init(
     paths: &McpgearPaths,
     machine_id: &str,
@@ -825,8 +888,9 @@ async fn cmd_init(
             )
             .as_bytes(),
         );
-        let outcome = gate
-            .verify(&PresencePrompt {
+        let outcome = verify_human_presence(
+            &gate,
+            &PresencePrompt {
                 operation: "init --force".into(),
                 server: machine_id.to_string(),
                 summary: format!(
@@ -837,8 +901,10 @@ async fn cmd_init(
                     tier
                 ),
                 args_sha256: digest,
-            })
-            .await;
+            },
+            false,
+        )
+        .await;
         if let PresenceOutcome::Denied { reason } = outcome {
             eprintln!("OS human presence denied `mcpgear init --force`: {reason}");
             return Ok(ExitCode::from(3));
@@ -1242,14 +1308,17 @@ async fn cmd_sync(
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
     if !dry_run && !force_ids.is_empty() {
         let gate = HumanPresenceGate::from_machine(&machine);
-        let outcome = gate
-            .verify(&PresencePrompt {
+        let outcome = verify_human_presence(
+            &gate,
+            &PresencePrompt {
                 operation: "sync.force".into(),
                 server: force_ids.join(","),
                 summary: format!("force 3-way merge overwrite for {:?}", force_ids),
                 args_sha256: force_ids.join(","),
-            })
-            .await;
+            },
+            as_json,
+        )
+        .await;
         if let PresenceOutcome::Denied { reason } = outcome {
             eprintln!("OS human presence denied `sync --force`: {reason}");
             return Ok(ExitCode::from(3));
@@ -1379,7 +1448,7 @@ async fn cmd_sync(
                 }
             }
             for c in &rep.conflicts {
-                eprintln!("  CONFLICT: {c:?}");
+                print_merge_conflict(rep.agent, c);
             }
         }
         println!(
@@ -1397,49 +1466,110 @@ async fn cmd_sync(
     })
 }
 
-fn cmd_adopt(paths: &McpgearPaths, server: &str, agent: AgentKind) -> Result<ExitCode> {
+fn cmd_adopt(paths: &McpgearPaths, server: &str, agent: CliAdoptAgent) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
-    let mut state = ManagedState::load(&paths.managed_state_path())?;
-    let adapters = default_adapters();
-    let adapter = adapters
-        .iter()
-        .find(|a| a.kind() == agent)
-        .context("unsupported agent")?;
-    if !adapter.is_enabled(&machine) {
+    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    let catalog = paths.load_catalog()?;
+    let profiles = load_profiles_map(&paths.config_dir);
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let local_ov = load_local_override_strict(&paths.local_override_path())?;
+    let resolved =
+        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+
+    let Some(srv) = resolved.get(server) else {
         bail!(
-            "adapter '{:?}' is disabled in machine.toml (enable `[adapters.{}]` first)",
-            agent,
-            agent.as_str().replace('-', "_")
+            "server '{server}' is not enrolled in mcpgear catalog (add or import it first; adopting an unmanaged ID risks deleting it on `sync --force`)"
+        );
+    };
+    if !srv.is_active() {
+        bail!(
+            "server '{server}' is not currently allowed/active on this host; refusing to adopt before activation"
+        );
+    }
+    if !srv.supports_native() {
+        bail!(
+            "server '{server}' has expose=folder (Mode B only), so native provider entries should not be adopted"
         );
     }
 
-    let targets = adapter.target_paths(&machine);
-    if targets.is_empty() {
-        bail!("adapter '{:?}' has no configured target paths", agent);
-    }
+    let mut state = ManagedState::load(&paths.managed_state_path())?;
+    let adapters = default_adapters();
+    let selected_agents: Vec<AgentKind> = match agent.into_single() {
+        Some(single) => {
+            let adapter = adapters
+                .iter()
+                .find(|a| a.kind() == single)
+                .context("unsupported agent")?;
+            if !adapter.is_enabled(&machine) {
+                bail!(
+                    "adapter '{:?}' is disabled in machine.toml (enable `[adapters.{}]` first)",
+                    single,
+                    single.as_str().replace('-', "_")
+                );
+            }
+            if !srv.providers.contains(&single) {
+                bail!(
+                    "server '{server}' does not target provider '{:?}' (refusing to adopt because `sync --force` would remove it there)",
+                    single
+                );
+            }
+            vec![single]
+        }
+        None => {
+            let matching: Vec<AgentKind> = adapters
+                .iter()
+                .filter(|a| a.is_enabled(&machine) && srv.providers.contains(&a.kind()))
+                .map(|a| a.kind())
+                .collect();
+            if matching.is_empty() {
+                bail!(
+                    "server '{server}' has no enabled matching providers in machine.toml to adopt"
+                );
+            }
+            matching
+        }
+    };
 
     let mut newly_adopted = 0usize;
-    for target in targets {
-        let key = target.display().to_string();
-        let entry = state.targets.entry(key).or_default();
-        // Idempotent: preserve existing managed baseline if already owned!
-        if !entry.owned_entries.contains_key(server) {
-            // Record placeholder base without copying potential credentials into managed-state.json
-            entry
-                .owned_entries
-                .insert(server.to_string(), json!({"__adopted__": true}));
-            newly_adopted += 1;
+    let mut touched_agents = Vec::new();
+    for kind in &selected_agents {
+        let adapter = adapters
+            .iter()
+            .find(|a| a.kind() == *kind)
+            .expect("selected adapter");
+        let targets = adapter.target_paths(&machine);
+        if targets.is_empty() {
+            continue;
+        }
+        touched_agents.push(kind.as_str());
+        for target in targets {
+            let key = target.display().to_string();
+            let entry = state.targets.entry(key).or_default();
+            // Idempotent: preserve existing managed baseline if already owned!
+            if !entry.owned_entries.contains_key(server) {
+                // Record placeholder base without copying potential credentials into managed-state.json
+                entry
+                    .owned_entries
+                    .insert(server.to_string(), json!({"__adopted__": true}));
+                newly_adopted += 1;
+            }
         }
     }
     state.save(&paths.managed_state_path())?;
     if newly_adopted == 0 {
-        println!("'{server}' is already owned by mcpgear for {:?} (no change).", agent);
+        println!(
+            "'{server}' is already owned by mcpgear for [{}] (no change).",
+            touched_agents.join(", ")
+        );
     } else {
         println!(
-            "Adopted '{server}' for {:?}. Run `mcpgear sync --force {server}` to replace with mcpgear proxy entry.",
-            agent
+            "Adopted '{server}' across [{}] ({newly_adopted} target path(s)).",
+            touched_agents.join(", ")
         );
     }
+    println!(
+        "Next: run `mcpgear sync --dry-run --force {server}` to preview, then `mcpgear sync --force {server}` to apply."
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1510,7 +1640,7 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
             .and_then(|v| v.as_str().map(ToString::to_string))
             .unwrap_or_else(|| format!("{:?}", machine.trust_tier).to_ascii_lowercase());
         println!(
-            "mcpgeard: stopped (run `mcpgear daemon start`)\nmachine: {} ({tier_str})",
+            "mcpgeard: stopped (auto-starts on proxy/call; or run `mcpgear daemon start`)\nmachine: {} ({tier_str})",
             machine.machine_id
         );
         for s in resolved.values() {
@@ -2331,7 +2461,13 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                     .filter(|r| *r != report.resource_url && is_safe_oauth_url_chars(r))
                     .map(|r| format!(" --oauth-resource {}", shell_single_quote(r)))
                     .unwrap_or_default();
-                println!("\nExample import command (review issuer & set your expected identity):");
+                let safe_url = is_safe_oauth_url_chars(&report.resource_url)
+                    .then(|| shell_single_quote(&report.resource_url));
+                if let Some(u) = safe_url {
+                    println!("\nRecommended 1-line setup (auto-discovers OAuth 2.1):");
+                    println!("  mcpgear add <server-id> {u}");
+                }
+                println!("\nOr import an existing entry with pinned issuer:");
                 println!(
                     "  mcpgear import --from <agent> --only <server-id> --auth oauth2 --oauth-issuer {}{res_flag} --expected-email-domain <your-domain>",
                     shell_single_quote(iss)
@@ -2387,8 +2523,10 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                         "resource": r.resource,
                         "fresh": r.is_access_token_fresh(),
                         "expires_at": r.expires_at.map(|d| d.to_rfc3339()),
+                        "expires_short": r.expires_at_short(),
                         "has_refresh_token": r.refresh_token.is_some(),
                         "verified_subject": r.verified_subject,
+                        "account_label": r.account_label,
                     })
                 })
                 .collect();
@@ -2408,13 +2546,23 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                         })
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "-".into());
+                    let label_part = it["account_label"]
+                        .as_str()
+                        .map(|l| format!("  label={l}"))
+                        .unwrap_or_default();
+                    let expires_part = it["expires_short"]
+                        .as_str()
+                        .map(|s| format!("  expires={s}"))
+                        .unwrap_or_default();
                     println!(
-                        "{:<16} fam={}  issuer={}  fresh={}  subject={}",
+                        "{:<16} fam={}  issuer={}  fresh={}  subject={}{}{}",
                         srvs,
                         it["family_id"].as_str().unwrap_or(""),
                         it["issuer"].as_str().unwrap_or(""),
                         it["fresh"],
-                        it["verified_subject"].as_str().unwrap_or("-")
+                        it["verified_subject"].as_str().unwrap_or("-"),
+                        label_part,
+                        expires_part
                     );
                 }
             }
@@ -2424,19 +2572,29 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             server,
             all,
             headless,
+            label,
         } => {
+            if let Some(lbl) = &label {
+                if all {
+                    bail!("--label cannot be combined with `--all` (specify one `<server>` ID)");
+                }
+                sanitize_account_label(lbl).map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
             // Security invariant: ONLY `machine.headless` affects OS human-presence gating!
             // Caller-supplied `--headless` ONLY selects the relay transport and NEVER skips the gate!
             if !machine.headless {
                 let gate = HumanPresenceGate::from_machine(&machine);
-                let outcome = gate
-                    .verify(&PresencePrompt {
+                let outcome = verify_human_presence(
+                    &gate,
+                    &PresencePrompt {
                         operation: "auth.login".into(),
                         server: server.clone().unwrap_or_else(|| "all".into()),
                         summary: "OAuth 2.1 login enrollment".into(),
                         args_sha256: "oauth-login".into(),
-                    })
-                    .await;
+                    },
+                    false,
+                )
+                .await;
                 if let PresenceOutcome::Denied { reason } = outcome {
                     eprintln!("OS human presence denied auth login: {reason}");
                     return Ok(ExitCode::from(3));
@@ -2493,14 +2651,21 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                     quirk,
                     use_headless_relay,
                     &machine.machine_id,
+                    label.as_deref(),
                 )
                 .await?;
+                let label_suffix = rec
+                    .account_label
+                    .as_deref()
+                    .map(|l| format!(" label={l}"))
+                    .unwrap_or_default();
                 println!(
-                    "Authenticated '{}' (family={} gen={} subject={})",
+                    "Authenticated '{}' (family={} gen={} subject={}{})",
                     srv_id,
                     &rec.family_id[..12],
                     rec.generation,
-                    rec.verified_subject.as_deref().unwrap_or("-")
+                    rec.verified_subject.as_deref().unwrap_or("-"),
+                    label_suffix
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -2689,14 +2854,17 @@ async fn cmd_lock_approve(
 
     let live_digest = live.canonical_digest_sha256();
     let gate = HumanPresenceGate::from_machine(&machine);
-    let outcome = gate
-        .verify(&PresencePrompt {
+    let outcome = verify_human_presence(
+        &gate,
+        &PresencePrompt {
             operation: "lock.approve".into(),
             server: server.to_string(),
             summary: format!("sign catalog lock ({} tools)", live.tools.len()),
             args_sha256: live_digest,
-        })
-        .await;
+        },
+        false,
+    )
+    .await;
     if let PresenceOutcome::Denied { reason } = outcome {
         eprintln!("OS human presence denied `lock --approve`: {reason}");
         return Ok(ExitCode::from(3));
@@ -2797,14 +2965,17 @@ async fn cmd_profile(paths: &McpgearPaths, action: ProfileAction) -> Result<Exit
         ProfileAction::Use { profiles } => format!("set local active_profiles={profiles:?}"),
         ProfileAction::Clear => "clear local active_profiles narrowing".into(),
     };
-    let outcome = gate
-        .verify(&PresencePrompt {
+    let outcome = verify_human_presence(
+        &gate,
+        &PresencePrompt {
             operation: "profile.update".into(),
             server: "local.override".into(),
             summary: summary.clone(),
             args_sha256: summary,
-        })
-        .await;
+        },
+        false,
+    )
+    .await;
     if let PresenceOutcome::Denied { reason } = outcome {
         eprintln!("OS human presence denied profile update: {reason}");
         return Ok(ExitCode::from(3));
@@ -2833,14 +3004,17 @@ async fn cmd_trust(paths: &McpgearPaths, repo_path: &Path) -> Result<ExitCode> {
     let gate = HumanPresenceGate::from_machine(&machine);
     let canon = std::fs::canonicalize(repo_path)
         .with_context(|| format!("failed to resolve repo path {}", repo_path.display()))?;
-    let outcome = gate
-        .verify(&PresencePrompt {
+    let outcome = verify_human_presence(
+        &gate,
+        &PresencePrompt {
             operation: "repo.trust".into(),
             server: "workspace".into(),
             summary: format!("trust repo {}", canon.display()),
             args_sha256: canon.display().to_string(),
-        })
-        .await;
+        },
+        false,
+    )
+    .await;
     if let PresenceOutcome::Denied { reason } = outcome {
         eprintln!("Human presence denied trusting repository: {reason}");
         return Ok(ExitCode::from(3));
@@ -2887,7 +3061,7 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
                     rep.conflicts.len()
                 );
                 for c in &rep.conflicts {
-                    eprintln!("  CONFLICT: {c:?}");
+                    print_merge_conflict(rep.agent, c);
                 }
             }
         }
@@ -3219,6 +3393,7 @@ async fn cmd_add(
     oauth_resource: Option<String>,
     oauth_scopes: Vec<String>,
     mut expected_identity: ExpectedIdentity,
+    account_label: Option<String>,
     no_login: bool,
     dry_run: bool,
     as_json: bool,
@@ -3228,6 +3403,12 @@ async fn cmd_add(
             "missing target URL or stdio command.\nExamples:\n  mcpgear add linear https://mcp.linear.app/mcp\n  mcpgear add playwright -- npx -y @playwright/mcp@0.0.42"
         );
     }
+
+    let sanitized_label = account_label
+        .as_deref()
+        .map(sanitize_account_label)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let machine = paths.load_machine_config()?;
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
@@ -3254,37 +3435,56 @@ async fn cmd_add(
         || has_claim_pins;
 
     let quirks = OAuthQuirkRegistry::load_builtin()?;
-    let compute_effective_scopes = |explicit: Vec<String>, as_supported: &[String]| -> Vec<String> {
-        if !explicit.is_empty() {
-            return explicit;
-        }
-        let mut out = quirks
-            .providers
-            .get(server)
-            .map(|q| q.default_scopes.clone())
-            .unwrap_or_default();
-        if as_supported.iter().any(|s| s == "openid") && as_supported.iter().any(|s| s == "email") {
-            for extra in ["openid", "email"] {
-                if !out.iter().any(|s| s == extra) {
-                    out.push(extra.to_string());
+    let compute_effective_scopes =
+        |explicit: Vec<String>, as_supported: &[String], prm_scopes: &[String]| -> (Vec<String>, Option<String>) {
+            if !explicit.is_empty() {
+                return (explicit, None);
+            }
+            let mut out = quirks
+                .providers
+                .get(server)
+                .map(|q| q.default_scopes.clone())
+                .unwrap_or_default();
+            let mut scope_notice = None;
+            if out.is_empty() {
+                let discovered: Vec<&String> = if !prm_scopes.is_empty() {
+                    prm_scopes.iter().filter(|s| !s.is_empty()).collect()
+                } else {
+                    as_supported.iter().filter(|s| !s.is_empty()).collect()
+                };
+                if discovered.len() == 1 {
+                    out.push(discovered[0].clone());
+                } else if discovered.len() > 1 {
+                    scope_notice = Some(format!(
+                        "OAuth server advertises scopes {discovered:?}; pass --oauth-scope <scope> if required"
+                    ));
                 }
             }
-        }
-        out
-    };
+            if as_supported.iter().any(|s| s == "openid") && as_supported.iter().any(|s| s == "email") {
+                for extra in ["openid", "email"] {
+                    if !out.iter().any(|s| s == extra) {
+                        out.push(extra.to_string());
+                    }
+                }
+            }
+            (out, scope_notice)
+        };
 
-    let (transport_input, import_auth, auto_discovered_oauth) = if is_http {
+    let (transport_input, import_auth, auto_discovered_oauth, extra_notices) = if is_http {
         let url = target[0].clone();
         match auth_mode {
             CliAddAuth::None => {
                 if has_oauth_flags {
                     bail!("--oauth-* and --expected-* flags cannot be combined with `--auth none`");
                 }
-                (AddTransportInput::Http { url }, ImportAuthConfig::None, false)
+                if sanitized_label.is_some() {
+                    bail!("--label is only valid for OAuth2 servers");
+                }
+                (AddTransportInput::Http { url }, ImportAuthConfig::None, false, Vec::new())
             }
             CliAddAuth::Oauth2 => {
-                let (issuer, discovered_res, as_supported) = if let Some(iss) = oauth_issuer {
-                    (iss, None, Vec::new())
+                let (issuer, discovered_res, as_supported, prm_scopes) = if let Some(iss) = oauth_issuer {
+                    (iss, None, Vec::new(), Vec::new())
                 } else {
                     let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
                     let report = probe_oauth_discovery(&http, &url)
@@ -3293,12 +3493,22 @@ async fn cmd_add(
                     let iss = report.primary_issuer.context(
                         "OAuth 2.1 discovery found no valid authorization server issuer; pass --oauth-issuer explicitly",
                     )?;
-                    (iss, report.prm_resource, report.as_scopes_supported)
+                    (
+                        iss,
+                        report.prm_resource,
+                        report.as_scopes_supported,
+                        report.scopes_supported,
+                    )
                 };
                 if !has_claim_pins {
                     expected_identity.opaque_grant_server = Some(server.to_string());
                 }
-                let eff_scopes = compute_effective_scopes(oauth_scopes, &as_supported);
+                let (eff_scopes, scope_notice) =
+                    compute_effective_scopes(oauth_scopes, &as_supported, &prm_scopes);
+                let mut notices = Vec::new();
+                if let Some(n) = scope_notice {
+                    notices.push(n);
+                }
                 (
                     AddTransportInput::Http { url },
                     ImportAuthConfig::Oauth2 {
@@ -3308,6 +3518,7 @@ async fn cmd_add(
                         expected_identity,
                     },
                     true,
+                    notices,
                 )
             }
             CliAddAuth::Auto => {
@@ -3315,7 +3526,12 @@ async fn cmd_add(
                     if !has_claim_pins {
                         expected_identity.opaque_grant_server = Some(server.to_string());
                     }
-                    let eff_scopes = compute_effective_scopes(oauth_scopes, &[]);
+                    let (eff_scopes, scope_notice) =
+                        compute_effective_scopes(oauth_scopes, &[], &[]);
+                    let mut notices = Vec::new();
+                    if let Some(n) = scope_notice {
+                        notices.push(n);
+                    }
                     (
                         AddTransportInput::Http { url },
                         ImportAuthConfig::Oauth2 {
@@ -3325,6 +3541,7 @@ async fn cmd_add(
                             expected_identity,
                         },
                         false,
+                        notices,
                     )
                 } else {
                     let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -3334,8 +3551,15 @@ async fn cmd_add(
                             if !has_claim_pins {
                                 expected_identity.opaque_grant_server = Some(server.to_string());
                             }
-                            let eff_scopes =
-                                compute_effective_scopes(oauth_scopes, &report.as_scopes_supported);
+                            let (eff_scopes, scope_notice) = compute_effective_scopes(
+                                oauth_scopes,
+                                &report.as_scopes_supported,
+                                &report.scopes_supported,
+                            );
+                            let mut notices = Vec::new();
+                            if let Some(n) = scope_notice {
+                                notices.push(n);
+                            }
                             (
                                 AddTransportInput::Http { url },
                                 ImportAuthConfig::Oauth2 {
@@ -3345,23 +3569,40 @@ async fn cmd_add(
                                     expected_identity,
                                 },
                                 true,
+                                notices,
                             )
                         }
-                        Ok(_) | Err(_) => {
-                            if has_oauth_flags {
+                        other => {
+                            if has_oauth_flags || sanitized_label.is_some() {
                                 bail!(
-                                    "OAuth 2.1 auto-discovery found no authorization server for this URL, but --oauth-* / --expected-* flags were provided; pass --oauth-issuer explicitly or remove OAuth flags"
+                                    "OAuth 2.1 auto-discovery found no authorization server for this URL, but OAuth flags were provided; pass --oauth-issuer explicitly or pass --auth none"
                                 );
                             }
-                            (AddTransportInput::Http { url }, ImportAuthConfig::None, false)
+                            let reason = match other {
+                                Ok(_) => "no authorization server advertised".to_string(),
+                                Err(e) => e.to_string(),
+                            };
+                            if !as_json {
+                                eprintln!(
+                                    "Note: OAuth 2.1 auto-discovery found no authorization server ({reason}); defaulting to auth=none. Pass `--auth oauth2 --oauth-issuer <url>` if this server requires OAuth."
+                                );
+                            }
+                            (
+                                AddTransportInput::Http { url },
+                                ImportAuthConfig::None,
+                                false,
+                                vec![format!(
+                                    "OAuth 2.1 auto-discovery fell back to auth=none ({reason})"
+                                )],
+                            )
                         }
                     }
                 }
             }
         }
     } else {
-        if matches!(auth_mode, CliAddAuth::Oauth2) || has_oauth_flags {
-            bail!("--auth oauth2 / --oauth-* / --expected-* flags are only valid for HTTP servers");
+        if matches!(auth_mode, CliAddAuth::Oauth2) || has_oauth_flags || sanitized_label.is_some() {
+            bail!("--auth oauth2 / --oauth-* / --expected-* / --label flags are only valid for HTTP servers");
         }
         (
             AddTransportInput::Stdio {
@@ -3370,6 +3611,7 @@ async fn cmd_add(
             },
             ImportAuthConfig::None,
             false,
+            Vec::new(),
         )
     };
 
@@ -3381,7 +3623,9 @@ async fn cmd_add(
         providers_include: providers_include.clone(),
         auth: import_auth,
     };
-    let plan = plan_add_server(&input, &catalog, &machine).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut plan =
+        plan_add_server(&input, &catalog, &machine).map_err(|e| anyhow::anyhow!("{e}"))?;
+    plan.notices.extend(extra_notices);
     let plans = vec![plan.clone()];
 
     // Warn if --provider specifies an adapter currently disabled in machine.toml
@@ -3415,18 +3659,20 @@ async fn cmd_add(
                     disabled_requested_providers
                 );
             }
-            eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
         }
         let digest = compute_import_plan_digest(&plans);
         let gate = HumanPresenceGate::from_machine(&machine);
-        let outcome = gate
-            .verify(&PresencePrompt {
+        let outcome = verify_human_presence(
+            &gate,
+            &PresencePrompt {
                 operation: "add".into(),
                 server: server.to_string(),
                 summary: format!("add to machine.toml & mcpgear.yaml: {detail}"),
                 args_sha256: digest,
-            })
-            .await;
+            },
+            as_json,
+        )
+        .await;
         if let PresenceOutcome::Denied { reason } = outcome {
             eprintln!("OS human presence denied `mcpgear add`: {reason}");
             return Ok(ExitCode::from(3));
@@ -3478,6 +3724,7 @@ async fn cmd_add(
                 quirk,
                 false,
                 &machine.machine_id,
+                sanitized_label.as_deref(),
             )
             .await
             .map_err(|e| anyhow::anyhow!("server '{server}' was added, but OAuth login failed ({e}); retry with `mcpgear auth login {server}`"))?;
@@ -3495,6 +3742,8 @@ async fn cmd_add(
                 "auto_discovered_oauth": auto_discovered_oauth,
                 "login_completed": login_completed,
                 "verified_subject": login_subject,
+                "account_label": sanitized_label,
+                "notices": plan.notices,
             }))?
         );
     } else if dry_run {
@@ -3525,7 +3774,7 @@ async fn cmd_add(
         }
         println!("Next steps:");
         println!("  1. `mcpgear sync --dry-run` (preview editor changes)");
-        println!("  2. `mcpgear sync` (wire into enabled editors; if an unmanaged '{server}' already exists in an editor, run `mcpgear adopt {server} --agent <agent>` first)");
+        println!("  2. `mcpgear sync` (wire into enabled editors; if an unmanaged '{server}' already exists in an editor, run `mcpgear adopt {server} --agent all` first)");
     }
 
     Ok(ExitCode::SUCCESS)
@@ -3556,20 +3805,22 @@ async fn cmd_remove(
                 "Planned removal of '{server}' (catalog={}, binding={}, revoke_oauth={revoke}).",
                 preview.removed_from_catalog, preview.removed_from_bindings
             );
-            eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
         }
         let digest = sha256_bytes(format!("remove:{server}:revoke={revoke}").as_bytes());
         let gate = HumanPresenceGate::from_machine(&machine);
-        let outcome = gate
-            .verify(&PresencePrompt {
+        let outcome = verify_human_presence(
+            &gate,
+            &PresencePrompt {
                 operation: "remove".into(),
                 server: server.to_string(),
                 summary: format!(
                     "remove '{server}' from machine.toml & mcpgear.yaml (revoke_oauth={revoke})"
                 ),
                 args_sha256: digest,
-            })
-            .await;
+            },
+            as_json,
+        )
+        .await;
         if let PresenceOutcome::Denied { reason } = outcome {
             eprintln!("OS human presence denied `mcpgear remove`: {reason}");
             return Ok(ExitCode::from(3));
@@ -3659,7 +3910,7 @@ async fn cmd_import(
     let default_class = explicit_class.unwrap_or(catalog.defaults.credential_class);
 
     let source_path = if let Some(p) = explicit_path {
-        p.to_path_buf()
+        expand_tilde(p)
     } else {
         let adapters = default_adapters();
         let adapter = adapters
@@ -3734,7 +3985,6 @@ async fn cmd_import(
             for p in &eligible {
                 println!("  + {}", format_server_plan_detail(p));
             }
-            eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
         }
         let plan_summary = eligible
             .iter()
@@ -3744,14 +3994,17 @@ async fn cmd_import(
         let plan_digest = compute_import_plan_digest(&plans);
 
         let gate = HumanPresenceGate::from_machine(&machine);
-        let outcome = gate
-            .verify(&PresencePrompt {
+        let outcome = verify_human_presence(
+            &gate,
+            &PresencePrompt {
                 operation: "import".into(),
                 server: from_agent.as_str().to_string(),
                 summary: format!("import into machine.toml & mcpgear.yaml: {plan_summary}"),
                 args_sha256: plan_digest,
-            })
-            .await;
+            },
+            as_json,
+        )
+        .await;
         if let PresenceOutcome::Denied { reason } = outcome {
             eprintln!("OS human presence denied `mcpgear import`: {reason}");
             return Ok(ExitCode::from(3));

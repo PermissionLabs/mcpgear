@@ -1078,12 +1078,14 @@ pub async fn run_daemon(
     // CRITICAL: Disable HTTP redirects so `header_refs` secrets and POST bodies can NEVER
     // be redirected away from the pinned `canonical_origin`!
     let http_client = Client::builder()
+        .user_agent(concat!("mcpgear/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
         .build()?;
     // Dedicated direct client for Tailnet Dev Gateway (`no_proxy()` ensures HTTP(S)_PROXY env
     // vars can NEVER intercept plaintext Tailnet tool arguments!).
     let gateway_http_client = Client::builder()
+        .user_agent(concat!("mcpgear/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .pool_idle_timeout(Duration::from_secs(90))

@@ -36,11 +36,19 @@ impl AgentAdapter for AntigravityAdapter {
             .adapters
             .antigravity
             .config_path
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".gemini").join("config").join("mcp_config.json"));
         let mut paths = vec![primary];
         // T3-managed Antigravity config paths stay strictly opt-in via machine.toml!
-        paths.extend(machine.adapters.antigravity.extra_config_paths.clone());
+        paths.extend(
+            machine
+                .adapters
+                .antigravity
+                .extra_config_paths
+                .iter()
+                .map(|p| crate::expand_tilde(p)),
+        );
         paths
     }
 
@@ -50,7 +58,8 @@ impl AgentAdapter for AntigravityAdapter {
             .adapters
             .antigravity
             .skills_dir
-            .clone()
+            .as_deref()
+            .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".gemini").join("config").join("skills"))
     }
 

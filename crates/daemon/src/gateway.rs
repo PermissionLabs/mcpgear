@@ -62,26 +62,73 @@ pub trait TailscalePeerAuthenticator: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedPeer, String>> + Send + 'a>>;
 }
 
-/// Production Tailscale LocalAPI `WhoIs` client over `tailscaled.sock` / `tailscaled.socket`.
+/// Production Tailscale LocalAPI `WhoIs` client over `tailscaled.sock` / `tailscaled.socket`,
+/// with a fixed-path macOS `Tailscale.app` CLI fallback (`whois --json <peer_addr>`) when no
+/// Unix socket exists (macOS App Store / NetworkExtension builds do not expose `tailscaled.sock`).
 pub struct TailscaleLocalApiWhoIs {
-    socket_path: PathBuf,
+    explicit_socket: Option<PathBuf>,
+    socket_path: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_TAILSCALE_BINS: &[&str] = &[
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/usr/local/bin/tailscale",
+];
+
+/// Resolves the first existing regular absolute executable path from a fixed root-owned
+/// candidate list (NEVER searches untrusted `$PATH` or follows symlinks).
+pub(crate) fn resolve_fixed_tailscale_bin(candidates: &[&str]) -> Option<PathBuf> {
+    resolve_fixed_tailscale_bin_checked(candidates, true)
+}
+
+pub(crate) fn resolve_fixed_tailscale_bin_checked(
+    candidates: &[&str],
+    #[allow(unused_variables)] require_root_owned: bool,
+) -> Option<PathBuf> {
+    for raw in candidates {
+        let p = Path::new(raw);
+        if !p.is_absolute() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if require_root_owned {
+            use std::os::unix::fs::MetadataExt;
+            if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+                continue;
+            }
+        }
+        return Some(p.to_path_buf());
+    }
+    None
 }
 
 impl TailscaleLocalApiWhoIs {
     pub fn discover(explicit: Option<PathBuf>) -> Self {
-        let socket_path = explicit.unwrap_or_else(|| {
-            for candidate in [
-                "/var/run/tailscale/tailscaled.sock",
-                "/run/tailscale/tailscaled.sock",
-                "/var/run/tailscaled.socket",
-            ] {
-                if Path::new(candidate).exists() {
-                    return PathBuf::from(candidate);
-                }
-            }
-            PathBuf::from("/var/run/tailscale/tailscaled.sock")
-        });
-        Self { socket_path }
+        if let Some(sock) = explicit {
+            return Self {
+                explicit_socket: Some(sock.clone()),
+                socket_path: Some(sock),
+            };
+        }
+        let detected = [
+            "/var/run/tailscale/tailscaled.sock",
+            "/run/tailscale/tailscaled.sock",
+            "/var/run/tailscaled.socket",
+        ]
+        .iter()
+        .find(|candidate| Path::new(candidate).exists())
+        .map(PathBuf::from);
+        Self {
+            explicit_socket: None,
+            socket_path: detected,
+        }
     }
 }
 
@@ -133,7 +180,12 @@ pub(crate) fn parse_localapi_whois_http_response(raw: &[u8]) -> Result<Authentic
         body_raw.to_vec()
     };
 
-    let val: Value = serde_json::from_slice(&decoded_body)
+    parse_localapi_whois_json(&decoded_body)
+}
+
+/// Parses a Tailscale `WhoIs` JSON payload (shared by Unix LocalAPI HTTP and macOS `Tailscale.app` CLI).
+pub(crate) fn parse_localapi_whois_json(decoded_body: &[u8]) -> Result<AuthenticatedPeer, String> {
+    let val: Value = serde_json::from_slice(decoded_body)
         .map_err(|e| format!("invalid WhoIs JSON: {e}"))?;
     let dns_name = val
         .pointer("/Node/Name")
@@ -191,32 +243,109 @@ fn decode_http_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+const MAX_WHOIS_RESPONSE_BYTES: usize = 256 * 1024;
+
+#[cfg(target_os = "macos")]
+async fn query_macos_tailscale_cli_whois(peer_addr: SocketAddr) -> Result<AuthenticatedPeer, String> {
+    let bin = resolve_fixed_tailscale_bin(MACOS_TAILSCALE_BINS).ok_or_else(|| {
+        "Tailscale LocalAPI Unix socket not found and no fixed macOS Tailscale binary available"
+            .to_string()
+    })?;
+    let mut child = tokio::process::Command::new(&bin)
+        .env_clear()
+        .args(["whois", "--json", &peer_addr.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("failed to spawn macOS Tailscale CLI whois: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "macOS Tailscale CLI whois missing stdout".to_string())?;
+    let mut raw = Vec::new();
+    let read_res = tokio::time::timeout(GATEWAY_WHOIS_TIMEOUT, async {
+        stdout
+            .take((MAX_WHOIS_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| format!("failed to read macOS Tailscale CLI whois output: {e}"))?;
+        if raw.len() > MAX_WHOIS_RESPONSE_BYTES {
+            let _ = child.kill().await;
+            return Err("macOS Tailscale CLI whois output exceeded 256 KiB limit".to_string());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("failed to wait for macOS Tailscale CLI whois: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "macOS Tailscale CLI whois exited with status {}",
+                status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            ));
+        }
+        Ok(())
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(())) => parse_localapi_whois_json(&raw),
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            let _ = child.kill().await;
+            Err("macOS Tailscale CLI whois timed out".to_string())
+        }
+    }
+}
+
 impl TailscalePeerAuthenticator for TailscaleLocalApiWhoIs {
     fn whois<'a>(
         &'a self,
         peer_addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedPeer, String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut stream = UnixStream::connect(&self.socket_path)
-                .await
-                .map_err(|e| format!("cannot connect to Tailscale LocalAPI: {e}"))?;
-            let encoded_addr = percent_encode_query_component(&peer_addr.to_string());
-            // Use HTTP/1.0 so Go's net/http omits Transfer-Encoding: chunked, while our parser
-            // also decodes chunked responses defensively if present.
-            let req = format!(
-                "GET /localapi/v0/whois?addr={encoded_addr} HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
-            );
-            stream
-                .write_all(req.as_bytes())
-                .await
-                .map_err(|e| format!("failed to write LocalAPI WhoIs request: {e}"))?;
-            let mut raw = Vec::new();
-            stream
-                .take(256 * 1024)
-                .read_to_end(&mut raw)
-                .await
-                .map_err(|e| format!("failed to read LocalAPI WhoIs response: {e}"))?;
-            parse_localapi_whois_http_response(&raw)
+            let sock_to_use = if let Some(explicit) = &self.explicit_socket {
+                Some(explicit)
+            } else {
+                self.socket_path.as_ref().filter(|p| p.exists())
+            };
+
+            if let Some(socket_path) = sock_to_use {
+                let mut stream = UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|e| format!("cannot connect to Tailscale LocalAPI: {e}"))?;
+                let encoded_addr = percent_encode_query_component(&peer_addr.to_string());
+                // Use HTTP/1.0 so Go's net/http omits Transfer-Encoding: chunked, while our parser
+                // also decodes chunked responses defensively if present.
+                let req = format!(
+                    "GET /localapi/v0/whois?addr={encoded_addr} HTTP/1.0\r\nHost: local-tailscaled.sock\r\nConnection: close\r\n\r\n"
+                );
+                stream
+                    .write_all(req.as_bytes())
+                    .await
+                    .map_err(|e| format!("failed to write LocalAPI WhoIs request: {e}"))?;
+                let mut raw = Vec::new();
+                stream
+                    .take(MAX_WHOIS_RESPONSE_BYTES as u64)
+                    .read_to_end(&mut raw)
+                    .await
+                    .map_err(|e| format!("failed to read LocalAPI WhoIs response: {e}"))?;
+                return parse_localapi_whois_http_response(&raw);
+            }
+
+            #[cfg(target_os = "macos")]
+            {
+                query_macos_tailscale_cli_whois(peer_addr).await
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("Tailscale LocalAPI Unix socket not found".to_string())
+            }
         })
     }
 }
@@ -1021,5 +1150,42 @@ mod tests {
         // Non-200 status (including 2000!) MUST fail
         let bad = b"HTTP/1.1 2000 Weird\r\n\r\n{}";
         assert!(parse_localapi_whois_http_response(bad).is_err());
+    }
+
+    #[test]
+    fn parses_macos_cli_whois_json_and_resolves_fixed_paths() {
+        let cli_json = br#"{"Node":{"Name":"MacBook-Pro.Tail4d8031.ts.net.","Key":"nodekey:deadbeef"},"UserProfile":{"LoginName":"dev@example.com"}}"#;
+        let peer = parse_localapi_whois_json(cli_json).unwrap();
+        assert_eq!(peer.node_name, "macbook-pro.tail4d8031.ts.net");
+        assert_eq!(peer.tailnet, "tail4d8031.ts.net");
+        assert_eq!(peer.node_key.as_deref(), Some("nodekey:deadbeef"));
+        assert_eq!(peer.user_login.as_deref(), Some("dev@example.com"));
+
+        // Missing Node.Name must fail closed
+        assert!(parse_localapi_whois_json(br#"{"Node":{"Key":"nodekey:x"}}"#).is_err());
+
+        // Fixed binary resolver rejects relative paths, symlinks, and non-root files when required.
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("Tailscale");
+        std::fs::write(&fake_bin, b"stub").unwrap();
+        let fake_str = fake_bin.to_str().unwrap();
+        let resolved = resolve_fixed_tailscale_bin_checked(
+            &[
+                "relative/tailscale",
+                "/nonexistent/mcpgear/tailscale",
+                fake_str,
+            ],
+            false,
+        );
+        assert_eq!(resolved, Some(fake_bin.clone()));
+
+        #[cfg(unix)]
+        {
+            // Unless running as root, a temp file owned by current user must be rejected when require_root_owned=true
+            let is_root = unsafe { libc::geteuid() } == 0;
+            if !is_root {
+                assert_eq!(resolve_fixed_tailscale_bin(&[fake_str]), None);
+            }
+        }
     }
 }
