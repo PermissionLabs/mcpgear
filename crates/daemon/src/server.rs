@@ -23,7 +23,8 @@ use mcpgear_core::locks::{
 use mcpgear_core::merge::{atomic_write_preserving_symlink, sha256_bytes};
 use mcpgear_core::policy::{
     ResolvedServer, ServerPolicyStatus, is_safe_tool_name, load_and_validate_machine_trust_root,
-    resolve_effective_servers, sanitize_single_line_description,
+    resolve_effective_servers, sanitize_single_line_description, validate_cimd_url,
+    validate_oauth_client_id,
 };
 use mcpgear_core::redact::{RedactChannel, SecretScrubber};
 use mcpgear_core::shaping::{
@@ -130,13 +131,6 @@ impl SecretResolveError {
             Self::AuthRequired(msg) | Self::StoreLocked(msg) => msg,
         }
     }
-
-    #[cfg(feature = "tailnet-gateway")]
-    fn into_message(self) -> String {
-        match self {
-            Self::AuthRequired(msg) | Self::StoreLocked(msg) => msg,
-        }
-    }
 }
 
 impl DaemonState {
@@ -215,21 +209,21 @@ impl DaemonState {
                     TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => canonical_origin,
                 };
                 let resource = binding.resource.as_deref().unwrap_or(url_fallback);
-                // Look up by explicit client_id, CIMD record (falling back to unique binding match
-                // if DCR fallback occurred during login), or exact (issuer, resource, identity_digest) match.
-                let family_id = if let Some(cid) = client_id.as_deref().filter(|s| !s.is_empty()) {
-                    compute_family_id(issuer, resource, cid, Some(expected_identity))
-                } else if let Some(cimd) = cimd_url.as_deref().filter(|s| !s.is_empty()) {
-                    let cimd_fid = compute_family_id(issuer, resource, cimd, Some(expected_identity));
-                    match self.oauth.get_record(&cimd_fid).await {
-                        Ok(Some(_)) => cimd_fid,
-                        Ok(None) => self
-                            .oauth
-                            .find_unique_family_for_binding(issuer, resource, &identity_digest)
-                            .await
-                            .map_err(SecretResolveError::from_oauth)?,
-                        Err(e) => return Err(SecretResolveError::from_oauth(e)),
-                    }
+                if client_id.is_some() && cimd_url.is_some() {
+                    return Err(SecretResolveError::StoreLocked(
+                        "OAuth2 auth cannot specify both client_id and cimd_url".into(),
+                    ));
+                }
+                // Look up strictly by validated client_id, exact CIMD URL, or unique
+                // (issuer, resource, identity_digest) match when neither client_id nor cimd_url is pinned.
+                let family_id = if let Some(raw_cid) = client_id.as_deref() {
+                    let cid = validate_oauth_client_id(raw_cid)
+                        .map_err(SecretResolveError::StoreLocked)?;
+                    compute_family_id(issuer, resource, &cid, Some(expected_identity))
+                } else if let Some(raw_cimd) = cimd_url.as_deref() {
+                    let cimd =
+                        validate_cimd_url(raw_cimd).map_err(SecretResolveError::StoreLocked)?;
+                    compute_family_id(issuer, resource, &cimd, Some(expected_identity))
                 } else {
                     self.oauth
                         .find_unique_family_for_binding(issuer, resource, &identity_digest)
@@ -565,10 +559,13 @@ impl DaemonState {
             ));
         }
 
-        let (env_secrets, header_secrets) = self
-            .resolve_server_secrets(srv)
-            .await
-            .map_err(|e| (502, e.into_message()))?;
+        let (env_secrets, header_secrets) =
+            self.resolve_server_secrets(srv)
+                .await
+                .map_err(|e| match e {
+                    SecretResolveError::AuthRequired(m) => (401, m),
+                    SecretResolveError::StoreLocked(m) => (502, m),
+                })?;
         self.ensure_no_short_secrets_for_gateway(server_id).await?;
 
         let live_snap = match &srv.transport {
@@ -728,10 +725,15 @@ impl DaemonState {
 
         let (env_secrets, header_secrets) = match self.resolve_server_secrets(srv).await {
             Ok(pair) => pair,
-            Err(e) => {
+            Err(SecretResolveError::AuthRequired(m)) => {
+                let scrubber = self.scrubber.read().await;
+                audit_err(&scrubber, "auth_required", 4);
+                return Err((401, m));
+            }
+            Err(SecretResolveError::StoreLocked(m)) => {
                 let scrubber = self.scrubber.read().await;
                 audit_err(&scrubber, "secret_resolution_failed", 4);
-                return Err((502, e.into_message()));
+                return Err((502, m));
             }
         };
         if let Err(err_pair) = self.ensure_no_short_secrets_for_gateway(req.server_id).await {
@@ -3290,9 +3292,14 @@ async fn connect_native_upstream(
                             }
                             Err(e) => {
                                 let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                                let dstate = if matches!(e, TransportError::AuthRejected { .. }) {
+                                    "auth_required"
+                                } else {
+                                    "upstream_unreachable"
+                                };
                                 state.breakers.lock().await.mark_degraded(
                                     server_id,
-                                    "upstream_unreachable",
+                                    dstate,
                                     format!(
                                         "Ask the user to verify Tailnet Dev Gateway hub connectivity for '{server_id}' ({safe})."
                                     ),
@@ -4942,6 +4949,22 @@ issuer = "https://mcp.expo.dev"
 [bindings.expo-demo.expected_identity]
 opaque_grant_server = "expo-demo"
 
+[bindings.expo-dcr]
+credential_class = "personal"
+canonical_origin = "https://mcp.expo.dev"
+resource = "https://mcp.expo.dev/mcp"
+issuer = "https://mcp.expo.dev"
+[bindings.expo-dcr.expected_identity]
+email_domain = "permissionlabs.dev"
+
+[bindings.expo-cimd]
+credential_class = "personal"
+canonical_origin = "https://mcp.expo.dev"
+resource = "https://mcp.expo.dev/mcp"
+issuer = "https://mcp.expo.dev"
+[bindings.expo-cimd.expected_identity]
+email_domain = "permissionlabs.dev"
+
 [bindings.locked-srv]
 credential_class = "personal"
 canonical_origin = "https://locked.example.com"
@@ -4959,6 +4982,29 @@ servers:
     auth:
       type: oauth2
       scopes: ["mcp:access"]
+    credential_class: personal
+    expose: native
+
+  expo-dcr:
+    description: "Authenticated DCR alias with domain pin"
+    transport:
+      type: http
+      url: "https://mcp.expo.dev/mcp"
+    auth:
+      type: oauth2
+      scopes: ["mcp:access"]
+    credential_class: personal
+    expose: native
+
+  expo-cimd:
+    description: "Unauthenticated CIMD alias with same domain pin"
+    transport:
+      type: http
+      url: "https://mcp.expo.dev/mcp"
+    auth:
+      type: oauth2
+      scopes: ["mcp:access"]
+      cimd_url: "https://mcpgear.dev/oauth/client.json"
     credential_class: personal
     expose: native
 
@@ -4982,6 +5028,40 @@ servers:
             run_dir,
             machine_toml: machine_toml_path,
         };
+        let shared_identity = ExpectedIdentity {
+            email_domain: Some("permissionlabs.dev".into()),
+            ..Default::default()
+        };
+        let dcr_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path()).unwrap();
+        dcr_mgr
+            .commit_record(
+                mcpgear_auth::OAuthFamilyRecord {
+                    family_id: compute_family_id(
+                        "https://mcp.expo.dev",
+                        "https://mcp.expo.dev/mcp",
+                        "dcr-client-1",
+                        Some(&shared_identity),
+                    ),
+                    generation: 0,
+                    issuer: "https://mcp.expo.dev".into(),
+                    resource: "https://mcp.expo.dev/mcp".into(),
+                    canonical_origin: "https://mcp.expo.dev".into(),
+                    identity_digest: compute_identity_digest(&shared_identity).unwrap(),
+                    client_id: "dcr-client-1".into(),
+                    token_endpoint: "https://mcp.expo.dev/oauth/token".into(),
+                    revocation_endpoint: None,
+                    access_token: "dcr-secret-token-should-never-leak".into(),
+                    refresh_token: None,
+                    expires_at: Some(Utc::now() + chrono::Duration::hours(1)),
+                    scopes: vec!["mcp:access".into()],
+                    verified_subject: Some("alice@permissionlabs.dev".into()),
+                    account_label: None,
+                    updated_at: Utc::now(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let sock = paths.data_socket();
         let mut dcfg = DaemonConfig::from_paths(paths);
         dcfg.enforce_root_ownership = false;
@@ -5076,6 +5156,34 @@ servers:
         assert_eq!(
             health2_val["result"]["structuredContent"]["state"],
             json!("store_locked")
+        );
+
+        // 3. Unauthenticated CIMD alias MUST NOT borrow a DCR token sharing the same (issuer, resource, email_domain)!
+        let mut pstream3 = UnixStream::connect(&sock).await.unwrap();
+        write_frame(
+            &mut pstream3,
+            &DaemonRequest::ProxyAttach {
+                server: "expo-cimd".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let ready3: DaemonResponse = read_frame(&mut pstream3).await.unwrap();
+        assert!(matches!(ready3, DaemonResponse::ProxyReady { .. }));
+
+        let (rh3, mut wh3) = pstream3.into_split();
+        let mut rdr3 = BufReader::new(rh3);
+        wh3.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"mcpgear_health\",\"arguments\":{}}}\n",
+        )
+        .await
+        .unwrap();
+        let mut health3_line = String::new();
+        rdr3.read_line(&mut health3_line).await.unwrap();
+        let health3_val: Value = serde_json::from_str(&health3_line).unwrap();
+        assert_eq!(
+            health3_val["result"]["structuredContent"]["state"],
+            json!("auth_required")
         );
 
         let _ = tx.send(());

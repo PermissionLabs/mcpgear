@@ -29,7 +29,7 @@ use mcpgear_core::merge::{
     ManagedState, MergeChange, MergeConflict, atomic_write_preserving_symlink, sha256_bytes,
 };
 use mcpgear_core::policy::{
-    is_safe_oauth_url_chars, resolve_effective_servers, validate_cimd_url,
+    ServerPolicyStatus, is_safe_oauth_url_chars, resolve_effective_servers, validate_cimd_url,
     validate_machine_trust_root, validate_oauth_client_id,
 };
 use mcpgear_core::shaping::{
@@ -2712,10 +2712,31 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 bail!("pass a <server> ID or --all");
             };
 
+            let profiles = load_profiles_map(&paths.config_dir);
+            let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+            let local_ov = load_local_override_strict(&paths.local_override_path())?;
+            let resolved_map = resolve_effective_servers(
+                &machine,
+                &catalog,
+                &profiles,
+                &machine_ov,
+                &local_ov,
+                None,
+            )?;
+
             for srv_id in targets {
                 let Some(spec) = catalog.servers.get(&srv_id) else {
                     bail!("unknown server '{srv_id}'");
                 };
+                if let Some(res) = resolved_map.get(&srv_id) {
+                    match &res.status {
+                        ServerPolicyStatus::BindingInvalid { reason }
+                        | ServerPolicyStatus::PolicyBlocked { reason } => {
+                            bail!("cannot authenticate '{srv_id}': {reason}");
+                        }
+                        ServerPolicyStatus::Allowed | ServerPolicyStatus::Disabled => {}
+                    }
+                }
                 let AuthSpec::Oauth2 {
                     scopes,
                     client_id,
@@ -2725,6 +2746,11 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 else {
                     bail!("server '{srv_id}' is not configured with auth.type = oauth2");
                 };
+                let client_flags = validate_cli_oauth_client_flags(
+                    client_id.as_deref(),
+                    cimd_url.as_deref(),
+                    quirk_profile.as_deref(),
+                )?;
                 let Some(binding) = machine.bindings.get(&srv_id) else {
                     bail!("missing mandatory [bindings.{srv_id}] in machine.toml");
                 };
@@ -2735,18 +2761,20 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                         .as_deref()
                         .unwrap_or("https://localhost"),
                 };
-                let quirk = quirks.resolve(
-                    quirk_profile.as_deref(),
-                    &srv_id,
-                    binding.issuer.as_deref(),
-                );
+                let quirk = quirks
+                    .resolve(
+                        client_flags.quirk_profile.as_deref(),
+                        &srv_id,
+                        binding.issuer.as_deref(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let rec = run_oauth_login(
                     &oauth_mgr,
                     binding,
                     url,
                     scopes,
-                    client_id.as_deref(),
-                    cimd_url.as_deref(),
+                    client_flags.client_id.as_deref(),
+                    client_flags.cimd_url.as_deref(),
                     quirk,
                     use_headless_relay,
                     &machine.machine_id,
@@ -2770,54 +2798,8 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             Ok(ExitCode::SUCCESS)
         }
         AuthAction::Revoke { server } => {
-            let Some(binding) = machine.bindings.get(&server) else {
-                bail!("no binding for '{server}'");
-            };
-            let issuer = binding
-                .issuer
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("binding missing issuer"))?;
-            let expected_identity = binding
-                .expected_identity
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("binding missing expected_identity"))?;
-            let identity_digest = compute_identity_digest(expected_identity)?;
-            // Use the EXACT same resource fallback as `auth login`: binding.resource -> HTTP url -> canonical_origin!
-            let url_fallback = catalog.servers.get(&server).and_then(|spec| match &spec.transport {
-                TransportSpec::Http { url, .. } => Some(url.as_str()),
-                TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
-            });
-            let resource = binding
-                .resource
-                .as_deref()
-                .or(url_fallback)
-                .or(binding.canonical_origin.as_deref())
-                .ok_or_else(|| anyhow::anyhow!("binding missing resource/url/canonical_origin"))?;
-
-            let mut revoked = false;
-            if let Some(spec) = catalog.servers.get(&server)
-                && let AuthSpec::Oauth2 {
-                    client_id,
-                    cimd_url,
-                    ..
-                } = &spec.auth
-                && let Some(cid) = client_id.as_deref().or(cimd_url.as_deref())
-            {
-                let fid = compute_family_id(issuer, resource, cid, Some(expected_identity));
-                revoked = oauth_mgr.revoke_and_delete(&fid).await?;
-            }
-            if !revoked {
-                // Match ONLY records with exact (issuer, resource, identity_digest) so another account's
-                // family is NEVER deleted!
-                for rec in oauth_mgr.list_records().await? {
-                    if rec.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
-                        && rec.resource.trim_end_matches('/') == resource.trim_end_matches('/')
-                        && rec.identity_digest == identity_digest
-                    {
-                        revoked |= oauth_mgr.revoke_and_delete(&rec.family_id).await?;
-                    }
-                }
-            }
+            let revoked =
+                revoke_server_oauth_tokens(&oauth_mgr, &server, &machine, Some(&catalog)).await?;
             println!(
                 "{}",
                 if revoked {
@@ -3509,6 +3491,9 @@ fn validate_cli_oauth_client_flags(
     oauth_cimd_url: Option<&str>,
     oauth_quirk: Option<&str>,
 ) -> Result<CliOAuthClientFlags> {
+    if oauth_client_id.is_some() && oauth_cimd_url.is_some() {
+        bail!("--oauth-client-id and --oauth-cimd-url cannot be used together");
+    }
     let cid = oauth_client_id
         .map(validate_oauth_client_id)
         .transpose()
@@ -3517,21 +3502,17 @@ fn validate_cli_oauth_client_flags(
         .map(validate_cimd_url)
         .transpose()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if cid.is_some() && cimd.is_some() {
-        bail!("--oauth-client-id and --oauth-cimd-url cannot be used together");
-    }
     let quirk = if let Some(raw_q) = oauth_quirk {
-        let trimmed = raw_q.trim();
         let reg = OAuthQuirkRegistry::load_builtin()?;
-        if !reg.providers.contains_key(trimmed) {
+        if !reg.providers.contains_key(raw_q) {
             let known: Vec<&str> = reg.providers.keys().map(String::as_str).collect();
             bail!(
                 "unknown --oauth-quirk profile '{}'; known profiles: {}",
-                trimmed,
+                raw_q,
                 known.join(", ")
             );
         }
-        Some(trimmed.to_string())
+        Some(raw_q.to_string())
     } else {
         None
     };
@@ -3542,26 +3523,112 @@ fn validate_cli_oauth_client_flags(
     })
 }
 
-fn rollback_added_server_after_login_failure(
+async fn revoke_server_oauth_tokens(
+    oauth_mgr: &OAuthFamilyManager,
     server: &str,
-    added: &[ImportedServerPlan],
+    machine: &MachineConfig,
+    catalog: Option<&CatalogConfig>,
+) -> Result<bool> {
+    let Some(binding) = machine.bindings.get(server) else {
+        bail!("no binding for '{server}'");
+    };
+    let issuer = binding
+        .issuer
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("binding missing issuer"))?;
+    let expected_identity = binding
+        .expected_identity
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("binding missing expected_identity"))?;
+    let identity_digest = compute_identity_digest(expected_identity)?;
+    // Use the EXACT same resource fallback as `auth login`: binding.resource -> HTTP url -> canonical_origin!
+    let url_fallback = catalog
+        .and_then(|cat| cat.servers.get(server))
+        .and_then(|spec| match &spec.transport {
+            TransportSpec::Http { url, .. } => Some(url.as_str()),
+            TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
+        });
+    let resource = binding
+        .resource
+        .as_deref()
+        .or(url_fallback)
+        .or(binding.canonical_origin.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("binding missing resource/url/canonical_origin"))?;
+
+    if let Some(cat) = catalog
+        && let Some(spec) = cat.servers.get(server)
+        && let AuthSpec::Oauth2 {
+            client_id,
+            cimd_url,
+            ..
+        } = &spec.auth
+    {
+        if client_id.is_some() && cimd_url.is_some() {
+            bail!("OAuth2 auth for '{server}' cannot specify both client_id and cimd_url");
+        }
+        if let Some(raw_cid) = client_id.as_deref() {
+            let cid = validate_oauth_client_id(raw_cid).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let fid = compute_family_id(issuer, resource, &cid, Some(expected_identity));
+            return Ok(oauth_mgr.revoke_and_delete(&fid).await?);
+        }
+        if let Some(raw_cimd) = cimd_url.as_deref() {
+            let cimd = validate_cimd_url(raw_cimd).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let fid = compute_family_id(issuer, resource, &cimd, Some(expected_identity));
+            return Ok(oauth_mgr.revoke_and_delete(&fid).await?);
+        }
+    }
+
+    let mut revoked = false;
+    for rec in oauth_mgr.list_records().await? {
+        if rec.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+            && rec.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+            && rec.identity_digest == identity_digest
+        {
+            revoked |= oauth_mgr.revoke_and_delete(&rec.family_id).await?;
+        }
+    }
+    Ok(revoked)
+}
+
+async fn finalize_add_after_oauth_login(
+    plans: &[ImportedServerPlan],
     machine_toml_path: &Path,
     catalog_yaml_path: &Path,
-    login_err: &OAuthError,
-) -> anyhow::Error {
-    if added.iter().any(|p| p.id == server) {
-        match remove_server_from_configs(server, machine_toml_path, catalog_yaml_path, false) {
-            Ok(_) => anyhow::anyhow!(
-                "OAuth login failed for '{server}' ({login_err}); rolled back changes to mcpgear.yaml and machine.toml (pass --no-login to add without immediate login)"
-            ),
-            Err(rb_err) => anyhow::anyhow!(
-                "OAuth login failed for '{server}' ({login_err}); AND automatic rollback failed ({rb_err}) — run `mcpgear remove {server}` manually"
-            ),
+    oauth_mgr: &OAuthFamilyManager,
+    rec: &mcpgear_auth::OAuthFamilyRecord,
+) -> Result<(Vec<ImportedServerPlan>, Vec<ImportedServerPlan>, bool)> {
+    match apply_import_plans(plans, machine_toml_path, catalog_yaml_path, false) {
+        Ok((added, skipped, true)) => Ok((added, skipped, true)),
+        Ok((_, skipped, false)) => {
+            let cleaned_token = if rec.generation == 1 {
+                oauth_mgr
+                    .revoke_and_delete(&rec.family_id)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let reason = skipped
+                .first()
+                .and_then(|p| p.skipped_reason.as_deref())
+                .unwrap_or("server already exists concurrently");
+            bail!(
+                "could not finalize server addition after OAuth login ({reason}; fresh_token_cleaned={cleaned_token})"
+            );
         }
-    } else {
-        anyhow::anyhow!(
-            "server '{server}' was added, but OAuth login failed ({login_err}); retry with `mcpgear auth login {server}`"
-        )
+        Err(write_err) => {
+            let cleaned_token = if rec.generation == 1 {
+                oauth_mgr
+                    .revoke_and_delete(&rec.family_id)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            bail!(
+                "OAuth login succeeded, but writing mcpgear.yaml/machine.toml failed ({write_err}; fresh_token_cleaned={cleaned_token})"
+            );
+        }
     }
 }
 
@@ -3705,9 +3772,9 @@ async fn cmd_add(
                     oauth_cimd_url.as_deref(),
                     oauth_quirk.as_deref(),
                 )?;
-                let (issuer, discovered_res, as_supported, prm_scopes, disc_cimd_supported, disc_reg_ep) =
+                let (issuer, discovered_res, as_supported, prm_scopes, disc_cimd_supported) =
                     if let Some(iss) = oauth_issuer {
-                        (iss, None, Vec::new(), Vec::new(), None, None)
+                        (iss, None, Vec::new(), Vec::new(), None)
                     } else {
                         let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
                         let report = probe_oauth_discovery(&http, &url)
@@ -3721,30 +3788,28 @@ async fn cmd_add(
                             report.prm_resource,
                             report.as_scopes_supported,
                             report.scopes_supported,
-                            report.cimd_supported,
-                            report.registration_endpoint,
+                            Some(report.cimd_supported),
                         )
                     };
-                let mut notices = Vec::new();
-                if client_flags.cimd_url.is_some() && disc_cimd_supported == Some(false) {
-                    if disc_reg_ep.is_none() {
-                        bail!(
-                            "authorization server explicitly reports client_id_metadata_document_supported=false and has no DCR registration_endpoint; pass --oauth-client-id <id> instead"
-                        );
-                    }
-                    notices.push(
-                        "authorization server reports client_id_metadata_document_supported=false; login will fall back to DCR"
-                            .into(),
+                if client_flags.cimd_url.is_some()
+                    && let Some(cimd_sup) = disc_cimd_supported
+                    && cimd_sup != Some(true)
+                {
+                    bail!(
+                        "authorization server does not advertise client_id_metadata_document_supported=true; omit --oauth-cimd-url to use DCR or pass --oauth-client-id <id>"
                     );
                 }
                 if !has_claim_pins {
                     expected_identity.opaque_grant_server = Some(server.to_string());
                 }
-                let resolved_quirk = quirks.resolve(
-                    client_flags.quirk_profile.as_deref(),
-                    server,
-                    Some(&issuer),
-                );
+                let resolved_quirk = quirks
+                    .resolve(
+                        client_flags.quirk_profile.as_deref(),
+                        server,
+                        Some(&issuer),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mut notices = Vec::new();
                 let (eff_scopes, scope_notice) = compute_effective_scopes(
                     oauth_scopes,
                     resolved_quirk,
@@ -3779,11 +3844,13 @@ async fn cmd_add(
                     if !has_claim_pins {
                         expected_identity.opaque_grant_server = Some(server.to_string());
                     }
-                    let resolved_quirk = quirks.resolve(
-                        client_flags.quirk_profile.as_deref(),
-                        server,
-                        Some(&iss),
-                    );
+                    let resolved_quirk = quirks
+                        .resolve(
+                            client_flags.quirk_profile.as_deref(),
+                            server,
+                            Some(&iss),
+                        )
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let (eff_scopes, scope_notice) =
                         compute_effective_scopes(oauth_scopes, resolved_quirk, &[], &[]);
                     let mut notices = Vec::new();
@@ -3822,26 +3889,23 @@ async fn cmd_add(
                             )?;
                             let iss = report.primary_issuer.expect("checked");
                             let mut notices = Vec::new();
-                            if client_flags.cimd_url.is_some() && report.cimd_supported == Some(false)
+                            if client_flags.cimd_url.is_some()
+                                && report.cimd_supported != Some(true)
                             {
-                                if report.registration_endpoint.is_none() {
-                                    bail!(
-                                        "authorization server explicitly reports client_id_metadata_document_supported=false and has no DCR registration_endpoint; pass --oauth-client-id <id> instead"
-                                    );
-                                }
-                                notices.push(
-                                    "authorization server reports client_id_metadata_document_supported=false; login will fall back to DCR"
-                                        .into(),
+                                bail!(
+                                    "authorization server does not advertise client_id_metadata_document_supported=true; omit --oauth-cimd-url to use DCR or pass --oauth-client-id <id>"
                                 );
                             }
                             if !has_claim_pins {
                                 expected_identity.opaque_grant_server = Some(server.to_string());
                             }
-                            let resolved_quirk = quirks.resolve(
-                                client_flags.quirk_profile.as_deref(),
-                                server,
-                                Some(&iss),
-                            );
+                            let resolved_quirk = quirks
+                                .resolve(
+                                    client_flags.quirk_profile.as_deref(),
+                                    server,
+                                    Some(&iss),
+                                )
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
                             let (eff_scopes, scope_notice) = compute_effective_scopes(
                                 oauth_scopes,
                                 resolved_quirk,
@@ -3988,77 +4052,77 @@ async fn cmd_add(
         }
     }
 
-    let (added, _skipped, wrote) = apply_import_plans(
-        &plans,
-        &paths.machine_toml,
-        &paths.catalog_path(),
-        dry_run,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
-
     let mut login_completed = false;
     let mut login_subject: Option<String> = None;
     let is_oauth = matches!(plan.auth, Some(AuthSpec::Oauth2 { .. }));
-    if wrote && is_oauth && !no_login {
-        if machine.headless {
-            if !as_json {
-                println!(
-                    "Headless host detected: run `mcpgear auth login {server} --headless` to complete OAuth login."
-                );
-            }
-        } else {
-            let binding = plan.binding.as_ref().expect("checked");
-            let resource_url = match plan.transport.as_ref() {
-                Some(TransportSpec::Http { url, .. }) => url.as_str(),
-                _ => "",
-            };
-            let (scopes, client_id, cimd_url, quirk_profile) = match plan.auth.as_ref() {
-                Some(AuthSpec::Oauth2 {
-                    scopes,
-                    client_id,
-                    cimd_url,
-                    quirk_profile,
-                }) => (
-                    scopes.clone(),
-                    client_id.as_deref(),
-                    cimd_url.as_deref(),
-                    quirk_profile.as_deref(),
-                ),
-                _ => (Vec::new(), None, None, None),
-            };
-            let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
-            let quirks = OAuthQuirkRegistry::load_builtin()?;
-            let quirk = quirks.resolve(quirk_profile, server, binding.issuer.as_deref());
-            match run_oauth_login(
-                &oauth_mgr,
-                binding,
-                resource_url,
-                &scopes,
+    let (added, _skipped, wrote) = if !dry_run && is_oauth && !no_login && !machine.headless {
+        let binding = plan.binding.as_ref().expect("checked");
+        let resource_url = match plan.transport.as_ref() {
+            Some(TransportSpec::Http { url, .. }) => url.as_str(),
+            _ => "",
+        };
+        let (scopes, client_id, cimd_url, quirk_profile) = match plan.auth.as_ref() {
+            Some(AuthSpec::Oauth2 {
+                scopes,
                 client_id,
                 cimd_url,
-                quirk,
-                false,
-                &machine.machine_id,
-                sanitized_label.as_deref(),
+                quirk_profile,
+            }) => (
+                scopes.clone(),
+                client_id.as_deref(),
+                cimd_url.as_deref(),
+                quirk_profile.as_deref(),
+            ),
+            _ => (Vec::new(), None, None, None),
+        };
+        let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+        let quirks = OAuthQuirkRegistry::load_builtin()?;
+        let quirk = quirks
+            .resolve(quirk_profile, server, binding.issuer.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let rec = run_oauth_login(
+            &oauth_mgr,
+            binding,
+            resource_url,
+            &scopes,
+            client_id,
+            cimd_url,
+            quirk,
+            false,
+            &machine.machine_id,
+            sanitized_label.as_deref(),
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "OAuth login failed for '{server}' ({e}); mcpgear.yaml and machine.toml were not modified (pass --no-login to add without immediate login)"
             )
-            .await
-            {
-                Ok(rec) => {
-                    login_completed = true;
-                    login_subject = rec.verified_subject;
-                }
-                Err(e) => {
-                    return Err(rollback_added_server_after_login_failure(
-                        server,
-                        &added,
-                        &paths.machine_toml,
-                        &paths.catalog_path(),
-                        &e,
-                    ));
-                }
-            }
+        })?;
+        login_completed = true;
+        login_subject = rec.verified_subject.clone();
+        finalize_add_after_oauth_login(
+            &plans,
+            &paths.machine_toml,
+            &paths.catalog_path(),
+            &oauth_mgr,
+            &rec,
+        )
+        .await?
+    } else {
+        let (added, skipped, wrote) = apply_import_plans(
+            &plans,
+            &paths.machine_toml,
+            &paths.catalog_path(),
+            dry_run,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if wrote && is_oauth && !no_login && machine.headless && !as_json {
+            println!(
+                "Headless host detected: run `mcpgear auth login {server} --headless` to complete OAuth login."
+            );
         }
-    }
+        (added, skipped, wrote)
+    };
 
     if wrote {
         let _ = stop_daemon_if_running(paths).await;
@@ -4159,49 +4223,13 @@ async fn cmd_remove(
     if !dry_run
         && revoke
         && let Some(binding) = machine.bindings.get(server)
-        && let (Some(issuer), Some(expected_id)) = (&binding.issuer, &binding.expected_identity)
-        && let Ok(id_digest) = compute_identity_digest(expected_id)
+        && binding.issuer.is_some()
+        && binding.expected_identity.is_some()
     {
-        let catalog = paths.load_catalog().ok();
-        let url_fallback = catalog
-            .as_ref()
-            .and_then(|cat| cat.servers.get(server))
-            .and_then(|spec| match &spec.transport {
-                TransportSpec::Http { url, .. } => Some(url.as_str()),
-                TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
-            });
-        let resource = binding
-            .resource
-            .as_deref()
-            .or(url_fallback)
-            .or(binding.canonical_origin.as_deref())
-            .unwrap_or("");
-        if !resource.is_empty()
-            && let Ok(oauth_mgr) = OAuthFamilyManager::new(paths.oauth_tokens_path())
-        {
-            if let Some(cat) = catalog.as_ref()
-                && let Some(spec) = cat.servers.get(server)
-                && let AuthSpec::Oauth2 {
-                    client_id,
-                    cimd_url,
-                    ..
-                } = &spec.auth
-                && let Some(cid) = client_id.as_deref().or(cimd_url.as_deref())
-            {
-                let fid = compute_family_id(issuer, resource, cid, Some(expected_id));
-                if let Ok(did_revoke) = oauth_mgr.revoke_and_delete(&fid).await {
-                    revoked = did_revoke;
-                }
-            }
-            if !revoked
-                && let Ok(fid) = oauth_mgr
-                    .find_unique_family_for_binding(issuer, resource, &id_digest)
-                    .await
-                && let Ok(did_revoke) = oauth_mgr.revoke_and_delete(&fid).await
-            {
-                revoked = did_revoke;
-            }
-        }
+        let catalog = paths.load_catalog()?;
+        let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+        revoked =
+            revoke_server_oauth_tokens(&oauth_mgr, server, &machine, Some(&catalog)).await?;
     }
 
     let report = remove_server_from_configs(
@@ -4515,11 +4543,12 @@ fn load_machine_git_overlay(config_dir: &Path, machine_id: &str) -> MachineGitOv
 mod tests {
     use super::*;
 
-    #[test]
-    fn rollback_added_server_restores_yaml_and_toml_on_login_failure() {
+    #[tokio::test]
+    async fn finalize_add_after_oauth_login_preserves_concurrent_entry_and_cleans_fresh_token() {
         let tmp = tempfile::tempdir().unwrap();
         let machine_toml_path = tmp.path().join("machine.toml");
         let catalog_yaml_path = tmp.path().join("mcpgear.yaml");
+        let oauth_store_path = tmp.path().join("oauth-tokens.json");
         let init_machine = "schema_version = 1\nmachine_id = \"mac\"\ntrust_tier = \"personal\"\nmax_credential_classes = [\"public\", \"dev\", \"personal\"]\n";
         let empty_cat = CatalogConfig {
             api_version: "mcpgear/v1alpha1".into(),
@@ -4562,28 +4591,66 @@ mod tests {
         )
         .unwrap();
 
-        let (added, _, wrote) =
-            apply_import_plans(&[plan], &machine_toml_path, &catalog_yaml_path, false).unwrap();
-        assert!(wrote);
-        assert_eq!(added.len(), 1);
-
-        let err = rollback_added_server_after_login_failure(
-            "expo",
-            &added,
+        // Simulate a concurrent writer adding a different `expo` server while browser OAuth ran.
+        let concurrent_plan = plan_add_server(
+            &AddServerInput {
+                id: "expo".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://other.example.com/mcp".into(),
+                },
+                credential_class: CredentialClass::Public,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::None,
+            },
+            &empty_cat,
+            &machine,
+        )
+        .unwrap();
+        let (_, _, wrote_concurrent) = apply_import_plans(
+            &[concurrent_plan],
             &machine_toml_path,
             &catalog_yaml_path,
-            &OAuthError::TokenExchangeFailed("token exchange HTTP 401: invalid".into()),
-        );
-        let msg = err.to_string();
-        assert!(
-            msg.contains("rolled back changes") && msg.contains("--no-login"),
-            "unexpected error message: {msg}"
-        );
+            false,
+        )
+        .unwrap();
+        assert!(wrote_concurrent);
 
+        let oauth_mgr = OAuthFamilyManager::new(oauth_store_path).unwrap();
+        let rec: mcpgear_auth::OAuthFamilyRecord = serde_json::from_value(json!({
+            "family_id": "fam-fresh-expo",
+            "generation": 0,
+            "issuer": "https://mcp.expo.dev",
+            "resource": "https://mcp.expo.dev/mcp",
+            "canonical_origin": "https://mcp.expo.dev",
+            "identity_digest": "id-expo",
+            "client_id": "https://mcpgear.dev/oauth/client.json",
+            "token_endpoint": "https://mcp.expo.dev/oauth/token",
+            "access_token": "fresh-access-tok",
+            "scopes": ["mcp:access"],
+            "verified_subject": "opaque:expo",
+            "updated_at": "2026-12-10T00:00:00Z"
+        }))
+        .unwrap();
+        let rec = oauth_mgr.commit_record(rec, None).await.unwrap();
+        assert_eq!(rec.generation, 1);
+
+        let res = finalize_add_after_oauth_login(
+            &[plan],
+            &machine_toml_path,
+            &catalog_yaml_path,
+            &oauth_mgr,
+            &rec,
+        )
+        .await;
+        assert!(res.is_err());
+
+        // Concurrent entry MUST remain intact, and the fresh generation==1 token MUST be removed!
         let after_cat: CatalogConfig = load_yaml(&catalog_yaml_path).unwrap();
-        let after_machine: MachineConfig =
-            toml::from_str(&std::fs::read_to_string(&machine_toml_path).unwrap()).unwrap();
-        assert!(!after_cat.servers.contains_key("expo"));
-        assert!(!after_machine.bindings.contains_key("expo"));
+        assert!(matches!(
+            &after_cat.servers["expo"].transport,
+            TransportSpec::Http { url, .. } if url == "https://other.example.com/mcp"
+        ));
+        assert!(oauth_mgr.get_record("fam-fresh-expo").await.unwrap().is_none());
     }
 }

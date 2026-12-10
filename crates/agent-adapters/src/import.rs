@@ -204,13 +204,12 @@ fn normalize_oauth_client_options(
     let norm_quirk = quirk_profile
         .as_deref()
         .map(|raw| {
-            let q = raw.trim();
-            if !is_safe_server_id(q) {
+            if !is_safe_server_id(raw) {
                 return Err(format!(
-                    "invalid --oauth-quirk profile '{q}' (must match ^[a-z][a-z0-9-]{{0,48}}$)"
+                    "invalid --oauth-quirk profile '{raw}' (must match ^[a-z][a-z0-9-]{{0,48}}$)"
                 ));
             }
-            Ok(q.to_string())
+            Ok(raw.to_string())
         })
         .transpose()?;
     Ok(NormalizedOauthClientOptions {

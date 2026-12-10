@@ -652,39 +652,37 @@ pub fn is_safe_oauth_url_chars(raw: &str) -> bool {
         })
 }
 
-/// Validates a static OAuth 2.1 `client_id` (visible ASCII 0x21..=0x7E, non-empty, <= 512 bytes).
+/// Validates a static OAuth 2.1 `client_id` (visible ASCII 0x21..=0x7E, non-empty, <= 512 bytes, no padding).
 pub fn validate_oauth_client_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err("OAuth2 client_id cannot be empty".into());
     }
-    if trimmed.len() > 512 {
+    if raw.len() > 512 {
         return Err("OAuth2 client_id exceeds 512 byte limit".into());
     }
-    if !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+    if !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
         return Err(
             "OAuth2 client_id must contain only visible ASCII characters (no whitespace, control chars, or non-ASCII)"
                 .into(),
         );
     }
-    Ok(trimmed.to_string())
+    Ok(raw.to_string())
 }
 
 /// Validates an OAuth Client ID Metadata Document (CIMD) HTTPS URL per MCP 2025-11-25.
-/// Requires `https://`, a non-empty path without query/fragment/userinfo/dot-segment traversal,
+/// Requires `https://`, a non-empty path without whitespace, query/fragment/userinfo/dot-segment traversal,
 /// canonical origin check, and bounded length (`<= 512`).
 pub fn validate_cimd_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err("CIMD URL cannot be empty".into());
     }
-    if trimmed.len() > 512 {
+    if raw.len() > 512 {
         return Err("CIMD URL exceeds 512 byte limit".into());
     }
-    if trimmed.contains('\\') || !is_safe_oauth_url_chars(trimmed) {
+    if raw.contains('\\') || !is_safe_oauth_url_chars(raw) {
         return Err("CIMD URL contains disallowed characters".into());
     }
-    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid CIMD URL syntax: {e}"))?;
+    let parsed = Url::parse(raw).map_err(|e| format!("invalid CIMD URL syntax: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("CIMD URL must use https:// scheme".into());
     }
@@ -694,14 +692,18 @@ pub fn validate_cimd_url(raw: &str) -> Result<String, String> {
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err("CIMD URL must not contain query string or fragment".into());
     }
-    parse_canonical_origin(trimmed)?;
+    parse_canonical_origin(raw)?;
 
-    let (_, after_scheme) = trimmed
+    let (_, after_scheme) = raw
         .split_once("://")
         .ok_or_else(|| "CIMD URL missing '://' separator".to_string())?;
     let Some(slash_idx) = after_scheme.find('/') else {
         return Err("CIMD URL must contain a non-empty HTTPS path".into());
     };
+    let raw_authority = &after_scheme[..slash_idx];
+    if raw_authority.contains('@') {
+        return Err("CIMD URL must not contain userinfo".into());
+    }
     let raw_path = &after_scheme[slash_idx..];
     if raw_path == "/" || raw_path.contains("//") {
         return Err("CIMD URL must contain a valid non-empty path without '//'".into());
@@ -719,7 +721,7 @@ pub fn validate_cimd_url(raw: &str) -> Result<String, String> {
         return Err("CIMD URL must contain a non-empty path".into());
     }
 
-    Ok(trimmed.to_string())
+    Ok(raw.to_string())
 }
 
 /// Compares a request URL against a pinned OAuth `resource` URI using parsed canonical origins
@@ -855,9 +857,7 @@ fn validate_binding(
                 ..
             } = &spec.auth
             {
-                let has_client_id = client_id.as_deref().is_some_and(|s| !s.is_empty());
-                let has_cimd_url = cimd_url.as_deref().is_some_and(|s| !s.is_empty());
-                if has_client_id && has_cimd_url {
+                if client_id.is_some() && cimd_url.is_some() {
                     return ServerPolicyStatus::BindingInvalid {
                         reason: "OAuth2 auth cannot specify both client_id and cimd_url".into(),
                     };
@@ -1361,27 +1361,30 @@ mod tests {
     #[test]
     fn validates_oauth_client_id_and_cimd_url_strictly() {
         assert_eq!(
-            validate_oauth_client_id("  app_123-XYZ  ").unwrap(),
+            validate_oauth_client_id("app_123-XYZ").unwrap(),
             "app_123-XYZ"
         );
         assert!(validate_oauth_client_id("").is_err());
         assert!(validate_oauth_client_id("   ").is_err());
+        assert!(validate_oauth_client_id(" app_123 ").is_err());
         assert!(validate_oauth_client_id("has space").is_err());
         assert!(validate_oauth_client_id("bad\nline").is_err());
         assert!(validate_oauth_client_id("nonascii_é").is_err());
         assert!(validate_oauth_client_id(&"a".repeat(513)).is_err());
 
         assert_eq!(
-            validate_cimd_url("  https://mcpgear.dev/oauth/client.json  ").unwrap(),
+            validate_cimd_url("https://mcpgear.dev/oauth/client.json").unwrap(),
             "https://mcpgear.dev/oauth/client.json"
         );
         for bad in [
             "",
+            " https://mcpgear.dev/oauth/client.json ",
             "http://127.0.0.1:8080/client.json",
             "http://example.com/client.json",
             "https://example.com",
             "https://example.com/",
             "https://user:pass@example.com/client.json",
+            "https://@example.com/client.json",
             "https://example.com/client.json?foo=bar",
             "https://example.com/client.json#frag",
             "https://example.com/a/../client.json",
