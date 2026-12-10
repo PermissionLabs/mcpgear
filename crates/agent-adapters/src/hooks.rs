@@ -30,12 +30,12 @@ is_single_command() {
 }
 
 # Block human-gated subcommands regardless of flag order or simple quoting
-if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret|import)["'\'']?([[:space:]"'\''}]|$)'; then
+if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret|import|add|remove)["'\'']?([[:space:]"'\''}]|$)'; then
   EXEMPT=0
   if is_single_command; then
     if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+auth[[:space:]]+(status|discover)([[:space:]"'\''}]|$)'; then
       EXEMPT=1
-    elif printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+import[[:space:]].*--dry-run([[:space:]"'\''}]|$)'; then
+    elif printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+(import|add|remove)[[:space:]].*--dry-run([[:space:]"'\''}]|$)'; then
       EXEMPT=1
     fi
   fi
@@ -100,6 +100,8 @@ pub fn export_permissions_for_agent(
         "Bash(mcpgear trust:*)".to_string(),
         "Bash(mcpgear on:*)".to_string(),
         "Bash(mcpgear import:*)".to_string(),
+        "Bash(mcpgear add:*)".to_string(),
+        "Bash(mcpgear remove:*)".to_string(),
         "Bash(mcpgear auth login:*)".to_string(),
         "Bash(mcpgear auth revoke:*)".to_string(),
         "Bash(mcpgear secret:*)".to_string(),
@@ -374,6 +376,14 @@ mod tests {
                 run_hook(r#"{"tool_input":{"command":"mcpgear import --from claude --dry-run"}}"#),
                 0
             );
+            assert_eq!(
+                run_hook(r#"{"tool_input":{"command":"mcpgear add linear https://mcp.linear.app/mcp --dry-run"}}"#),
+                0
+            );
+            assert_eq!(
+                run_hook(r#"{"tool_input":{"command":"mcpgear remove linear --dry-run"}}"#),
+                0
+            );
 
             // Chained / comment-smuggled / human-gated / --force invocations MUST be blocked (exit 2)
             for blocked in [
@@ -383,6 +393,8 @@ mod tests {
                 r#"{"tool_input":{"command":"mcpgear sync --json --force linear"}}"#,
                 r#"{"tool_input":{"command":"mcpgear init --machine mac --trust-tier personal --force"}}"#,
                 r#"{"tool_input":{"command":"mcpgear import --from claude --only linear"}}"#,
+                r#"{"tool_input":{"command":"mcpgear add linear https://mcp.linear.app/mcp"}}"#,
+                r#"{"tool_input":{"command":"mcpgear remove linear"}}"#,
                 r#"{"tool_input":{"command":"mcpgear auth login linear"}}"#,
             ] {
                 assert_eq!(run_hook(blocked), 2, "expected hook to block: {blocked}");

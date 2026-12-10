@@ -163,10 +163,12 @@ fn normalize_expected_identity(id: &ExpectedIdentity) -> Result<ExpectedIdentity
         account_id: norm(&id.account_id),
         tenant_id: norm(&id.tenant_id),
         email_domain: norm(&id.email_domain),
+        opaque_grant_server: norm(&id.opaque_grant_server),
     };
     if normalized.account_id.is_none()
         && normalized.tenant_id.is_none()
         && normalized.email_domain.is_none()
+        && normalized.opaque_grant_server.is_none()
     {
         return Err(
             "--auth oauth2 requires at least one of --expected-email-domain, --expected-account-id, or --expected-tenant-id"
@@ -174,6 +176,296 @@ fn normalize_expected_identity(id: &ExpectedIdentity) -> Result<ExpectedIdentity
         );
     }
     Ok(normalized)
+}
+
+#[derive(Debug, Clone)]
+pub enum AddTransportInput {
+    Http { url: String },
+    Stdio { command: String, args: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct AddServerInput {
+    pub id: String,
+    pub transport: AddTransportInput,
+    pub credential_class: CredentialClass,
+    pub expose: ExposeMode,
+    pub providers_include: Vec<AgentKind>,
+    pub auth: ImportAuthConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoveServerReport {
+    pub id: String,
+    pub removed_from_catalog: bool,
+    pub removed_from_bindings: bool,
+    pub wrote: bool,
+}
+
+/// Plans a single new server addition (`mcpgear add`) using the exact same validation,
+/// secret-argument scanning, URL/origin pinning, and OAuth2 rules as `mcpgear import`.
+pub fn plan_add_server(
+    input: &AddServerInput,
+    existing_catalog: &CatalogConfig,
+    existing_machine: &MachineConfig,
+) -> Result<ImportedServerPlan, String> {
+    if !is_safe_server_id(&input.id) {
+        if let Some(sug) = normalize_server_id(&input.id) {
+            return Err(format!(
+                "invalid server ID '{}' (must match ^[a-z][a-z0-9-]{{0,48}}$; try '{sug}')",
+                input.id
+            ));
+        }
+        return Err(format!(
+            "invalid server ID '{}' (must match ^[a-z][a-z0-9-]{{0,48}}$)",
+            input.id
+        ));
+    }
+    if existing_catalog.servers.contains_key(&input.id)
+        || existing_machine.bindings.contains_key(&input.id)
+    {
+        return Err(format!(
+            "server '{}' already exists in mcpgear.yaml or machine.toml (run `mcpgear remove {}` first to replace it)",
+            input.id, input.id
+        ));
+    }
+    if !existing_machine
+        .max_credential_classes
+        .contains(&input.credential_class)
+    {
+        return Err(format!(
+            "credential_class '{:?}' exceeds machine.toml max_credential_classes",
+            input.credential_class
+        ));
+    }
+
+    let mut notices = Vec::new();
+    if matches!(input.expose, ExposeMode::Folder) {
+        notices.push(
+            "expose=folder: add allowed tool names to tools.allow in mcpgear.yaml before calling via `mcpgear call`"
+                .into(),
+        );
+    }
+
+    match &input.transport {
+        AddTransportInput::Http { url } => {
+            let trimmed = url.trim();
+            if !is_safe_oauth_url_chars(trimmed) {
+                return Err("HTTP server URL contains disallowed characters".into());
+            }
+            let parsed = url::Url::parse(trimmed)
+                .map_err(|_| "invalid HTTP URL syntax (value redacted)".to_string())?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("URL contains embedded userinfo credentials (rejected)".into());
+            }
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err("URL contains query string or fragment that may carry credentials (rejected)".into());
+            }
+            let (scheme, host, port) = parse_canonical_origin(trimmed)
+                .map_err(|e| format!("URL violates HTTPS/loopback origin policy: {e}"))?;
+            let origin = format!("{scheme}://{host}:{port}");
+            let mut binding = empty_binding(input.credential_class);
+            binding.canonical_origin = Some(origin);
+            if parsed.path().len() > 1 && parsed.path() != "/mcp" {
+                notices.push(
+                    "verify URL path contains no embedded API token before committing mcpgear.yaml"
+                        .into(),
+                );
+            }
+
+            let auth_spec = match &input.auth {
+                ImportAuthConfig::None => AuthSpec::None,
+                ImportAuthConfig::Oauth2 {
+                    issuer,
+                    resource,
+                    scopes,
+                    expected_identity,
+                } => {
+                    let norm_issuer = validate_oauth_url(issuer, "--oauth-issuer")?;
+                    let norm_resource = match resource {
+                        Some(r) => validate_oauth_url(r, "--oauth-resource")?,
+                        None => trimmed.to_string(),
+                    };
+                    if !url_matches_resource(trimmed, &norm_resource) {
+                        return Err(
+                            "HTTP server URL does not match --oauth-resource origin/path subtree"
+                                .into(),
+                        );
+                    }
+                    let norm_id = normalize_expected_identity(expected_identity)?;
+                    if let Some(op) = &norm_id.opaque_grant_server
+                        && op != &input.id
+                    {
+                        return Err(
+                            "opaque_grant_server must match the exact server ID being added".into(),
+                        );
+                    }
+                    binding.issuer = Some(norm_issuer);
+                    binding.resource = Some(norm_resource);
+                    binding.expected_identity = Some(norm_id);
+                    AuthSpec::Oauth2 {
+                        scopes: scopes.clone(),
+                        client_id: None,
+                        cimd_url: None,
+                        quirk_profile: None,
+                    }
+                }
+            };
+
+            Ok(ImportedServerPlan {
+                id: input.id.clone(),
+                original_id: None,
+                transport: Some(TransportSpec::Http {
+                    url: trimmed.to_string(),
+                    header_refs: BTreeMap::new(),
+                }),
+                auth: Some(auth_spec),
+                expose: Some(input.expose),
+                providers_include: input.providers_include.clone(),
+                binding: Some(binding),
+                tools: Some(ToolPolicySpec::default()),
+                stripped_secret_keys: Vec::new(),
+                notices,
+                already_exists: false,
+                skipped_reason: None,
+            })
+        }
+        AddTransportInput::Stdio { command, args } => {
+            if matches!(input.auth, ImportAuthConfig::Oauth2 { .. }) {
+                return Err("--auth oauth2 is only supported for HTTP servers".into());
+            }
+            if is_already_mcpgear_proxy(command, args) {
+                return Err("cannot add an `mcpgear proxy` command as an upstream server".into());
+            }
+            let mut prev_cred = false;
+            for (idx, a) in args.iter().enumerate() {
+                let (secret_reason, next_cred) = detect_secret_in_arg(a, prev_cred);
+                if let Some(reason) = secret_reason {
+                    return Err(format!("arg[{idx}] {reason}"));
+                }
+                prev_cred = next_cred;
+            }
+            let abs_cmd = resolve_absolute_executable(command)?;
+            let mut binding = empty_binding(input.credential_class);
+            binding.command = Some(abs_cmd.clone());
+            binding.argv = Some(args.clone());
+            Ok(ImportedServerPlan {
+                id: input.id.clone(),
+                original_id: None,
+                transport: Some(TransportSpec::Stdio {
+                    command: abs_cmd,
+                    args: args.clone(),
+                    env_refs: BTreeMap::new(),
+                    lifecycle: StdioLifecycle::Stateful,
+                }),
+                auth: Some(AuthSpec::None),
+                expose: Some(input.expose),
+                providers_include: input.providers_include.clone(),
+                binding: Some(binding),
+                tools: Some(ToolPolicySpec::default()),
+                stripped_secret_keys: Vec::new(),
+                notices,
+                already_exists: false,
+                skipped_reason: None,
+            })
+        }
+    }
+}
+
+/// Removes a server cleanly from `mcpgear.yaml` and `machine.toml` `[bindings]` under an
+/// exclusive lock with rollback protection.
+pub fn remove_server_from_configs(
+    server_id: &str,
+    machine_toml_path: &Path,
+    catalog_yaml_path: &Path,
+    dry_run: bool,
+) -> Result<RemoveServerReport, String> {
+    if !is_safe_server_id(server_id) {
+        return Err(format!("invalid server ID '{server_id}'"));
+    }
+
+    let lock_path = machine_toml_path.with_extension("toml.lock");
+    let lock_file = if dry_run {
+        None
+    } else {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
+        f.lock()
+            .map_err(|e| format!("failed to acquire lock {}: {e}", lock_path.display()))?;
+        Some(f)
+    };
+
+    let raw_toml = std::fs::read_to_string(machine_toml_path)
+        .map_err(|e| format!("failed to read {}: {e}", machine_toml_path.display()))?;
+    let mut doc: toml_edit::DocumentMut = raw_toml
+        .parse()
+        .map_err(|_| format!("failed to parse {}", machine_toml_path.display()))?;
+    let mut catalog: CatalogConfig = load_yaml(catalog_yaml_path)
+        .map_err(|e| format!("failed to read {}: {e}", catalog_yaml_path.display()))?;
+
+    let in_catalog = catalog.servers.contains_key(server_id);
+    let in_bindings = doc
+        .get("bindings")
+        .and_then(toml_edit::Item::as_table)
+        .is_some_and(|t| t.contains_key(server_id));
+
+    if !in_catalog && !in_bindings {
+        drop(lock_file);
+        return Err(format!(
+            "server '{server_id}' not found in mcpgear.yaml or machine.toml"
+        ));
+    }
+
+    if dry_run {
+        return Ok(RemoveServerReport {
+            id: server_id.to_string(),
+            removed_from_catalog: in_catalog,
+            removed_from_bindings: in_bindings,
+            wrote: false,
+        });
+    }
+
+    if in_catalog {
+        catalog.servers.remove(server_id);
+    }
+    if in_bindings
+        && let Some(tbl) = doc
+            .get_mut("bindings")
+            .and_then(toml_edit::Item::as_table_mut)
+    {
+        tbl.remove(server_id);
+    }
+
+    let yaml_out = serde_yaml::to_string(&catalog)
+        .map_err(|e| format!("failed to serialize mcpgear.yaml: {e}"))?;
+    let toml_out = doc.to_string();
+    let prev_yaml = std::fs::read(catalog_yaml_path)
+        .map_err(|e| format!("failed to snapshot {} before write: {e}", catalog_yaml_path.display()))?;
+    atomic_write_preserving_symlink(catalog_yaml_path, yaml_out.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", catalog_yaml_path.display()))?;
+    if let Err(e) = atomic_write_preserving_symlink(machine_toml_path, toml_out.as_bytes()) {
+        if let Err(rb_err) = atomic_write_preserving_symlink(catalog_yaml_path, &prev_yaml) {
+            return Err(format!(
+                "failed to write {}: {e}; AND rollback of {} failed: {rb_err}",
+                machine_toml_path.display(),
+                catalog_yaml_path.display()
+            ));
+        }
+        return Err(format!("failed to write {}: {e}", machine_toml_path.display()));
+    }
+
+    drop(lock_file);
+    Ok(RemoveServerReport {
+        id: server_id.to_string(),
+        removed_from_catalog: in_catalog,
+        removed_from_bindings: in_bindings,
+        wrote: true,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1102,6 +1394,9 @@ pub fn apply_import_plans(
             if let Some(d) = &eid.email_domain {
                 eid_tbl["email_domain"] = toml_edit::value(d.as_str());
             }
+            if let Some(op) = &eid.opaque_grant_server {
+                eid_tbl["opaque_grant_server"] = toml_edit::value(op.as_str());
+            }
             if !eid_tbl.is_empty() {
                 bt["expected_identity"] = toml_edit::Item::Table(eid_tbl);
             }
@@ -1497,11 +1792,7 @@ url = "https://dup2.example.com/mcp"
                     issuer: "https://mcp.linear.app".into(),
                     resource: None,
                     scopes: vec![],
-                    expected_identity: ExpectedIdentity {
-                        account_id: None,
-                        tenant_id: None,
-                        email_domain: None,
-                    },
+                    expected_identity: ExpectedIdentity::default(),
                 },
                 ..ImportOptions::default()
             },
@@ -1523,9 +1814,8 @@ url = "https://dup2.example.com/mcp"
                     resource: None,
                     scopes: vec![],
                     expected_identity: ExpectedIdentity {
-                        account_id: None,
-                        tenant_id: None,
                         email_domain: Some("example.com".into()),
+                        ..ExpectedIdentity::default()
                     },
                 },
                 ..ImportOptions::default()
@@ -1558,9 +1848,8 @@ url = "https://dup2.example.com/mcp"
                     resource: None,
                     scopes: vec!["read".into()],
                     expected_identity: ExpectedIdentity {
-                        account_id: None,
-                        tenant_id: None,
                         email_domain: Some("permissionlabs.dev".into()),
+                        ..ExpectedIdentity::default()
                     },
                 },
                 ..ImportOptions::default()
@@ -1619,5 +1908,108 @@ url = "https://dup2.example.com/mcp"
         let (stdio_q_reason, _) =
             detect_secret_in_arg("https://mcp.example.com/mcp?apiKey=secret123", false);
         assert!(stdio_q_reason.is_some());
+    }
+
+    #[test]
+    fn add_and_remove_server_enforces_bindings_policy_and_secret_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_path = tmp.path().join("machine.toml");
+        std::fs::write(
+            &machine_path,
+            "schema_version = 1\nmachine_id = \"mac\"\ntrust_tier = \"personal\"\nmax_credential_classes = [\"public\", \"dev\", \"personal\"]\n",
+        )
+        .unwrap();
+        let catalog_path = tmp.path().join("mcpgear.yaml");
+        let empty_cat = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers: BTreeMap::new(),
+        };
+        std::fs::write(&catalog_path, serde_yaml::to_string(&empty_cat).unwrap()).unwrap();
+        let machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+
+        // 1. Secret in stdio args is rejected before planning
+        let bad_stdio = plan_add_server(
+            &AddServerInput {
+                id: "bad-srv".into(),
+                transport: AddTransportInput::Stdio {
+                    command: "/usr/bin/python3".into(),
+                    args: vec!["--api-key=sk_live_NEVER_ADD_123456".into()],
+                },
+                credential_class: CredentialClass::Public,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::None,
+            },
+            &empty_cat,
+            &machine,
+        );
+        assert!(bad_stdio.is_err());
+
+        // 2. OAuth2 HTTP server with server-scoped opaque_grant_server passes policy validation
+        let oauth_plan = plan_add_server(
+            &AddServerInput {
+                id: "notion".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://mcp.notion.com/mcp".into(),
+                },
+                credential_class: CredentialClass::Personal,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.notion.com".into(),
+                    resource: Some("https://mcp.notion.com/mcp".into()),
+                    scopes: Vec::new(),
+                    expected_identity: ExpectedIdentity {
+                        opaque_grant_server: Some("notion".into()),
+                        ..ExpectedIdentity::default()
+                    },
+                },
+            },
+            &empty_cat,
+            &machine,
+        )
+        .unwrap();
+        let (added, _, wrote) =
+            apply_import_plans(&[oauth_plan], &machine_path, &catalog_path, false).unwrap();
+        assert!(wrote);
+        assert_eq!(added.len(), 1);
+
+        let cat1: CatalogConfig = load_yaml(&catalog_path).unwrap();
+        let m1: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+        let resolved = mcpgear_core::policy::resolve_effective_servers(
+            &m1,
+            &cat1,
+            &BTreeMap::new(),
+            &MachineGitOverlay::default(),
+            &LocalOverride::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved["notion"].status,
+            mcpgear_core::policy::ServerPolicyStatus::Allowed
+        );
+
+        // 3. Removing server cleans both mcpgear.yaml and machine.toml [bindings]
+        let dry = remove_server_from_configs("notion", &machine_path, &catalog_path, true).unwrap();
+        assert!(!dry.wrote);
+        assert!(dry.removed_from_catalog && dry.removed_from_bindings);
+
+        let rem =
+            remove_server_from_configs("notion", &machine_path, &catalog_path, false).unwrap();
+        assert!(rem.wrote);
+        assert!(rem.removed_from_catalog && rem.removed_from_bindings);
+
+        let cat2: CatalogConfig = load_yaml(&catalog_path).unwrap();
+        let m2: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+        assert!(!cat2.servers.contains_key("notion"));
+        assert!(!m2.bindings.contains_key("notion"));
+
+        // Removing again fails closed
+        assert!(remove_server_from_configs("notion", &machine_path, &catalog_path, false).is_err());
     }
 }

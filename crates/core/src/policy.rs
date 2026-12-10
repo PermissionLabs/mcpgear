@@ -532,7 +532,7 @@ pub fn resolve_effective_servers(
                     ),
                 }
             } else {
-                validate_binding(machine, spec, binding)
+                validate_binding(id, machine, spec, binding)
             }
         } else {
             let requires_binding = matches!(
@@ -689,6 +689,7 @@ const RESERVED_HTTP_HEADERS: &[&str] = &[
 ];
 
 fn validate_binding(
+    server_id: &str,
     machine: &MachineConfig,
     spec: &ServerSpec,
     binding: &ServerBinding,
@@ -782,10 +783,11 @@ fn validate_binding(
                     id.account_id.as_deref().is_some_and(|s| !s.is_empty())
                         || id.tenant_id.as_deref().is_some_and(|s| !s.is_empty())
                         || id.email_domain.as_deref().is_some_and(|s| !s.is_empty())
+                        || id.opaque_grant_server.as_deref() == Some(server_id)
                 });
                 if binding.issuer.is_none() || !has_identity {
                     return ServerPolicyStatus::BindingInvalid {
-                        reason: "OAuth2 binding must pin issuer and a non-empty expected_identity (account_id, tenant_id, or email_domain)".into(),
+                        reason: "OAuth2 binding must pin issuer and a non-empty expected_identity (account_id, tenant_id, email_domain, or matching opaque_grant_server)".into(),
                     };
                 }
             }

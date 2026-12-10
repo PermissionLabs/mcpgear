@@ -503,4 +503,87 @@ url = "https://other.example.com/mcp"
         cy_before,
         std::fs::read(home.join(".config/mcpgear/mcpgear.yaml")).unwrap()
     );
+
+    // 6. `mcpgear add` 1-line stdio + HTTP --dry-run tests (and secret-arg rejection)
+    let py_bin = if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let add_stdio = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-py",
+            "--credential-class",
+            "public",
+            "--dry-run",
+            "--json",
+            "--",
+            py_bin,
+            "-V",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_stdio.status.success(),
+        "add stdio --dry-run failed: {}",
+        String::from_utf8_lossy(&add_stdio.stderr)
+    );
+    let add_stdio_val: Value = serde_json::from_slice(&add_stdio.stdout).unwrap();
+    assert_eq!(add_stdio_val["wrote"], false);
+    assert_eq!(add_stdio_val["server"]["id"], "local-py");
+    assert_eq!(add_stdio_val["server"]["transport"]["type"], "stdio");
+
+    let add_secret_arg = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "bad-py",
+            "--dry-run",
+            "--",
+            py_bin,
+            "--token=sk_live_SECRET_MUST_REJECT_999",
+        ])
+        .output()
+        .unwrap();
+    assert!(!add_secret_arg.status.success());
+
+    let add_http_none = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http",
+            "http://127.0.0.1:54321/mcp",
+            "--auth",
+            "none",
+            "--credential-class",
+            "public",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_http_none.status.success(),
+        "add http --dry-run failed: {}",
+        String::from_utf8_lossy(&add_http_none.stderr)
+    );
+    let add_http_val: Value = serde_json::from_slice(&add_http_none.stdout).unwrap();
+    assert_eq!(add_http_val["server"]["id"], "local-http");
+    assert_eq!(add_http_val["server"]["auth"]["type"], "none");
+
+    // `mcpgear remove` nonexistent server fails closed
+    let rem_missing = mcpgear_cmd(home, &run_dir)
+        .args(["remove", "does-not-exist", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!rem_missing.status.success());
+
+    // Confirm zero writes after all --dry-run commands
+    assert_eq!(
+        mt_before,
+        std::fs::read(home.join(".local/state/mcpgear/machine.toml")).unwrap()
+    );
+    assert_eq!(
+        cy_before,
+        std::fs::read(home.join(".config/mcpgear/mcpgear.yaml")).unwrap()
+    );
 }

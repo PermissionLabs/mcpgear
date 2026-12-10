@@ -117,13 +117,25 @@ cargo install mcpgear --locked
 
 ## Quick Start
 
-### 1. Initialize your machine trust root & Git config repo
+### 1. Initialize your machine trust root & add your first MCP server in 1 line
 
 ```bash
 mcpgear init --machine macbook --trust-tier personal
+
+# Remote HTTP / OAuth 2.1 MCP (auto-discovers OAuth 2.1, pins with Touch ID/polkit, opens browser login!)
+mcpgear add linear https://mcp.linear.app/mcp
+
+# Local stdio MCP (resolves absolute executable, scans args for secrets, pins with Touch ID/polkit)
+mcpgear add playwright --credential-class public -- npx -y @playwright/mcp@0.0.42
+
+# Sync once to wire Claude Code, Codex CLI, and Antigravity together:
+mcpgear sync --dry-run && mcpgear sync
+
+# Remove cleanly anytime:
+mcpgear remove linear --revoke
 ```
 
-Optional: safely migrate existing MCP servers from Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, or Windsurf (**strips env/header values and skips recognized credential-bearing CLI args/URL queries; always review URL paths & args before committing `mcpgear.yaml`**):
+Or migrate existing MCP servers from Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, or Windsurf (**strips env/header values and skips recognized credential-bearing CLI args/URL queries; always review URL paths & args before committing `mcpgear.yaml`**):
 
 ```bash
 # Preview everything eligible from Claude / Codex / Antigravity (zero writes)

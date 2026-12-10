@@ -300,7 +300,7 @@ pub struct ServerBinding {
     pub remote_server: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedIdentity {
     #[serde(default)]
@@ -309,6 +309,11 @@ pub struct ExpectedIdentity {
     pub tenant_id: Option<String>,
     #[serde(default)]
     pub email_domain: Option<String>,
+    /// Opt-in server-scoped opaque OAuth 2.1 grant binding for authorization servers that do not
+    /// issue OIDC `id_token` or `userinfo_endpoint` (must equal the exact server ID so aliases
+    /// never share token families).
+    #[serde(default)]
+    pub opaque_grant_server: Option<String>,
 }
 
 /// Git-synced declarative catalog (`~/.config/mcpgear/mcpgear.yaml`).

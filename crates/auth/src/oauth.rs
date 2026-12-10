@@ -90,9 +90,13 @@ pub fn compute_identity_digest(expected: &ExpectedIdentity) -> Result<String, OA
     let acct = expected.account_id.as_deref().filter(|s| !s.is_empty());
     let tenant = expected.tenant_id.as_deref().filter(|s| !s.is_empty());
     let dom = expected.email_domain.as_deref().filter(|s| !s.is_empty());
-    if acct.is_none() && tenant.is_none() && dom.is_none() {
+    let opaque = expected
+        .opaque_grant_server
+        .as_deref()
+        .filter(|s| !s.is_empty());
+    if acct.is_none() && tenant.is_none() && dom.is_none() && opaque.is_none() {
         return Err(OAuthError::InvalidBinding(
-            "expected_identity must specify at least one of account_id, tenant_id, or email_domain"
+            "expected_identity must specify at least one of account_id, tenant_id, email_domain, or opaque_grant_server"
                 .into(),
         ));
     }
@@ -111,6 +115,10 @@ pub fn compute_identity_digest(expected: &ExpectedIdentity) -> Result<String, OA
     if let Some(d) = dom {
         hasher.update(b"dom=");
         hasher.update(d.to_ascii_lowercase().as_bytes());
+    }
+    if let Some(op) = opaque {
+        hasher.update(b"\0opaque=");
+        hasher.update(op.as_bytes());
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -1577,6 +1585,8 @@ pub async fn run_oauth_login(
         if headless_relay {
             eprintln!("  Option A (SSH forward): ssh -L {port}:127.0.0.1:{port} <this-host>");
             eprintln!("  Option B (paste-back):  open URL below, then paste the final callback URL into stdin");
+        } else if open_browser_url(&auth_url) {
+            eprintln!("  Opened authorization URL in your default browser.");
         }
         eprintln!("  Authorize URL: {auth_url}");
 
@@ -1610,35 +1620,74 @@ pub async fn run_oauth_login(
     };
 
     // Post-login exact `expected_identity` verification (validated id_token or HTTP 2xx userinfo).
-    let claims_result: Result<Value, OAuthError> = if let Some(id_tok) = &tok_resp.id_token {
-        decode_and_validate_id_token_claims(id_tok, &as_meta.issuer, &client_id)
-    } else if let Some(ui_ep) = &as_meta.userinfo_endpoint {
-        parse_canonical_origin(ui_ep).map_err(OAuthError::DiscoveryFailed)?;
-        let resp = manager
-            .http
-            .get(ui_ep)
-            .bearer_auth(&tok_resp.access_token)
-            .send()
-            .await
-            .map_err(|e| OAuthError::IdentityMismatch(format!("userinfo fetch failed: {e}")))?;
-        if !resp.status().is_success() {
-            Err(OAuthError::IdentityMismatch(format!(
-                "userinfo endpoint returned HTTP {}",
-                resp.status().as_u16()
-            )))
+    let has_claim_pins = expected_identity
+        .account_id
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+        || expected_identity
+            .tenant_id
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+        || expected_identity
+            .email_domain
+            .as_deref()
+            .is_some_and(|s| !s.is_empty());
+
+    let verified_subject_res: Result<Option<String>, OAuthError> = if has_claim_pins {
+        let claims_result: Result<Value, OAuthError> = if let Some(id_tok) = &tok_resp.id_token {
+            decode_and_validate_id_token_claims(id_tok, &as_meta.issuer, &client_id)
+        } else if let Some(ui_ep) = &as_meta.userinfo_endpoint {
+            parse_canonical_origin(ui_ep).map_err(OAuthError::DiscoveryFailed)?;
+            let resp = manager
+                .http
+                .get(ui_ep)
+                .bearer_auth(&tok_resp.access_token)
+                .send()
+                .await
+                .map_err(|e| OAuthError::IdentityMismatch(format!("userinfo fetch failed: {e}")))?;
+            if !resp.status().is_success() {
+                Err(OAuthError::IdentityMismatch(format!(
+                    "userinfo endpoint returned HTTP {}",
+                    resp.status().as_u16()
+                )))
+            } else {
+                let body = read_bounded_text(resp).await?;
+                serde_json::from_str(&body).map_err(|e| {
+                    OAuthError::IdentityMismatch(format!("invalid userinfo JSON: {e}"))
+                })
+            }
         } else {
-            let body = read_bounded_text(resp).await?;
-            serde_json::from_str(&body).map_err(|e| {
-                OAuthError::IdentityMismatch(format!("invalid userinfo JSON: {e}"))
-            })
+            Err(OAuthError::IdentityMismatch(
+                "no id_token or userinfo_endpoint available to verify expected_identity".into(),
+            ))
+        };
+        claims_result.and_then(|c| verify_expected_identity(expected_identity, &c))
+    } else if let Some(srv) = expected_identity
+        .opaque_grant_server
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        // Pure OAuth 2.1 server-scoped opaque grant (pinned to this exact server ID by human Touch ID):
+        // validate id_token if present, otherwise record opaque server-scoped subject.
+        if let Some(id_tok) = &tok_resp.id_token {
+            match decode_and_validate_id_token_claims(id_tok, &as_meta.issuer, &client_id) {
+                Ok(claims) => Ok(claims
+                    .get("sub")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| Some(format!("opaque:{srv}")))),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(Some(format!("opaque:{srv}")))
         }
     } else {
-        Err(OAuthError::IdentityMismatch(
-            "no id_token or userinfo_endpoint available to verify expected_identity".into(),
+        Err(OAuthError::InvalidBinding(
+            "expected_identity must specify at least one identity pin".into(),
         ))
     };
 
-    let verified_subject = match claims_result.and_then(|c| verify_expected_identity(expected_identity, &c)) {
+    let verified_subject = match verified_subject_res {
         Ok(sub) => sub,
         Err(err) => {
             // Best-effort RFC 7009 revocation before failing!
@@ -1695,6 +1744,44 @@ pub async fn run_oauth_login(
     };
 
     manager.commit_record(record, None).await
+}
+
+/// Best-effort launch of the OS default browser for an HTTPS/loopback OAuth authorize URL.
+/// Never invokes a shell and never fails login if unavailable.
+fn open_browser_url(url: &str) -> bool {
+    if parse_canonical_origin(url).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("SSH_CONNECTION").is_some()
+            && std::env::var_os("TERM_PROGRAM").is_none()
+        {
+            return false;
+        }
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+        false
+    }
 }
 
 async fn await_callback_or_stdin(
@@ -1804,17 +1891,14 @@ mod tests {
     #[test]
     fn expected_identity_requires_exact_account_tenant_verified_email_and_non_empty() {
         // Empty expected_identity MUST fail closed!
-        let empty = ExpectedIdentity {
-            account_id: None,
-            tenant_id: None,
-            email_domain: None,
-        };
+        let empty = ExpectedIdentity::default();
         assert!(verify_expected_identity(&empty, &json!({})).is_err());
 
         let expected = ExpectedIdentity {
             account_id: Some("usr_dev_123".into()),
             tenant_id: Some("org_dev".into()),
             email_domain: Some("dev.example.com".into()),
+            opaque_grant_server: None,
         };
         let good = json!({
             "sub": "usr_dev_123",
@@ -1868,13 +1952,11 @@ mod tests {
         let mgr = OAuthFamilyManager::new(dir.path().join("oauth-tokens.json")).unwrap();
         let prod_id = ExpectedIdentity {
             account_id: Some("acct-prod".into()),
-            tenant_id: None,
-            email_domain: None,
+            ..ExpectedIdentity::default()
         };
         let dev_id = ExpectedIdentity {
             account_id: Some("acct-dev".into()),
-            tenant_id: None,
-            email_domain: None,
+            ..ExpectedIdentity::default()
         };
         let prod_digest = compute_identity_digest(&prod_id).unwrap();
         let dev_digest = compute_identity_digest(&dev_id).unwrap();

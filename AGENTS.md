@@ -23,6 +23,7 @@
   - `mcpgear trust`
   - `mcpgear approve`
   - `mcpgear on` (for non-public servers)
+  - `mcpgear add` / `mcpgear remove` (without `--dry-run`)
   - `mcpgear import` (without `--dry-run`)
   - `mcpgear sync --force`
   - `mcpgear auth login`

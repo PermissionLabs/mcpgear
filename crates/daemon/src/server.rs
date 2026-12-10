@@ -1665,7 +1665,7 @@ async fn build_brief(
         "note": "Cached host-scoped observation; remote children must re-run `mcpgear brief` locally.",
         "guardrails": [
             "Exit codes 3/4/5/7 mean stop and report to the human user.",
-            "Never run mcpgear approve, trust, lock --approve, on (non-public), import, sync --force, or auth login.",
+            "Never run mcpgear approve, trust, lock --approve, on (non-public), add, remove, import, sync --force, or auth login.",
             "Never edit machine.toml, locks/*.json, or provider MCP configs directly."
         ],
         "policy_blocked_count": blocked_count,

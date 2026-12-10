@@ -8,8 +8,9 @@ use mcpgear_agent_adapters::hooks::{
     render_systemd_units,
 };
 use mcpgear_agent_adapters::import::{
-    ImportAuthConfig, ImportOptions, ImportSummary, apply_import_plans, compute_import_plan_digest,
-    plan_import_from_file_with_options,
+    AddServerInput, AddTransportInput, ImportAuthConfig, ImportOptions, ImportSummary,
+    ImportedServerPlan, apply_import_plans, compute_import_plan_digest, plan_add_server,
+    plan_import_from_file_with_options, remove_server_from_configs,
 };
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
@@ -157,6 +158,13 @@ enum CliImportAuth {
     Oauth2,
 }
 
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum CliAddAuth {
+    Auto,
+    None,
+    Oauth2,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Bootstrap machine-local machine.toml trust root and ~/.config/mcpgear catalog
@@ -167,6 +175,64 @@ enum Commands {
         trust_tier: CliTrustTier,
         #[arg(long)]
         force: bool,
+    },
+    /// Add a new HTTP/OAuth2 or stdio MCP server in one step (auto-discovers OAuth 2.1; human-gated)
+    Add {
+        /// Server ID (^[a-z][a-z0-9-]{0,48}$, e.g. linear, playwright)
+        server: String,
+        /// Remote HTTPS/loopback URL, or stdio command + args after `--` (e.g. `mcpgear add linear https://mcp.linear.app/mcp` or `mcpgear add playwright -- npx -y @playwright/mcp@0.0.42`)
+        target: Vec<String>,
+        /// Credential class (defaults to mcpgear.yaml defaults.credential_class)
+        #[arg(long, value_enum)]
+        credential_class: Option<CliCredentialClass>,
+        /// Exposure mode (`native`, `folder`, or `both`; defaults to `native`)
+        #[arg(long, value_enum, default_value = "native")]
+        expose: CliExposeMode,
+        /// Restrict to specific provider(s) (repeatable; defaults to all enabled providers)
+        #[arg(long = "provider", value_enum)]
+        providers: Vec<CliAgent>,
+        /// Authentication mode for HTTP servers (`auto` discovers OAuth 2.1, `none`, or `oauth2`)
+        #[arg(long, value_enum, default_value = "auto")]
+        auth: CliAddAuth,
+        /// Explicit OAuth2 issuer URL (optional; auto-discovered when omitted)
+        #[arg(long)]
+        oauth_issuer: Option<String>,
+        /// Optional pinned OAuth2 resource URL (defaults to discovered PRM resource or server URL)
+        #[arg(long)]
+        oauth_resource: Option<String>,
+        /// OAuth2 scope(s) to request (repeatable)
+        #[arg(long = "oauth-scope")]
+        oauth_scopes: Vec<String>,
+        /// Optional pinned expected OAuth2 email domain (e.g. permissionlabs.dev)
+        #[arg(long)]
+        expected_email_domain: Option<String>,
+        /// Optional pinned expected OAuth2 account/subject ID
+        #[arg(long)]
+        expected_account_id: Option<String>,
+        /// Optional pinned expected OAuth2 tenant/org ID
+        #[arg(long)]
+        expected_tenant_id: Option<String>,
+        /// Skip immediate browser OAuth login after adding an OAuth2 server
+        #[arg(long)]
+        no_login: bool,
+        /// Preview what would be added without modifying machine.toml or mcpgear.yaml
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove an MCP server cleanly from mcpgear.yaml and machine.toml bindings (human-gated)
+    Remove {
+        /// Server ID to remove
+        server: String,
+        /// Also revoke (RFC 7009) and delete stored OAuth tokens for this server
+        #[arg(long)]
+        revoke: bool,
+        /// Preview removal without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Safely migrate existing MCP servers from Claude/Codex/Antigravity/etc. (skips secret-bearing args/URLs; strips env/header values)
     Import {
@@ -473,6 +539,59 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             trust_tier,
             force,
         } => cmd_init(&paths, &machine, trust_tier.into(), force).await,
+        Commands::Add {
+            server,
+            target,
+            credential_class,
+            expose,
+            providers,
+            auth,
+            oauth_issuer,
+            oauth_resource,
+            oauth_scopes,
+            expected_email_domain,
+            expected_account_id,
+            expected_tenant_id,
+            no_login,
+            dry_run,
+            json: as_json,
+        } => {
+            let mut dedup_providers = Vec::new();
+            for p in providers {
+                let kind: AgentKind = p.into();
+                if !dedup_providers.contains(&kind) {
+                    dedup_providers.push(kind);
+                }
+            }
+            cmd_add(
+                &paths,
+                &server,
+                &target,
+                credential_class.map(Into::into),
+                expose.into(),
+                dedup_providers,
+                auth,
+                oauth_issuer,
+                oauth_resource,
+                oauth_scopes,
+                ExpectedIdentity {
+                    account_id: expected_account_id,
+                    tenant_id: expected_tenant_id,
+                    email_domain: expected_email_domain,
+                    opaque_grant_server: None,
+                },
+                no_login,
+                dry_run,
+                as_json,
+            )
+            .await
+        }
+        Commands::Remove {
+            server,
+            revoke,
+            dry_run,
+            json: as_json,
+        } => cmd_remove(&paths, &server, revoke, dry_run, as_json).await,
         Commands::Import {
             from_agent,
             path,
@@ -516,6 +635,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             account_id: expected_account_id,
                             tenant_id: expected_tenant_id,
                             email_domain: expected_email_domain,
+                            opaque_grant_server: None,
                         },
                     }
                 }
@@ -2935,6 +3055,495 @@ fn load_workspace_overlay_strict(cwd: &Path) -> Result<Option<WorkspaceOverlay>>
     Ok(None)
 }
 
+fn format_server_plan_detail(p: &ImportedServerPlan) -> String {
+    let rename = p
+        .original_id
+        .as_deref()
+        .map(|o| format!(" [from {o}]"))
+        .unwrap_or_default();
+    let class = p
+        .binding
+        .as_ref()
+        .map(|b| format!("{:?}", b.credential_class).to_ascii_lowercase())
+        .unwrap_or_else(|| "?".into());
+    let expose_tag = p
+        .expose
+        .map(|e| format!("{e:?}").to_ascii_lowercase())
+        .unwrap_or_else(|| "native".into());
+    let prov_tag = if p.providers_include.is_empty() {
+        "all".to_string()
+    } else {
+        p.providers_include
+            .iter()
+            .map(|a| a.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let target = match p.transport.as_ref() {
+        Some(TransportSpec::Stdio { command, args, .. }) => {
+            if args.is_empty() {
+                command.clone()
+            } else {
+                let joined: String = args.join(" ").chars().take(120).collect();
+                format!("{command} {joined}")
+            }
+        }
+        Some(TransportSpec::Http { url, .. }) => url.clone(),
+        _ => p
+            .binding
+            .as_ref()
+            .and_then(|b| b.command.as_deref().or(b.canonical_origin.as_deref()))
+            .unwrap_or("?")
+            .to_string(),
+    };
+    let auth_tag = match (p.auth.as_ref(), p.binding.as_ref()) {
+        (Some(AuthSpec::Oauth2 { scopes, .. }), Some(b)) => {
+            let mut parts = Vec::new();
+            if let Some(iss) = &b.issuer {
+                parts.push(format!("issuer={iss}"));
+            }
+            if let Some(res) = &b.resource {
+                parts.push(format!("resource={res}"));
+            }
+            if !scopes.is_empty() {
+                parts.push(format!("scopes={}", scopes.join(",")));
+            }
+            if let Some(id) = &b.expected_identity {
+                let mut id_parts = Vec::new();
+                if let Some(d) = &id.email_domain {
+                    id_parts.push(format!("domain={d}"));
+                }
+                if let Some(a) = &id.account_id {
+                    id_parts.push(format!("account={a}"));
+                }
+                if let Some(t) = &id.tenant_id {
+                    id_parts.push(format!("tenant={t}"));
+                }
+                if let Some(op) = &id.opaque_grant_server {
+                    id_parts.push(format!("opaque-grant={op}"));
+                }
+                if !id_parts.is_empty() {
+                    parts.push(format!("identity={}", id_parts.join("+")));
+                }
+            }
+            format!(", oauth2({})", parts.join("; "))
+        }
+        _ => String::new(),
+    };
+    format!(
+        "{}{rename} (class={class}, expose={expose_tag}, providers={prov_tag}, target={target}{auth_tag})",
+        p.id
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_add(
+    paths: &McpgearPaths,
+    server: &str,
+    target: &[String],
+    explicit_class: Option<CredentialClass>,
+    expose: ExposeMode,
+    providers_include: Vec<AgentKind>,
+    auth_mode: CliAddAuth,
+    oauth_issuer: Option<String>,
+    oauth_resource: Option<String>,
+    oauth_scopes: Vec<String>,
+    mut expected_identity: ExpectedIdentity,
+    no_login: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> Result<ExitCode> {
+    if target.is_empty() {
+        bail!(
+            "missing target URL or stdio command.\nExamples:\n  mcpgear add linear https://mcp.linear.app/mcp\n  mcpgear add playwright -- npx -y @playwright/mcp@0.0.42"
+        );
+    }
+
+    let machine = paths.load_machine_config()?;
+    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    let catalog = paths.load_catalog()?;
+    let credential_class = explicit_class.unwrap_or(catalog.defaults.credential_class);
+
+    let is_http = target.len() == 1
+        && (target[0].starts_with("https://") || target[0].starts_with("http://"));
+    let has_claim_pins = expected_identity
+        .account_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || expected_identity
+            .tenant_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        || expected_identity
+            .email_domain
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let has_oauth_flags = oauth_issuer.is_some()
+        || oauth_resource.is_some()
+        || !oauth_scopes.is_empty()
+        || has_claim_pins;
+
+    let (transport_input, import_auth, auto_discovered_oauth) = if is_http {
+        let url = target[0].clone();
+        match auth_mode {
+            CliAddAuth::None => {
+                if has_oauth_flags {
+                    bail!("--oauth-* and --expected-* flags cannot be combined with `--auth none`");
+                }
+                (AddTransportInput::Http { url }, ImportAuthConfig::None, false)
+            }
+            CliAddAuth::Oauth2 => {
+                let (issuer, discovered_res) = if let Some(iss) = oauth_issuer {
+                    (iss, None)
+                } else {
+                    let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let report = probe_oauth_discovery(&http, &url)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("OAuth 2.1 auto-discovery failed: {e}"))?;
+                    let iss = report.primary_issuer.context(
+                        "OAuth 2.1 discovery found no valid authorization server issuer; pass --oauth-issuer explicitly",
+                    )?;
+                    (iss, report.prm_resource)
+                };
+                if !has_claim_pins {
+                    expected_identity.opaque_grant_server = Some(server.to_string());
+                }
+                (
+                    AddTransportInput::Http { url },
+                    ImportAuthConfig::Oauth2 {
+                        issuer,
+                        resource: oauth_resource.or(discovered_res),
+                        scopes: oauth_scopes,
+                        expected_identity,
+                    },
+                    true,
+                )
+            }
+            CliAddAuth::Auto => {
+                if let Some(iss) = oauth_issuer {
+                    if !has_claim_pins {
+                        expected_identity.opaque_grant_server = Some(server.to_string());
+                    }
+                    (
+                        AddTransportInput::Http { url },
+                        ImportAuthConfig::Oauth2 {
+                            issuer: iss,
+                            resource: oauth_resource,
+                            scopes: oauth_scopes,
+                            expected_identity,
+                        },
+                        false,
+                    )
+                } else {
+                    let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    match probe_oauth_discovery(&http, &url).await {
+                        Ok(report) if report.primary_issuer.is_some() => {
+                            let iss = report.primary_issuer.expect("checked");
+                            if !has_claim_pins {
+                                expected_identity.opaque_grant_server = Some(server.to_string());
+                            }
+                            (
+                                AddTransportInput::Http { url },
+                                ImportAuthConfig::Oauth2 {
+                                    issuer: iss,
+                                    resource: oauth_resource.or(report.prm_resource),
+                                    scopes: oauth_scopes,
+                                    expected_identity,
+                                },
+                                true,
+                            )
+                        }
+                        Ok(_) | Err(_) => {
+                            if has_oauth_flags {
+                                bail!(
+                                    "OAuth 2.1 auto-discovery found no authorization server for this URL, but --oauth-* / --expected-* flags were provided; pass --oauth-issuer explicitly or remove OAuth flags"
+                                );
+                            }
+                            (AddTransportInput::Http { url }, ImportAuthConfig::None, false)
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        if matches!(auth_mode, CliAddAuth::Oauth2) || has_oauth_flags {
+            bail!("--auth oauth2 / --oauth-* / --expected-* flags are only valid for HTTP servers");
+        }
+        (
+            AddTransportInput::Stdio {
+                command: target[0].clone(),
+                args: target[1..].to_vec(),
+            },
+            ImportAuthConfig::None,
+            false,
+        )
+    };
+
+    let input = AddServerInput {
+        id: server.to_string(),
+        transport: transport_input,
+        credential_class,
+        expose,
+        providers_include: providers_include.clone(),
+        auth: import_auth,
+    };
+    let plan = plan_add_server(&input, &catalog, &machine).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let plans = vec![plan.clone()];
+
+    // Warn if --provider specifies an adapter currently disabled in machine.toml
+    let disabled_requested_providers: Vec<&'static str> = if !providers_include.is_empty() {
+        let adapters = default_adapters();
+        providers_include
+            .iter()
+            .filter(|kind| {
+                adapters
+                    .iter()
+                    .find(|a| a.kind() == **kind)
+                    .is_some_and(|a| !a.is_enabled(&machine))
+            })
+            .map(|k| k.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let detail = format_server_plan_detail(&plan);
+    if !dry_run {
+        if !as_json {
+            if auto_discovered_oauth {
+                println!("Auto-discovered OAuth 2.1 metadata for '{server}'.");
+            }
+            println!("Planned server addition:");
+            println!("  + {detail}");
+            if !disabled_requested_providers.is_empty() {
+                println!(
+                    "  WARNING: requested --provider(s) {:?} are currently disabled in machine.toml",
+                    disabled_requested_providers
+                );
+            }
+            eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
+        }
+        let digest = compute_import_plan_digest(&plans);
+        let gate = HumanPresenceGate::from_machine(&machine);
+        let outcome = gate
+            .verify(&PresencePrompt {
+                operation: "add".into(),
+                server: server.to_string(),
+                summary: format!("add to machine.toml & mcpgear.yaml: {detail}"),
+                args_sha256: digest,
+            })
+            .await;
+        if let PresenceOutcome::Denied { reason } = outcome {
+            eprintln!("OS human presence denied `mcpgear add`: {reason}");
+            return Ok(ExitCode::from(3));
+        }
+    }
+
+    let (added, _skipped, wrote) = apply_import_plans(
+        &plans,
+        &paths.machine_toml,
+        &paths.catalog_path(),
+        dry_run,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if wrote {
+        let _ = stop_daemon_if_running(paths).await;
+    }
+
+    let mut login_completed = false;
+    let mut login_subject: Option<String> = None;
+    let is_oauth = matches!(plan.auth, Some(AuthSpec::Oauth2 { .. }));
+    if wrote && is_oauth && !no_login {
+        if machine.headless {
+            if !as_json {
+                println!(
+                    "Headless host detected: run `mcpgear auth login {server} --headless` to complete OAuth login."
+                );
+            }
+        } else {
+            let binding = plan.binding.as_ref().expect("checked");
+            let resource_url = match plan.transport.as_ref() {
+                Some(TransportSpec::Http { url, .. }) => url.as_str(),
+                _ => "",
+            };
+            let scopes: Vec<String> = match plan.auth.as_ref() {
+                Some(AuthSpec::Oauth2 { scopes, .. }) => scopes.clone(),
+                _ => Vec::new(),
+            };
+            let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+            let quirks = OAuthQuirkRegistry::load_builtin()?;
+            let quirk = quirks.providers.get(server);
+            let rec = run_oauth_login(
+                &oauth_mgr,
+                binding,
+                resource_url,
+                &scopes,
+                None,
+                None,
+                quirk,
+                false,
+                &machine.machine_id,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("server '{server}' was added, but OAuth login failed ({e}); retry with `mcpgear auth login {server}`"))?;
+            login_completed = true;
+            login_subject = rec.verified_subject;
+        }
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "server": added.first(),
+                "wrote": wrote,
+                "auto_discovered_oauth": auto_discovered_oauth,
+                "login_completed": login_completed,
+                "verified_subject": login_subject,
+            }))?
+        );
+    } else if dry_run {
+        println!("Dry run — no files modified:");
+        println!("  + {detail}");
+        if !disabled_requested_providers.is_empty() {
+            println!(
+                "  WARNING: requested --provider(s) {:?} are currently disabled in machine.toml",
+                disabled_requested_providers
+            );
+        }
+        for n in &plan.notices {
+            println!("      NOTICE: {n}");
+        }
+        println!("Run again without --dry-run to apply.");
+    } else {
+        println!("Added '{server}' cleanly (wrote={wrote}).");
+        if login_completed {
+            println!(
+                "OAuth 2.1 login succeeded (subject={}).",
+                login_subject.as_deref().unwrap_or("verified")
+            );
+        } else if is_oauth && no_login {
+            println!("Authenticate when ready: `mcpgear auth login {server}`");
+        }
+        for n in &plan.notices {
+            println!("  NOTICE: {n}");
+        }
+        println!("Next steps:");
+        println!("  1. `mcpgear sync --dry-run` (preview editor changes)");
+        println!("  2. `mcpgear sync` (wire into enabled editors; if an unmanaged '{server}' already exists in an editor, run `mcpgear adopt {server} --agent <agent>` first)");
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn cmd_remove(
+    paths: &McpgearPaths,
+    server: &str,
+    revoke: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+
+    // Dry-run check first so non-existent server fails closed before prompting Touch ID.
+    let preview = remove_server_from_configs(
+        server,
+        &paths.machine_toml,
+        &paths.catalog_path(),
+        true,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if !dry_run {
+        if !as_json {
+            println!(
+                "Planned removal of '{server}' (catalog={}, binding={}, revoke_oauth={revoke}).",
+                preview.removed_from_catalog, preview.removed_from_bindings
+            );
+            eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
+        }
+        let digest = sha256_bytes(format!("remove:{server}:revoke={revoke}").as_bytes());
+        let gate = HumanPresenceGate::from_machine(&machine);
+        let outcome = gate
+            .verify(&PresencePrompt {
+                operation: "remove".into(),
+                server: server.to_string(),
+                summary: format!(
+                    "remove '{server}' from machine.toml & mcpgear.yaml (revoke_oauth={revoke})"
+                ),
+                args_sha256: digest,
+            })
+            .await;
+        if let PresenceOutcome::Denied { reason } = outcome {
+            eprintln!("OS human presence denied `mcpgear remove`: {reason}");
+            return Ok(ExitCode::from(3));
+        }
+    }
+
+    let mut revoked = false;
+    if !dry_run
+        && revoke
+        && let Some(binding) = machine.bindings.get(server)
+        && let (Some(issuer), Some(expected_id)) = (&binding.issuer, &binding.expected_identity)
+        && let Ok(id_digest) = compute_identity_digest(expected_id)
+    {
+        let resource = binding
+            .resource
+            .as_deref()
+            .or(binding.canonical_origin.as_deref())
+            .unwrap_or("");
+        if !resource.is_empty()
+            && let Ok(oauth_mgr) = OAuthFamilyManager::new(paths.oauth_tokens_path())
+            && let Ok(fid) = oauth_mgr
+                .find_unique_family_for_binding(issuer, resource, &id_digest)
+                .await
+            && let Ok(did_revoke) = oauth_mgr.revoke_and_delete(&fid).await
+        {
+            revoked = did_revoke;
+        }
+    }
+
+    let report = remove_server_from_configs(
+        server,
+        &paths.machine_toml,
+        &paths.catalog_path(),
+        dry_run,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    if report.wrote {
+        let _ = stop_daemon_if_running(paths).await;
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "id": report.id,
+                "removed_from_catalog": report.removed_from_catalog,
+                "removed_from_bindings": report.removed_from_bindings,
+                "revoked_oauth": revoked,
+                "wrote": report.wrote,
+            }))?
+        );
+    } else if dry_run {
+        println!(
+            "Dry run — would remove '{server}' (catalog={}, binding={}, revoke_oauth={revoke}).",
+            report.removed_from_catalog, report.removed_from_bindings
+        );
+    } else {
+        println!(
+            "Removed '{server}' (catalog={}, binding={}, revoked_oauth={revoked}).",
+            report.removed_from_catalog, report.removed_from_bindings
+        );
+        println!("Next step: run `mcpgear sync` to remove managed proxy entries from your editors.");
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_import(
     paths: &McpgearPaths,
@@ -3024,95 +3633,18 @@ async fn cmd_import(
         Vec::new()
     };
 
-    let format_plan_detail = |p: &mcpgear_agent_adapters::import::ImportedServerPlan| -> String {
-        let rename = p
-            .original_id
-            .as_deref()
-            .map(|o| format!(" [from {o}]"))
-            .unwrap_or_default();
-        let class = p
-            .binding
-            .as_ref()
-            .map(|b| format!("{:?}", b.credential_class).to_ascii_lowercase())
-            .unwrap_or_else(|| "?".into());
-        let expose_tag = p
-            .expose
-            .map(|e| format!("{e:?}").to_ascii_lowercase())
-            .unwrap_or_else(|| "native".into());
-        let prov_tag = if p.providers_include.is_empty() {
-            "all".to_string()
-        } else {
-            p.providers_include
-                .iter()
-                .map(|a| a.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        let target = match p.transport.as_ref() {
-            Some(TransportSpec::Stdio { command, args, .. }) => {
-                if args.is_empty() {
-                    command.clone()
-                } else {
-                    let joined: String = args.join(" ").chars().take(120).collect();
-                    format!("{command} {joined}")
-                }
-            }
-            Some(TransportSpec::Http { url, .. }) => url.clone(),
-            _ => p
-                .binding
-                .as_ref()
-                .and_then(|b| b.command.as_deref().or(b.canonical_origin.as_deref()))
-                .unwrap_or("?")
-                .to_string(),
-        };
-        let auth_tag = match (p.auth.as_ref(), p.binding.as_ref()) {
-            (Some(AuthSpec::Oauth2 { scopes, .. }), Some(b)) => {
-                let mut parts = Vec::new();
-                if let Some(iss) = &b.issuer {
-                    parts.push(format!("issuer={iss}"));
-                }
-                if let Some(res) = &b.resource {
-                    parts.push(format!("resource={res}"));
-                }
-                if !scopes.is_empty() {
-                    parts.push(format!("scopes={}", scopes.join(",")));
-                }
-                if let Some(id) = &b.expected_identity {
-                    let mut id_parts = Vec::new();
-                    if let Some(d) = &id.email_domain {
-                        id_parts.push(format!("domain={d}"));
-                    }
-                    if let Some(a) = &id.account_id {
-                        id_parts.push(format!("account={a}"));
-                    }
-                    if let Some(t) = &id.tenant_id {
-                        id_parts.push(format!("tenant={t}"));
-                    }
-                    if !id_parts.is_empty() {
-                        parts.push(format!("identity={}", id_parts.join("+")));
-                    }
-                }
-                format!(", oauth2({})", parts.join("; "))
-            }
-            _ => String::new(),
-        };
-        format!(
-            "{}{rename} (class={class}, expose={expose_tag}, providers={prov_tag}, target={target}{auth_tag})",
-            p.id
-        )
-    };
-
     if !dry_run && !eligible.is_empty() {
         // Security invariant: show full security-relevant plan in terminal AND in OS human-presence prompt!
         if !as_json {
             println!("Planned import ({} server(s)):", eligible.len());
             for p in &eligible {
-                println!("  + {}", format_plan_detail(p));
+                println!("  + {}", format_server_plan_detail(p));
             }
+            eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
         }
         let plan_summary = eligible
             .iter()
-            .map(|p| format_plan_detail(p))
+            .map(|p| format_server_plan_detail(p))
             .collect::<Vec<_>>()
             .join("; ");
         let plan_digest = compute_import_plan_digest(&plans);
@@ -3166,7 +3698,7 @@ async fn cmd_import(
             );
         }
         for p in &imported {
-            println!("  + {}", format_plan_detail(p));
+            println!("  + {}", format_server_plan_detail(p));
             if !p.stripped_secret_keys.is_empty() {
                 println!(
                     "      NOTE: stripped literal secret values for keys {:?} — wire them via exec:// or keychain:// in machine.toml & mcpgear.yaml",
