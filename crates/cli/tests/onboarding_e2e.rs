@@ -341,3 +341,121 @@ servers:
     let doc_val: Value = serde_json::from_slice(&doc_after.stdout).unwrap();
     assert_eq!(doc_val["daemon_running"], false);
 }
+
+#[test]
+fn import_only_normalize_and_oauth_dry_run_flags_work_on_compiled_binary() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+
+    // Seed a Codex config with camelCase + snake_case + normal HTTP server
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        r#"
+[mcp_servers.linear]
+url = "https://mcp.linear.app/mcp"
+
+[mcp_servers.openaiDeveloperDocs]
+url = "https://developers.openai.com/mcp"
+
+[mcp_servers.other-srv]
+url = "https://other.example.com/mcp"
+"#,
+    )
+    .unwrap();
+
+    let init = mcpgear_cmd(home, &run_dir)
+        .args(["init", "--machine", "import-test", "--trust-tier", "personal"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    // 1. `--only` selects ONLY the requested server + `--normalize-ids` + `--expose folder` + `--provider codex`
+    let imp_norm = mcpgear_cmd(home, &run_dir)
+        .args([
+            "import",
+            "--from",
+            "codex",
+            "--only",
+            "openaiDeveloperDocs",
+            "--normalize-ids",
+            "--credential-class",
+            "public",
+            "--expose",
+            "folder",
+            "--provider",
+            "codex",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_norm.status.success(),
+        "import --only --normalize-ids failed: {}",
+        String::from_utf8_lossy(&imp_norm.stderr)
+    );
+    let imp_val: Value = serde_json::from_slice(&imp_norm.stdout).unwrap();
+    assert_eq!(imp_val["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(imp_val["imported"][0]["id"], "openai-developer-docs");
+    assert_eq!(imp_val["imported"][0]["original_id"], "openaiDeveloperDocs");
+    assert_eq!(imp_val["imported"][0]["expose"], "folder");
+
+    // 2. `--only` with nonexistent server fails closed (non-zero exit)
+    let imp_missing = mcpgear_cmd(home, &run_dir)
+        .args(["import", "--from", "codex", "--only", "nope", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!imp_missing.status.success());
+
+    // 3. `--auth oauth2` dry-run produces OAuth2 binding + auth spec
+    let imp_oauth = mcpgear_cmd(home, &run_dir)
+        .args([
+            "import",
+            "--from",
+            "codex",
+            "--only",
+            "linear",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.linear.app",
+            "--expected-email-domain",
+            "permissionlabs.dev",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_oauth.status.success(),
+        "import --auth oauth2 failed: {}",
+        String::from_utf8_lossy(&imp_oauth.stderr)
+    );
+    let oauth_val: Value = serde_json::from_slice(&imp_oauth.stdout).unwrap();
+    assert_eq!(oauth_val["imported"].as_array().unwrap().len(), 1);
+    assert_eq!(oauth_val["imported"][0]["id"], "linear");
+    assert_eq!(oauth_val["imported"][0]["auth"]["type"], "oauth2");
+    assert_eq!(
+        oauth_val["imported"][0]["binding"]["issuer"],
+        "https://mcp.linear.app"
+    );
+
+    // 4. `--oauth-issuer` without `--auth oauth2` fails closed
+    let bad_flags = mcpgear_cmd(home, &run_dir)
+        .args([
+            "import",
+            "--from",
+            "codex",
+            "--only",
+            "linear",
+            "--oauth-issuer",
+            "https://mcp.linear.app",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_flags.status.success());
+}

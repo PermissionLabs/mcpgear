@@ -126,8 +126,18 @@ mcpgear init --machine macbook --trust-tier personal
 Optional: safely migrate existing MCP servers from Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, or Windsurf (**strips env/header values and skips credential-bearing CLI args/URLs**):
 
 ```bash
+# Preview everything eligible from Claude / Codex / Antigravity (zero writes)
 mcpgear import --from claude --dry-run
-mcpgear import --from claude
+
+# Incremental 1-server migration (optional: --normalize-ids, --expose folder|native|both, --provider <agent>)
+mcpgear import --from antigravity --only playwright --credential-class public --dry-run
+mcpgear import --from antigravity --only playwright --credential-class public
+
+# Remote HTTP OAuth 2.1 server onboarding (read-only metadata discovery + pinned issuer/identity import)
+mcpgear auth discover https://mcp.linear.app/mcp
+mcpgear import --from claude --only linear --auth oauth2 \
+  --oauth-issuer "https://mcp.linear.app" --expected-email-domain your-domain.com
+
 # Then hand over ownership of imported servers from the source editor and restart daemon:
 mcpgear validate && mcpgear daemon stop
 mcpgear adopt <server-id> --agent claude

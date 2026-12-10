@@ -19,7 +19,7 @@ PAYLOAD=$(cat)
 
 # Block human-gated subcommands regardless of flag order or simple quoting
 if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret|import)["'\'']?([[:space:]]|$)'; then
-  if ! printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+(auth[[:space:]]+status|import[^|;&\n]*--dry-run)([[:space:]]|$)'; then
+  if ! printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+(auth[[:space:]]+(status|discover)|import[^|;&\n]*--dry-run)([[:space:]]|$)'; then
     printf '{"decision":"block","reason":"mcpgear guardrail: human-gated security commands must be run by the human operator, never by an agent."}\n'
     exit 2
   fi

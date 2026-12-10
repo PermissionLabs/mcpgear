@@ -838,6 +838,170 @@ pub async fn discover_oauth_metadata(
     )))
 }
 
+/// Public read-only OAuth 2.1 discovery report returned by `mcpgear auth discover <url>`.
+/// Sends ZERO credentials and mutates ZERO files; helps operators pin `--oauth-issuer` safely.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthDiscoveryReport {
+    pub resource_url: String,
+    pub prm_found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prm_resource: Option<String>,
+    pub authorization_servers: Vec<String>,
+    pub scopes_supported: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_issuer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration_endpoint: Option<String>,
+    pub pkce_s256_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cimd_supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Read-only RFC 9728 + RFC 8414 probe for an MCP HTTP server URL.
+/// Rejects userinfo/query/fragment and non-HTTPS (non-loopback) origins; follows NO redirects.
+pub async fn probe_oauth_discovery(
+    http: &reqwest::Client,
+    resource_url: &str,
+) -> Result<OAuthDiscoveryReport, OAuthError> {
+    let parsed = Url::parse(resource_url)
+        .map_err(|_| OAuthError::DiscoveryFailed("invalid resource URL syntax".into()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OAuthError::DiscoveryFailed(
+            "resource URL must not contain userinfo".into(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OAuthError::DiscoveryFailed(
+            "resource URL must not contain query string or fragment".into(),
+        ));
+    }
+    let (scheme, host, port) =
+        parse_canonical_origin(resource_url).map_err(OAuthError::DiscoveryFailed)?;
+    let default_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    let origin = if default_port {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    };
+
+    let mut warnings = Vec::new();
+    let mut prm: Option<ProtectedResourceMetadata> = None;
+    for url in protected_resource_metadata_urls(resource_url)? {
+        if let Ok(resp) = http.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(body) = read_bounded_text(resp).await
+            && let Ok(meta) = serde_json::from_str::<ProtectedResourceMetadata>(&body)
+        {
+            if meta.resource.trim_end_matches('/') != resource_url.trim_end_matches('/') {
+                warnings.push(format!(
+                    "RFC 9728 resource '{}' differs from requested URL '{}' — pass --oauth-resource if intentional",
+                    meta.resource, resource_url
+                ));
+            }
+            prm = Some(meta);
+            break;
+        }
+    }
+
+    let mut auth_servers: Vec<String> = Vec::new();
+    let mut scopes_supported = Vec::new();
+    let mut prm_resource = None;
+    if let Some(ref p) = prm {
+        prm_resource = Some(p.resource.clone());
+        scopes_supported = p.scopes_supported.clone();
+        for s in &p.authorization_servers {
+            if parse_canonical_origin(s).is_ok() {
+                auth_servers.push(s.clone());
+            } else {
+                warnings.push(format!(
+                    "ignored authorization_server '{s}' violating HTTPS/loopback policy"
+                ));
+            }
+        }
+    }
+
+    let candidate_issuers: Vec<String> = if auth_servers.is_empty() {
+        vec![origin]
+    } else {
+        auth_servers.clone()
+    };
+
+    let mut primary_meta: Option<AuthServerMetadata> = None;
+    'outer: for candidate in &candidate_issuers {
+        let Ok(urls) = auth_server_metadata_urls(candidate) else {
+            continue;
+        };
+        for url in urls {
+            if let Ok(resp) = http.get(&url).send().await
+                && resp.status().is_success()
+                && let Ok(body) = read_bounded_text(resp).await
+                && let Ok(as_meta) = serde_json::from_str::<AuthServerMetadata>(&body)
+            {
+                if as_meta.issuer.trim_end_matches('/') != candidate.trim_end_matches('/') {
+                    warnings.push(format!(
+                        "AS metadata issuer '{}' did not match candidate '{candidate}'",
+                        as_meta.issuer
+                    ));
+                    continue;
+                }
+                if parse_canonical_origin(&as_meta.authorization_endpoint).is_err()
+                    || parse_canonical_origin(&as_meta.token_endpoint).is_err()
+                {
+                    warnings.push(format!(
+                        "AS metadata for '{}' advertised non-HTTPS/invalid endpoints",
+                        as_meta.issuer
+                    ));
+                    continue;
+                }
+                primary_meta = Some(as_meta);
+                break 'outer;
+            }
+        }
+    }
+
+    if prm.is_none() && primary_meta.is_none() {
+        return Err(OAuthError::DiscoveryFailed(
+            "no RFC 9728 Protected Resource Metadata or RFC 8414 Authorization Server Metadata found"
+                .into(),
+        ));
+    }
+
+    let pkce_s256_supported = primary_meta.as_ref().is_some_and(|m| {
+        m.code_challenge_methods_supported.is_empty()
+            || m.code_challenge_methods_supported.iter().any(|s| s == "S256")
+    });
+    if primary_meta.is_some() && !pkce_s256_supported {
+        warnings.push("authorization server does not advertise PKCE S256 support".into());
+    }
+
+    Ok(OAuthDiscoveryReport {
+        resource_url: resource_url.to_string(),
+        prm_found: prm.is_some(),
+        prm_resource,
+        authorization_servers: auth_servers,
+        scopes_supported,
+        primary_issuer: primary_meta.as_ref().map(|m| m.issuer.clone()),
+        authorization_endpoint: primary_meta
+            .as_ref()
+            .map(|m| m.authorization_endpoint.clone()),
+        token_endpoint: primary_meta.as_ref().map(|m| m.token_endpoint.clone()),
+        registration_endpoint: primary_meta
+            .as_ref()
+            .and_then(|m| m.registration_endpoint.clone()),
+        pkce_s256_supported,
+        cimd_supported: primary_meta
+            .as_ref()
+            .and_then(|m| m.client_id_metadata_document_supported),
+        warnings,
+    })
+}
+
 /// Resolves client_id via StaticClient, CIMD HTTPS URL (checking AS support), or RFC 7591 DCR.
 pub async fn resolve_client_id(
     http: &reqwest::Client,
@@ -1562,5 +1726,83 @@ mod tests {
             mgr.commit_record(stale, Some(1)).await,
             Err(OAuthError::GenerationConflict)
         ));
+    }
+
+    #[tokio::test]
+    async fn probe_oauth_discovery_reads_prm_and_as_metadata_and_rejects_unsafe_urls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let http = build_oauth_http_client().unwrap();
+        // Reject userinfo, query, fragment, and non-loopback HTTP
+        assert!(
+            probe_oauth_discovery(&http, "https://u:p@example.com/mcp")
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_oauth_discovery(&http, "https://example.com/mcp?token=abc")
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_oauth_discovery(&http, "http://evil.example.com/mcp")
+                .await
+                .is_err()
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_srv = origin.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = if path == "/.well-known/oauth-protected-resource/mcp" {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"resource":"{origin_srv}/mcp","authorization_servers":["{origin_srv}"],"scopes_supported":["read","write"]}}"#
+                        ),
+                    )
+                } else if path == "/.well-known/oauth-authorization-server" {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"issuer":"{origin_srv}","authorization_endpoint":"{origin_srv}/authorize","token_endpoint":"{origin_srv}/token","registration_endpoint":"{origin_srv}/register","code_challenge_methods_supported":["S256"],"client_id_metadata_document_supported":true}}"#
+                        ),
+                    )
+                } else {
+                    ("404 Not Found", "{}".into())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let report = probe_oauth_discovery(&http, &format!("{origin}/mcp"))
+            .await
+            .unwrap();
+        assert!(report.prm_found);
+        assert_eq!(report.primary_issuer.as_deref(), Some(origin.as_str()));
+        assert_eq!(report.scopes_supported, vec!["read", "write"]);
+        assert!(report.pkce_s256_supported);
+        assert_eq!(report.cimd_supported, Some(true));
+        assert!(report.warnings.is_empty());
+
+        srv.abort();
     }
 }

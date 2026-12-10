@@ -8,12 +8,14 @@ use mcpgear_agent_adapters::hooks::{
     render_systemd_units,
 };
 use mcpgear_agent_adapters::import::{
-    ImportSummary, apply_import_plans, compute_import_plan_digest, plan_import_from_file,
+    ImportAuthConfig, ImportOptions, ImportSummary, apply_import_plans, compute_import_plan_digest,
+    plan_import_from_file_with_options,
 };
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
     HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome, PresencePrompt,
-    compute_family_id, compute_identity_digest, run_oauth_login,
+    build_oauth_http_client, compute_family_id, compute_identity_digest, probe_oauth_discovery,
+    run_oauth_login,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -132,6 +134,29 @@ impl From<CliCredentialClass> for CredentialClass {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliExposeMode {
+    Native,
+    Folder,
+    Both,
+}
+
+impl From<CliExposeMode> for ExposeMode {
+    fn from(v: CliExposeMode) -> Self {
+        match v {
+            CliExposeMode::Native => ExposeMode::Native,
+            CliExposeMode::Folder => ExposeMode::Folder,
+            CliExposeMode::Both => ExposeMode::Both,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum CliImportAuth {
+    None,
+    Oauth2,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Bootstrap machine-local machine.toml trust root and ~/.config/mcpgear catalog
@@ -150,9 +175,42 @@ enum Commands {
         /// Optional explicit config file path (defaults to the agent's standard config path)
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Import only specific server ID(s) (repeatable; matches raw or normalized ID)
+        #[arg(long = "only")]
+        only: Vec<String>,
+        /// Normalize camelCase/snake_case source IDs (e.g. openaiDeveloperDocs -> openai-developer-docs)
+        #[arg(long)]
+        normalize_ids: bool,
         /// Credential class assigned to imported servers (defaults to mcpgear.yaml defaults.credential_class)
         #[arg(long, value_enum)]
         credential_class: Option<CliCredentialClass>,
+        /// Exposure mode assigned to imported servers (defaults to native)
+        #[arg(long, value_enum, default_value = "native")]
+        expose: CliExposeMode,
+        /// Restrict imported servers to specific provider(s) (repeatable; defaults to all enabled providers)
+        #[arg(long = "provider", value_enum)]
+        providers: Vec<CliAgent>,
+        /// Authentication mode assigned to imported HTTP servers (`none` or `oauth2`)
+        #[arg(long, value_enum, default_value = "none")]
+        auth: CliImportAuth,
+        /// Pinned OAuth2 issuer URL (required with --auth oauth2; discover via `mcpgear auth discover <url>`)
+        #[arg(long)]
+        oauth_issuer: Option<String>,
+        /// Optional pinned OAuth2 resource URL (defaults to the imported HTTP server URL)
+        #[arg(long)]
+        oauth_resource: Option<String>,
+        /// OAuth2 scope(s) to request (repeatable; valid only with --auth oauth2)
+        #[arg(long = "oauth-scope")]
+        oauth_scopes: Vec<String>,
+        /// Pinned expected OAuth2 email domain (e.g. example.com)
+        #[arg(long)]
+        expected_email_domain: Option<String>,
+        /// Pinned expected OAuth2 account/subject ID
+        #[arg(long)]
+        expected_account_id: Option<String>,
+        /// Pinned expected OAuth2 tenant/org ID
+        #[arg(long)]
+        expected_tenant_id: Option<String>,
         /// Preview the import plan without modifying machine.toml or mcpgear.yaml
         #[arg(long)]
         dry_run: bool,
@@ -349,6 +407,13 @@ enum DaemonAction {
 
 #[derive(Subcommand)]
 enum AuthAction {
+    /// Read-only OAuth 2.1 PRM/AS metadata discovery for an HTTP MCP server URL (sends zero credentials)
+    Discover {
+        /// HTTPS (or loopback HTTP) MCP server URL to probe
+        url: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run unified OAuth 2.1 PKCE login (with Headless Relay when --headless)
     Login {
         /// Server ID to authenticate (or pass --all)
@@ -414,15 +479,67 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Import {
             from_agent,
             path,
+            only,
+            normalize_ids,
             credential_class,
+            expose,
+            providers,
+            auth,
+            oauth_issuer,
+            oauth_resource,
+            oauth_scopes,
+            expected_email_domain,
+            expected_account_id,
+            expected_tenant_id,
             dry_run,
             json: as_json,
         } => {
+            let has_oauth_flags = oauth_issuer.is_some()
+                || oauth_resource.is_some()
+                || !oauth_scopes.is_empty()
+                || expected_email_domain.is_some()
+                || expected_account_id.is_some()
+                || expected_tenant_id.is_some();
+            let import_auth = match auth {
+                CliImportAuth::None => {
+                    if has_oauth_flags {
+                        bail!("--oauth-* and --expected-* flags require `--auth oauth2`");
+                    }
+                    ImportAuthConfig::None
+                }
+                CliImportAuth::Oauth2 => {
+                    let issuer = oauth_issuer.context(
+                        "`--auth oauth2` requires `--oauth-issuer <url>` (run `mcpgear auth discover <server-url>` to inspect public OAuth metadata)",
+                    )?;
+                    ImportAuthConfig::Oauth2 {
+                        issuer,
+                        resource: oauth_resource,
+                        scopes: oauth_scopes,
+                        expected_identity: ExpectedIdentity {
+                            account_id: expected_account_id,
+                            tenant_id: expected_tenant_id,
+                            email_domain: expected_email_domain,
+                        },
+                    }
+                }
+            };
+            let mut dedup_providers = Vec::new();
+            for p in providers {
+                let kind: AgentKind = p.into();
+                if !dedup_providers.contains(&kind) {
+                    dedup_providers.push(kind);
+                }
+            }
             cmd_import(
                 &paths,
                 from_agent.into(),
                 path.as_deref(),
                 credential_class.map(Into::into),
+                only.into_iter().collect(),
+                normalize_ids,
+                expose.into(),
+                dedup_providers,
+                import_auth,
                 dry_run,
                 as_json,
             )
@@ -1953,12 +2070,61 @@ async fn cmd_read(
 }
 
 async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> {
+    if let AuthAction::Discover { url, json: as_json } = action {
+        let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let report = probe_oauth_discovery(&http, &url)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("OAuth 2.1 Discovery ({}):", report.resource_url);
+            println!("  RFC 9728 PRM found:  {}", report.prm_found);
+            if let Some(res) = &report.prm_resource {
+                println!("  PRM resource:        {res}");
+            }
+            if !report.authorization_servers.is_empty() {
+                println!("  Auth servers:        {:?}", report.authorization_servers);
+            }
+            if let Some(iss) = &report.primary_issuer {
+                println!("  Primary issuer:      {iss}");
+            }
+            if let Some(ep) = &report.authorization_endpoint {
+                println!("  Authorize endpoint:  {ep}");
+            }
+            if let Some(ep) = &report.token_endpoint {
+                println!("  Token endpoint:      {ep}");
+            }
+            if let Some(ep) = &report.registration_endpoint {
+                println!("  DCR endpoint:        {ep}");
+            }
+            if !report.scopes_supported.is_empty() {
+                println!("  Scopes supported:    {:?}", report.scopes_supported);
+            }
+            println!("  PKCE S256 supported: {}", report.pkce_s256_supported);
+            if let Some(cimd) = report.cimd_supported {
+                println!("  CIMD supported:      {cimd}");
+            }
+            for w in &report.warnings {
+                println!("  WARNING: {w}");
+            }
+            if let Some(iss) = &report.primary_issuer {
+                println!("\nExample import command (review issuer & set your expected identity):");
+                println!(
+                    "  mcpgear import --from claude --only <server-id> --auth oauth2 --oauth-issuer \"{iss}\" --expected-email-domain <your-domain>"
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
     let quirks = OAuthQuirkRegistry::load_builtin()?;
     let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
 
     match action {
+        AuthAction::Discover { .. } => unreachable!("handled before config load"),
         AuthAction::Status { json: as_json } => {
             let records = oauth_mgr.list_records().await?;
             let items: Vec<Value> = records
@@ -2668,11 +2834,17 @@ fn load_workspace_overlay_strict(cwd: &Path) -> Result<Option<WorkspaceOverlay>>
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_import(
     paths: &McpgearPaths,
     from_agent: AgentKind,
     explicit_path: Option<&Path>,
     explicit_class: Option<CredentialClass>,
+    only: BTreeSet<String>,
+    normalize_ids: bool,
+    expose: ExposeMode,
+    providers_include: Vec<AgentKind>,
+    auth: ImportAuthConfig,
     dry_run: bool,
     as_json: bool,
 ) -> Result<ExitCode> {
@@ -2701,17 +2873,40 @@ async fn cmd_import(
         bail!("source config file not found: {}", source_path.display());
     }
 
-    let plans =
-        plan_import_from_file(from_agent, &source_path, &catalog, &machine, default_class)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let import_opts = ImportOptions {
+        default_class,
+        only,
+        normalize_ids,
+        expose,
+        providers_include,
+        auth,
+    };
+    let plan_res = plan_import_from_file_with_options(
+        from_agent,
+        &source_path,
+        &catalog,
+        &machine,
+        &import_opts,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    if !plan_res.missing_only.is_empty() {
+        bail!(
+            "requested --only server(s) not found in {:?} config ({}): {:?}",
+            from_agent,
+            source_path.display(),
+            plan_res.missing_only
+        );
+    }
+
+    let plans = plan_res.plans;
     let eligible: Vec<_> = plans
         .iter()
         .filter(|p| p.skipped_reason.is_none() && !p.already_exists)
         .collect();
 
     if !dry_run && !eligible.is_empty() {
-        // Security invariant: show exact server IDs + pinned command/origin AND bind real SHA-256 plan digest!
+        // Security invariant: show exact server IDs + pinned command/origin/auth/expose AND bind real SHA-256 plan digest!
         let plan_summary = eligible
             .iter()
             .map(|p| {
@@ -2720,7 +2915,22 @@ async fn cmd_import(
                     .as_ref()
                     .and_then(|b| b.command.as_deref().or(b.canonical_origin.as_deref()))
                     .unwrap_or("?");
-                format!("{} ({target})", p.id)
+                let rename = p
+                    .original_id
+                    .as_deref()
+                    .map(|o| format!(" [from {o}]"))
+                    .unwrap_or_default();
+                let auth_tag = p
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.issuer.as_deref())
+                    .map(|iss| format!(", oauth2 issuer={iss}"))
+                    .unwrap_or_default();
+                let expose_tag = p
+                    .expose
+                    .map(|e| format!("{e:?}").to_ascii_lowercase())
+                    .unwrap_or_else(|| "native".into());
+                format!("{}{rename} ({target}, expose={expose_tag}{auth_tag})", p.id)
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -2774,7 +2984,20 @@ async fn cmd_import(
                 .as_ref()
                 .map(|b| format!("{:?}", b.credential_class))
                 .unwrap_or_else(|| "?".into());
-            println!("  + {} ({class})", p.id);
+            let expose_str = p
+                .expose
+                .map(|e| format!("{e:?}").to_ascii_lowercase())
+                .unwrap_or_else(|| "native".into());
+            let auth_str = match p.auth.as_ref() {
+                Some(AuthSpec::Oauth2 { .. }) => ", oauth2",
+                _ => "",
+            };
+            let rename_str = p
+                .original_id
+                .as_deref()
+                .map(|o| format!(" [from {o}]"))
+                .unwrap_or_default();
+            println!("  + {}{rename_str} ({class}, expose={expose_str}{auth_str})", p.id);
             if !p.stripped_secret_keys.is_empty() {
                 println!(
                     "      NOTE: stripped literal secret values for keys {:?} — wire them via exec:// or keychain:// in machine.toml & mcpgear.yaml",
@@ -2786,8 +3009,13 @@ async fn cmd_import(
             }
         }
         for p in &skipped {
+            let rename_str = p
+                .original_id
+                .as_deref()
+                .map(|o| format!(" [from {o}]"))
+                .unwrap_or_default();
             println!(
-                "  - {} (skipped: {})",
+                "  - {}{rename_str} (skipped: {})",
                 p.id,
                 p.skipped_reason.as_deref().unwrap_or("already exists")
             );
@@ -2795,16 +3023,42 @@ async fn cmd_import(
         if dry_run && !imported.is_empty() {
             println!("Run again without --dry-run to apply.");
         } else if wrote {
-            let ids: Vec<&str> = imported.iter().map(|p| p.id.as_str()).collect();
             println!(
                 "Imported cleanly (env/header secrets stripped; review URL paths before committing mcpgear.yaml)."
             );
-            println!("Next steps to hand over ownership from {:?}:", from_agent);
+            println!("Next steps:");
             println!("  1. `mcpgear validate && mcpgear daemon stop` (reload bindings on next call)");
-            for id in &ids {
-                println!("  2. `mcpgear adopt {id} --agent {}`", from_agent.as_str());
+            let oauth_ids: Vec<&str> = imported
+                .iter()
+                .filter(|p| matches!(p.auth, Some(AuthSpec::Oauth2 { .. })))
+                .map(|p| p.id.as_str())
+                .collect();
+            for id in &oauth_ids {
+                println!("  - Authenticate OAuth2 server: `mcpgear auth login {id}`");
             }
-            println!("  3. `mcpgear sync --force {}`", ids.join(" --force "));
+            let native_same_id: Vec<&str> = imported
+                .iter()
+                .filter(|p| {
+                    p.original_id.is_none()
+                        && matches!(p.expose, Some(ExposeMode::Native | ExposeMode::Both) | None)
+                })
+                .map(|p| p.id.as_str())
+                .collect();
+            if !native_same_id.is_empty() {
+                for id in &native_same_id {
+                    println!(
+                        "  - Hand over ownership from {:?}: `mcpgear adopt {id} --agent {}`",
+                        from_agent,
+                        from_agent.as_str()
+                    );
+                }
+                println!(
+                    "  - Preview & sync: `mcpgear sync --dry-run` then `mcpgear sync --force {}`",
+                    native_same_id.join(" --force ")
+                );
+            } else {
+                println!("  - Preview & sync: `mcpgear sync --dry-run` then `mcpgear sync`");
+            }
         }
     }
 

@@ -13,12 +13,68 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Default)]
+pub enum ImportAuthConfig {
+    #[default]
+    None,
+    Oauth2 {
+        issuer: String,
+        resource: Option<String>,
+        scopes: Vec<String>,
+        expected_identity: ExpectedIdentity,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    pub default_class: CredentialClass,
+    /// Optional server ID filter (matches either raw source ID or normalized ID).
+    pub only: BTreeSet<String>,
+    /// Convert camelCase / snake_case / dotted source IDs into safe `[a-z0-9-]` IDs.
+    pub normalize_ids: bool,
+    /// Exposure mode for imported servers (defaults to `ExposeMode::Native`).
+    pub expose: ExposeMode,
+    /// Optional provider allowlist (`providers.include` in `mcpgear.yaml`; empty = all enabled providers).
+    pub providers_include: Vec<AgentKind>,
+    /// Authentication mode assigned to imported HTTP servers.
+    pub auth: ImportAuthConfig,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            default_class: CredentialClass::Personal,
+            only: BTreeSet::new(),
+            normalize_ids: false,
+            expose: ExposeMode::Native,
+            providers_include: Vec::new(),
+            auth: ImportAuthConfig::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportPlanResult {
+    pub plans: Vec<ImportedServerPlan>,
+    /// Requested `--only` server names that matched NO entry in the source config.
+    pub missing_only: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportedServerPlan {
     pub id: String,
+    /// Present when `--normalize-ids` renamed a non-conforming source ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_id: Option<String>,
     /// Present ONLY for eligible (non-skipped) plans so rejected URLs/args NEVER leak in JSON output!
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expose: Option<ExposeMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers_include: Vec<AgentKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<ServerBinding>,
     /// Preserved tool restrictions from the source config (e.g. Codex `enabled_tools` / `disabled_tools`).
@@ -32,6 +88,68 @@ pub struct ImportedServerPlan {
     pub notices: Vec<String>,
     pub already_exists: bool,
     pub skipped_reason: Option<String>,
+}
+
+/// Safely normalizes camelCase / snake_case / dotted / spaced provider IDs
+/// (e.g. `openaiDeveloperDocs` -> `openai-developer-docs`, `node_repl` -> `node-repl`)
+/// into `mcpgear`'s strict `^[a-z][a-z0-9-]{0,48}$` format.
+/// Rejects strings containing path separators, control chars, or arbitrary punctuation.
+pub fn normalize_server_id(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes.iter().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b' ')
+    }) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'-' | b'_' | b'.' | b' ') {
+            if !out.ends_with('-') && !out.is_empty() {
+                out.push('-');
+            }
+            continue;
+        }
+        if b.is_ascii_uppercase() && i > 0 {
+            let prev = bytes[i - 1];
+            let next_is_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            if (prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_is_lower))
+                && !out.ends_with('-')
+                && !out.is_empty()
+            {
+                out.push('-');
+            }
+        }
+        out.push((b as char).to_ascii_lowercase());
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if is_safe_server_id(&trimmed) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn validate_oauth_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("invalid {label} URL syntax (value redacted)"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{label} URL must not contain userinfo"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!("{label} URL must not contain query string or fragment"));
+    }
+    parse_canonical_origin(trimmed).map_err(|e| format!("invalid {label} URL: {e}"))?;
+    Ok(trimmed.to_string())
+}
+
+fn has_non_empty_identity(id: &ExpectedIdentity) -> bool {
+    id.account_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || id.tenant_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || id.email_domain.as_deref().is_some_and(|s| !s.trim().is_empty())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,13 +307,18 @@ fn detect_secret_in_arg(arg: &str, prev_was_cred_flag: bool) -> (Option<String>,
 
 fn skipped_plan(
     id: &str,
+    original_id: Option<String>,
     stripped_secret_keys: Vec<String>,
     already_exists: bool,
     reason: String,
 ) -> ImportedServerPlan {
     ImportedServerPlan {
         id: id.to_string(),
+        original_id,
         transport: None,
+        auth: None,
+        expose: None,
+        providers_include: Vec::new(),
         binding: None,
         tools: None,
         stripped_secret_keys,
@@ -229,24 +352,49 @@ fn is_already_mcpgear_proxy(cmd: &str, args: &[String]) -> bool {
     base == "mcpgear" && args.first().map(String::as_str) == Some("proxy")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_from_json_entry(
-    id: &str,
+    raw_id: &str,
+    target_id: &str,
+    original_id: Option<String>,
+    normalized_collision: bool,
+    explicitly_selected: bool,
+    agent: AgentKind,
     obj: &serde_json::Map<String, Value>,
     is_opencode: bool,
     existing_catalog: &CatalogConfig,
     existing_machine: &MachineConfig,
-    default_class: CredentialClass,
+    options: &ImportOptions,
 ) -> Option<ImportedServerPlan> {
-    let already_exists =
-        existing_catalog.servers.contains_key(id) || existing_machine.bindings.contains_key(id);
+    let already_exists = existing_catalog.servers.contains_key(target_id)
+        || existing_machine.bindings.contains_key(target_id);
 
-    if !is_safe_server_id(id) {
+    if normalized_collision {
         return Some(skipped_plan(
-            id,
+            target_id,
+            original_id,
             Vec::new(),
             already_exists,
-            "server ID contains unsupported characters for mcpgear".into(),
+            format!(
+                "normalized ID '{target_id}' (from '{raw_id}') collides with another entry in source config"
+            ),
         ));
+    }
+
+    if !is_safe_server_id(target_id) {
+        let hint = if !options.normalize_ids {
+            if let Some(sug) = normalize_server_id(raw_id) {
+                format!(
+                    "server ID contains unsupported characters for mcpgear (re-run with --normalize-ids to import as '{sug}')"
+                )
+            } else {
+                "server ID contains unsupported characters for mcpgear".into()
+            }
+        } else {
+            "server ID could not be normalized into a valid mcpgear ID (^[a-z][a-z0-9-]{0,48}$)"
+                .into()
+        };
+        return Some(skipped_plan(target_id, original_id, Vec::new(), already_exists, hint));
     }
 
     // Respect disabled entries in Codex (`enabled = false`), OpenCode (`enabled = false`),
@@ -255,7 +403,8 @@ fn plan_from_json_entry(
         || obj.get("disabled").and_then(Value::as_bool) == Some(true)
     {
         return Some(skipped_plan(
-            id,
+            target_id,
+            original_id,
             Vec::new(),
             already_exists,
             "server is disabled in source config (skipped to avoid reactivating it)".into(),
@@ -280,7 +429,8 @@ fn plan_from_json_entry(
 
     if already_exists {
         return Some(skipped_plan(
-            id,
+            target_id,
+            original_id,
             stripped_secret_keys,
             true,
             "already exists in mcpgear.yaml or machine.toml".into(),
@@ -289,24 +439,38 @@ fn plan_from_json_entry(
 
     if !existing_machine
         .max_credential_classes
-        .contains(&default_class)
+        .contains(&options.default_class)
     {
         return Some(skipped_plan(
-            id,
+            target_id,
+            original_id,
             stripped_secret_keys,
             false,
             format!(
-                "credential_class '{default_class:?}' exceeds machine.toml max_credential_classes"
+                "credential_class '{:?}' exceeds machine.toml max_credential_classes",
+                options.default_class
             ),
         ));
     }
 
     let mut notices = Vec::new();
+    if let Some(orig) = &original_id {
+        notices.push(format!(
+            "normalized from source ID '{orig}' — remove or rename the legacy entry in {} config if handing over ownership",
+            agent.as_str()
+        ));
+    }
     if obj.get("cwd").and_then(Value::as_str).is_some() {
         notices.push("source 'cwd' field is not carried over by mcpgear stdio bindings".into());
     }
     if obj.get("type").and_then(Value::as_str) == Some("sse") {
         notices.push("source used legacy SSE transport; verify Streamable HTTP support".into());
+    }
+    if matches!(options.expose, ExposeMode::Folder) {
+        notices.push(
+            "expose=folder: add allowed tool names to tools.allow in mcpgear.yaml before calling via `mcpgear call`"
+                .into(),
+        );
     }
 
     // Preserve Codex `enabled_tools` / `disabled_tools` restrictions when present!
@@ -338,7 +502,8 @@ fn plan_from_json_entry(
     {
         let Ok(parsed_url) = url::Url::parse(url_str) else {
             return Some(skipped_plan(
-                id,
+                target_id,
+                original_id,
                 stripped_secret_keys,
                 false,
                 "invalid HTTP URL syntax (value redacted)".into(),
@@ -346,7 +511,8 @@ fn plan_from_json_entry(
         };
         if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
             return Some(skipped_plan(
-                id,
+                target_id,
+                original_id,
                 stripped_secret_keys,
                 false,
                 "URL contains embedded userinfo credentials (skipped; value redacted)".into(),
@@ -354,7 +520,8 @@ fn plan_from_json_entry(
         }
         if parsed_url.query().is_some() || parsed_url.fragment().is_some() {
             return Some(skipped_plan(
-                id,
+                target_id,
+                original_id,
                 stripped_secret_keys,
                 false,
                 "URL contains query string or fragment that may carry credentials (skipped; value redacted)".into(),
@@ -363,7 +530,7 @@ fn plan_from_json_entry(
         match parse_canonical_origin(url_str) {
             Ok((scheme, host, port)) => {
                 let origin = format!("{scheme}://{host}:{port}");
-                let mut binding = empty_binding(default_class);
+                let mut binding = empty_binding(options.default_class);
                 binding.canonical_origin = Some(origin);
                 if parsed_url.path().len() > 1 && parsed_url.path() != "/mcp" {
                     notices.push(
@@ -371,12 +538,53 @@ fn plan_from_json_entry(
                             .into(),
                     );
                 }
+
+                let auth_spec = match &options.auth {
+                    ImportAuthConfig::None => AuthSpec::None,
+                    ImportAuthConfig::Oauth2 {
+                        issuer,
+                        resource,
+                        scopes,
+                        expected_identity,
+                    } => {
+                        let norm_url = url_str.trim_end_matches('/');
+                        let chosen_resource = resource
+                            .as_deref()
+                            .map(|r| r.trim_end_matches('/').to_string())
+                            .unwrap_or_else(|| norm_url.to_string());
+                        if norm_url != chosen_resource
+                            && !norm_url.starts_with(&format!("{chosen_resource}/"))
+                        {
+                            return Some(skipped_plan(
+                                target_id,
+                                original_id,
+                                stripped_secret_keys,
+                                false,
+                                "HTTP server URL does not match --oauth-resource prefix".into(),
+                            ));
+                        }
+                        binding.issuer = Some(issuer.clone());
+                        binding.resource = Some(chosen_resource);
+                        binding.expected_identity = Some(expected_identity.clone());
+                        AuthSpec::Oauth2 {
+                            scopes: scopes.clone(),
+                            client_id: None,
+                            cimd_url: None,
+                            quirk_profile: None,
+                        }
+                    }
+                };
+
                 return Some(ImportedServerPlan {
-                    id: id.to_string(),
+                    id: target_id.to_string(),
+                    original_id,
                     transport: Some(TransportSpec::Http {
                         url: url_str.to_string(),
                         header_refs: BTreeMap::new(),
                     }),
+                    auth: Some(auth_spec),
+                    expose: Some(options.expose),
+                    providers_include: options.providers_include.clone(),
                     binding: Some(binding),
                     tools: Some(tools_spec),
                     stripped_secret_keys,
@@ -387,7 +595,8 @@ fn plan_from_json_entry(
             }
             Err(_) => {
                 return Some(skipped_plan(
-                    id,
+                    target_id,
+                    original_id,
                     stripped_secret_keys,
                     false,
                     "URL violates HTTPS/loopback origin policy (value redacted)".into(),
@@ -425,7 +634,26 @@ fn plan_from_json_entry(
     };
 
     if is_already_mcpgear_proxy(&raw_cmd, &args) {
+        if explicitly_selected {
+            return Some(skipped_plan(
+                target_id,
+                original_id,
+                stripped_secret_keys,
+                true,
+                "already managed by mcpgear proxy".into(),
+            ));
+        }
         return None;
+    }
+
+    if matches!(options.auth, ImportAuthConfig::Oauth2 { .. }) {
+        return Some(skipped_plan(
+            target_id,
+            original_id,
+            stripped_secret_keys,
+            false,
+            "--auth oauth2 is only supported for HTTP servers".into(),
+        ));
     }
 
     // Scan EVERY stdio argument for embedded secrets BEFORE accepting!
@@ -434,7 +662,8 @@ fn plan_from_json_entry(
         let (secret_reason, next_cred) = detect_secret_in_arg(a, prev_cred);
         if let Some(reason) = secret_reason {
             return Some(skipped_plan(
-                id,
+                target_id,
+                original_id,
                 stripped_secret_keys,
                 false,
                 format!("arg[{idx}] {reason}"),
@@ -445,17 +674,21 @@ fn plan_from_json_entry(
 
     match resolve_absolute_executable(&raw_cmd) {
         Ok(abs_cmd) => {
-            let mut binding = empty_binding(default_class);
+            let mut binding = empty_binding(options.default_class);
             binding.command = Some(abs_cmd.clone());
             binding.argv = Some(args.clone());
             Some(ImportedServerPlan {
-                id: id.to_string(),
+                id: target_id.to_string(),
+                original_id,
                 transport: Some(TransportSpec::Stdio {
                     command: abs_cmd,
                     args,
                     env_refs: BTreeMap::new(),
                     lifecycle: StdioLifecycle::Stateful,
                 }),
+                auth: Some(AuthSpec::None),
+                expose: Some(options.expose),
+                providers_include: options.providers_include.clone(),
                 binding: Some(binding),
                 tools: Some(tools_spec),
                 stripped_secret_keys,
@@ -464,7 +697,13 @@ fn plan_from_json_entry(
                 skipped_reason: None,
             })
         }
-        Err(reason) => Some(skipped_plan(id, stripped_secret_keys, false, reason)),
+        Err(reason) => Some(skipped_plan(
+            target_id,
+            original_id,
+            stripped_secret_keys,
+            false,
+            reason,
+        )),
     }
 }
 
@@ -494,8 +733,7 @@ pub fn compute_import_plan_digest(plans: &[ImportedServerPlan]) -> String {
     sha256_bytes(&bytes)
 }
 
-/// Parses an existing provider config into a zero-secret-copy import plan.
-/// Parse errors are intentionally redacted to avoid echoing lines containing literal secrets.
+/// Parses an existing provider config into a zero-secret-copy import plan using default options.
 pub fn plan_import_from_file(
     agent: AgentKind,
     source_path: &Path,
@@ -503,10 +741,66 @@ pub fn plan_import_from_file(
     existing_machine: &MachineConfig,
     default_class: CredentialClass,
 ) -> Result<Vec<ImportedServerPlan>, String> {
+    let opts = ImportOptions {
+        default_class,
+        ..ImportOptions::default()
+    };
+    plan_import_from_file_with_options(
+        agent,
+        source_path,
+        existing_catalog,
+        existing_machine,
+        &opts,
+    )
+    .map(|r| r.plans)
+}
+
+/// Parses an existing provider config into a zero-secret-copy import plan with optional
+/// `--only` selection, `--normalize-ids`, `--auth oauth2`, `--expose`, and `--provider` scoping.
+/// Parse errors are intentionally redacted to avoid echoing lines containing literal secrets.
+pub fn plan_import_from_file_with_options(
+    agent: AgentKind,
+    source_path: &Path,
+    existing_catalog: &CatalogConfig,
+    existing_machine: &MachineConfig,
+    options: &ImportOptions,
+) -> Result<ImportPlanResult, String> {
+    // Validate OAuth2 options up front (fail closed before reading/planning)
+    let validated_options = match &options.auth {
+        ImportAuthConfig::None => options.clone(),
+        ImportAuthConfig::Oauth2 {
+            issuer,
+            resource,
+            scopes,
+            expected_identity,
+        } => {
+            let norm_issuer = validate_oauth_url(issuer, "--oauth-issuer")?;
+            let norm_resource = match resource {
+                Some(r) => Some(validate_oauth_url(r, "--oauth-resource")?),
+                None => None,
+            };
+            if !has_non_empty_identity(expected_identity) {
+                return Err(
+                    "--auth oauth2 requires at least one of --expected-email-domain, --expected-account-id, or --expected-tenant-id"
+                        .into(),
+                );
+            }
+            let mut next = options.clone();
+            next.auth = ImportAuthConfig::Oauth2 {
+                issuer: norm_issuer,
+                resource: norm_resource,
+                scopes: scopes.clone(),
+                expected_identity: expected_identity.clone(),
+            };
+            next
+        }
+    };
+
     let raw = std::fs::read_to_string(source_path)
         .map_err(|e| format!("failed to read {}: {e}", source_path.display()))?;
 
-    let mut plans = Vec::new();
+    let mut entries: Vec<(String, serde_json::Map<String, Value>)> = Vec::new();
+    let is_opencode = matches!(agent, AgentKind::OpenCode);
     match agent {
         AgentKind::Codex => {
             let doc: toml::Value = toml::from_str(&raw).map_err(|_| {
@@ -519,17 +813,8 @@ pub fn plan_import_from_file(
                 for (id, entry) in tbl {
                     let json_val = serde_json::to_value(entry)
                         .map_err(|_| format!("failed to normalize TOML entry '{id}'"))?;
-                    if let Some(obj) = json_val.as_object()
-                        && let Some(plan) = plan_from_json_entry(
-                            id,
-                            obj,
-                            false,
-                            existing_catalog,
-                            existing_machine,
-                            default_class,
-                        )
-                    {
-                        plans.push(plan);
+                    if let Some(obj) = json_val.as_object() {
+                        entries.push((id.clone(), obj.clone()));
                     }
                 }
             }
@@ -550,17 +835,8 @@ pub fn plan_import_from_file(
                 .or_else(|| doc.get("mcp").and_then(Value::as_object));
             if let Some(map) = map_opt {
                 for (id, entry) in map {
-                    if let Some(obj) = entry.as_object()
-                        && let Some(plan) = plan_from_json_entry(
-                            id,
-                            obj,
-                            true,
-                            existing_catalog,
-                            existing_machine,
-                            default_class,
-                        )
-                    {
-                        plans.push(plan);
+                    if let Some(obj) = entry.as_object() {
+                        entries.push((id.clone(), obj.clone()));
                     }
                 }
             }
@@ -580,23 +856,85 @@ pub fn plan_import_from_file(
             })?;
             if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
                 for (id, entry) in map {
-                    if let Some(obj) = entry.as_object()
-                        && let Some(plan) = plan_from_json_entry(
-                            id,
-                            obj,
-                            false,
-                            existing_catalog,
-                            existing_machine,
-                            default_class,
-                        )
-                    {
-                        plans.push(plan);
+                    if let Some(obj) = entry.as_object() {
+                        entries.push((id.clone(), obj.clone()));
                     }
                 }
             }
         }
     }
-    Ok(plans)
+
+    // Resolve target IDs and detect intra-file normalization collisions BEFORE planning.
+    let mut target_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let resolved_ids: Vec<(String, Option<String>)> = entries
+        .iter()
+        .map(|(raw_id, _)| {
+            if !is_safe_server_id(raw_id)
+                && validated_options.normalize_ids
+                && let Some(norm) = normalize_server_id(raw_id)
+            {
+                *target_counts.entry(norm.clone()).or_insert(0) += 1;
+                return (norm, Some(raw_id.clone()));
+            }
+            *target_counts.entry(raw_id.clone()).or_insert(0) += 1;
+            (raw_id.clone(), None)
+        })
+        .collect();
+
+    let mut matched_only: BTreeSet<String> = BTreeSet::new();
+    let mut plans = Vec::new();
+    for ((raw_id, obj), (target_id, original_id)) in entries.iter().zip(resolved_ids) {
+        let explicitly_selected = if validated_options.only.is_empty() {
+            false
+        } else {
+            let mut matched = false;
+            if validated_options.only.contains(raw_id) {
+                matched_only.insert(raw_id.clone());
+                matched = true;
+            }
+            if validated_options.only.contains(&target_id) {
+                matched_only.insert(target_id.clone());
+                matched = true;
+            }
+            if !matched {
+                continue;
+            }
+            true
+        };
+
+        // Fail closed on intra-file normalization collisions: any renamed entry whose target ID
+        // appears more than once in the source config is skipped (never silently overwrites).
+        let normalized_collision = original_id.is_some()
+            && target_counts.get(&target_id).copied().unwrap_or(0) > 1;
+
+        if let Some(plan) = plan_from_json_entry(
+            raw_id,
+            &target_id,
+            original_id,
+            normalized_collision,
+            explicitly_selected,
+            agent,
+            obj,
+            is_opencode,
+            existing_catalog,
+            existing_machine,
+            &validated_options,
+        ) {
+            plans.push(plan);
+        }
+    }
+
+    let missing_only: Vec<String> = validated_options
+        .only
+        .iter()
+        .filter(|req| !matched_only.contains(*req))
+        .cloned()
+        .collect();
+
+    Ok(ImportPlanResult {
+        plans,
+        missing_only,
+    })
 }
 
 /// Applies eligible (non-skipped) import plans into `mcpgear.yaml` and `machine.toml`
@@ -611,7 +949,11 @@ pub fn apply_import_plans(
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     for p in plans {
-        if p.skipped_reason.is_some() || p.already_exists || p.transport.is_none() || p.binding.is_none() {
+        if p.skipped_reason.is_some()
+            || p.already_exists
+            || p.transport.is_none()
+            || p.binding.is_none()
+        {
             skipped.push(p.clone());
         } else {
             imported.push(p.clone());
@@ -645,6 +987,7 @@ pub fn apply_import_plans(
         if next_catalog.servers.contains_key(&p.id) || bindings_tbl.contains_key(&p.id) {
             skipped.push(skipped_plan(
                 &p.id,
+                p.original_id.clone(),
                 p.stripped_secret_keys,
                 true,
                 "added concurrently before apply".into(),
@@ -665,6 +1008,33 @@ pub fn apply_import_plans(
         if let Some(origin) = &binding.canonical_origin {
             bt["canonical_origin"] = toml_edit::value(origin.as_str());
         }
+        if let Some(res) = &binding.resource {
+            bt["resource"] = toml_edit::value(res.as_str());
+        }
+        if let Some(issuer) = &binding.issuer {
+            bt["issuer"] = toml_edit::value(issuer.as_str());
+        }
+        if let Some(eid) = &binding.expected_identity {
+            let mut eid_tbl = toml_edit::Table::new();
+            if let Some(a) = &eid.account_id
+                && !a.trim().is_empty()
+            {
+                eid_tbl["account_id"] = toml_edit::value(a.trim());
+            }
+            if let Some(t) = &eid.tenant_id
+                && !t.trim().is_empty()
+            {
+                eid_tbl["tenant_id"] = toml_edit::value(t.trim());
+            }
+            if let Some(d) = &eid.email_domain
+                && !d.trim().is_empty()
+            {
+                eid_tbl["email_domain"] = toml_edit::value(d.trim());
+            }
+            if !eid_tbl.is_empty() {
+                bt["expected_identity"] = toml_edit::Item::Table(eid_tbl);
+            }
+        }
         if let Some(cmd) = &binding.command {
             bt["command"] = toml_edit::value(cmd.as_str());
         }
@@ -682,11 +1052,14 @@ pub fn apply_import_plans(
             ServerSpec {
                 description: format!("Imported MCP server '{}'", p.id),
                 transport: transport.clone(),
-                auth: AuthSpec::None,
+                auth: p.auth.clone().unwrap_or(AuthSpec::None),
                 credential_class: Some(binding.credential_class),
-                expose: Some(ExposeMode::Native),
+                expose: Some(p.expose.unwrap_or(ExposeMode::Native)),
                 proxy: None,
-                providers: ProviderFilter::default(),
+                providers: ProviderFilter {
+                    include: p.providers_include.clone(),
+                    exclude: Vec::new(),
+                },
                 tools: p.tools.clone().unwrap_or_default(),
                 catalog_integrity: None,
                 idle_timeout_secs: None,
@@ -881,5 +1254,280 @@ url = "https://mcp.codex.example/off"
         )
         .unwrap_err();
         assert!(!err.contains("sk_live_BROKEN_TOML_SECRET_333"));
+    }
+
+    #[test]
+    fn normalize_server_id_handles_camel_snake_and_rejects_unsafe() {
+        assert_eq!(
+            normalize_server_id("openaiDeveloperDocs").as_deref(),
+            Some("openai-developer-docs")
+        );
+        assert_eq!(normalize_server_id("node_repl").as_deref(), Some("node-repl"));
+        assert_eq!(
+            normalize_server_id("HTTPServer_v2").as_deref(),
+            Some("http-server-v2")
+        );
+        assert_eq!(normalize_server_id("already-ok-1").as_deref(), Some("already-ok-1"));
+        assert!(normalize_server_id("../escape").is_none());
+        assert!(normalize_server_id("user@host").is_none());
+        assert!(normalize_server_id("123-starts-with-digit").is_none());
+        assert!(normalize_server_id("").is_none());
+    }
+
+    #[test]
+    fn import_only_normalize_collision_oauth2_and_policy_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_path = tmp.path().join("codex.toml");
+        std::fs::write(
+            &codex_path,
+            r#"
+[mcp_servers.linear]
+url = "https://mcp.linear.app/mcp"
+
+[mcp_servers.openaiDeveloperDocs]
+url = "https://developers.openai.com/mcp"
+
+[mcp_servers.node_repl]
+command = "/usr/bin/python3"
+args = ["-V"]
+
+[mcp_servers.dup_srv]
+url = "https://dup1.example.com/mcp"
+
+[mcp_servers.dupSrv]
+url = "https://dup2.example.com/mcp"
+"#,
+        )
+        .unwrap();
+
+        let machine_path = tmp.path().join("machine.toml");
+        std::fs::write(
+            &machine_path,
+            "schema_version = 1\nmachine_id = \"mac\"\ntrust_tier = \"personal\"\nmax_credential_classes = [\"public\", \"dev\", \"personal\"]\n",
+        )
+        .unwrap();
+        let catalog_path = tmp.path().join("mcpgear.yaml");
+        let existing_catalog = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers: BTreeMap::new(),
+        };
+        std::fs::write(
+            &catalog_path,
+            serde_yaml::to_string(&existing_catalog).unwrap(),
+        )
+        .unwrap();
+        let existing_machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+
+        // 1. Without --normalize-ids, openaiDeveloperDocs skip message suggests the normalized slug
+        let raw_res = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &existing_catalog,
+            &existing_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                only: BTreeSet::from(["openaiDeveloperDocs".to_string()]),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(raw_res.missing_only.is_empty());
+        assert_eq!(raw_res.plans.len(), 1);
+        assert!(
+            raw_res.plans[0]
+                .skipped_reason
+                .as_deref()
+                .unwrap()
+                .contains("openai-developer-docs")
+        );
+
+        // 2. Missing --only reports missing_only so CLI fails closed
+        let miss_res = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &existing_catalog,
+            &existing_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                only: BTreeSet::from(["does-not-exist".to_string()]),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(miss_res.missing_only, vec!["does-not-exist"]);
+
+        // 3. Intra-file collision (`dup_srv` + `dupSrv` -> `dup-srv`) fails closed
+        let col_res = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &existing_catalog,
+            &existing_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                only: BTreeSet::from(["dup-srv".to_string()]),
+                normalize_ids: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(col_res.plans.len(), 2);
+        assert!(col_res.plans.iter().all(|p| {
+            p.skipped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("collides"))
+        }));
+
+        // 4. --only + --normalize-ids + --expose folder + --provider codex imports cleanly
+        let norm_res = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &existing_catalog,
+            &existing_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Public,
+                only: BTreeSet::from(["openaiDeveloperDocs".to_string()]),
+                normalize_ids: true,
+                expose: ExposeMode::Folder,
+                providers_include: vec![AgentKind::Codex],
+                auth: ImportAuthConfig::None,
+            },
+        )
+        .unwrap();
+        assert!(norm_res.missing_only.is_empty());
+        assert_eq!(norm_res.plans.len(), 1);
+        assert_eq!(norm_res.plans[0].id, "openai-developer-docs");
+        assert_eq!(
+            norm_res.plans[0].original_id.as_deref(),
+            Some("openaiDeveloperDocs")
+        );
+        let (imp1, _sk1, wrote1) =
+            apply_import_plans(&norm_res.plans, &machine_path, &catalog_path, false).unwrap();
+        assert!(wrote1);
+        assert_eq!(imp1.len(), 1);
+
+        // 5. --auth oauth2 requires non-empty identity and pins issuer/resource/expected_identity that PASS policy!
+        let bad_oauth = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &existing_catalog,
+            &existing_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                only: BTreeSet::from(["linear".to_string()]),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.linear.app".into(),
+                    resource: None,
+                    scopes: vec![],
+                    expected_identity: ExpectedIdentity {
+                        account_id: None,
+                        tenant_id: None,
+                        email_domain: None,
+                    },
+                },
+                ..ImportOptions::default()
+            },
+        );
+        assert!(bad_oauth.is_err());
+
+        // --auth oauth2 on stdio server skips cleanly
+        let stdio_oauth = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &existing_catalog,
+            &existing_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                only: BTreeSet::from(["node_repl".to_string()]),
+                normalize_ids: true,
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://auth.example.com".into(),
+                    resource: None,
+                    scopes: vec![],
+                    expected_identity: ExpectedIdentity {
+                        account_id: None,
+                        tenant_id: None,
+                        email_domain: Some("example.com".into()),
+                    },
+                },
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            stdio_oauth.plans[0]
+                .skipped_reason
+                .as_deref()
+                .unwrap()
+                .contains("only supported for HTTP")
+        );
+
+        let cur_catalog: CatalogConfig = load_yaml(&catalog_path).unwrap();
+        let cur_machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+        let oauth_res = plan_import_from_file_with_options(
+            AgentKind::Codex,
+            &codex_path,
+            &cur_catalog,
+            &cur_machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                only: BTreeSet::from(["linear".to_string()]),
+                expose: ExposeMode::Native,
+                providers_include: vec![AgentKind::Claude, AgentKind::Codex],
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.linear.app".into(),
+                    resource: None,
+                    scopes: vec!["read".into()],
+                    expected_identity: ExpectedIdentity {
+                        account_id: None,
+                        tenant_id: None,
+                        email_domain: Some("permissionlabs.dev".into()),
+                    },
+                },
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        let (imp2, _sk2, wrote2) =
+            apply_import_plans(&oauth_res.plans, &machine_path, &catalog_path, false).unwrap();
+        assert!(wrote2);
+        assert_eq!(imp2.len(), 1);
+
+        // Reload and verify BOTH imported servers pass full policy + binding validation!
+        let final_catalog: CatalogConfig = load_yaml(&catalog_path).unwrap();
+        let final_machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+        let resolved = mcpgear_core::policy::resolve_effective_servers(
+            &final_machine,
+            &final_catalog,
+            &BTreeMap::new(),
+            &MachineGitOverlay::default(),
+            &LocalOverride::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved["openai-developer-docs"].status,
+            mcpgear_core::policy::ServerPolicyStatus::Allowed
+        );
+        assert_eq!(
+            resolved["openai-developer-docs"].expose,
+            ExposeMode::Folder
+        );
+        assert_eq!(
+            resolved["openai-developer-docs"].providers,
+            BTreeSet::from([AgentKind::Codex])
+        );
+        assert_eq!(
+            resolved["linear"].status,
+            mcpgear_core::policy::ServerPolicyStatus::Allowed
+        );
+        assert!(matches!(resolved["linear"].auth, AuthSpec::Oauth2 { .. }));
+        assert_eq!(
+            resolved["linear"].providers,
+            BTreeSet::from([AgentKind::Claude, AgentKind::Codex])
+        );
     }
 }
