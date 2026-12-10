@@ -15,7 +15,7 @@ use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mod
 use mcpgear_auth::{
     HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome, PresencePrompt,
     build_oauth_http_client, compute_family_id, compute_identity_digest, probe_oauth_discovery,
-    run_oauth_login,
+    run_oauth_login, sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -23,9 +23,9 @@ use mcpgear_core::locks::{
     CatalogSnapshot, diff_catalogs, load_signed_lock, lockfile_path, save_signed_lock,
     sign_catalog_snapshot, verify_signed_lock,
 };
-use mcpgear_core::merge::{ManagedState, atomic_write_preserving_symlink};
+use mcpgear_core::merge::{ManagedState, atomic_write_preserving_symlink, sha256_bytes};
 use mcpgear_core::policy::{
-    resolve_effective_servers, validate_machine_trust_root,
+    is_safe_oauth_url_chars, resolve_effective_servers, validate_machine_trust_root,
 };
 use mcpgear_core::shaping::{
     CALL_ENVELOPE_SCHEMA, CallEnvelope, ExecutionOutcome, ShapingOptions, shape_envelope,
@@ -472,10 +472,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             machine,
             trust_tier,
             force,
-        } => {
-            cmd_init(&paths, &machine, trust_tier.into(), force)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        } => cmd_init(&paths, &machine, trust_tier.into(), force).await,
         Commands::Import {
             from_agent,
             path,
@@ -682,7 +679,50 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     }
 }
 
-fn cmd_init(paths: &McpgearPaths, machine_id: &str, tier: TrustTier, force: bool) -> Result<()> {
+async fn cmd_init(
+    paths: &McpgearPaths,
+    machine_id: &str,
+    tier: TrustTier,
+    force: bool,
+) -> Result<ExitCode> {
+    let catalog_path = paths.catalog_path();
+    let overwriting_existing = force && (paths.machine_toml.exists() || catalog_path.exists());
+    if overwriting_existing {
+        // Security invariant: overwriting an existing trust root or catalog requires OS human presence!
+        let gate = if let Ok(existing_machine) = paths.load_machine_config() {
+            HumanPresenceGate::from_machine(&existing_machine)
+        } else {
+            HumanPresenceGate::new(false)
+        };
+        let digest = sha256_bytes(
+            format!(
+                "init-force:{}:{}:{:?}",
+                paths.machine_toml.display(),
+                machine_id,
+                tier
+            )
+            .as_bytes(),
+        );
+        let outcome = gate
+            .verify(&PresencePrompt {
+                operation: "init --force".into(),
+                server: machine_id.to_string(),
+                summary: format!(
+                    "OVERWRITE existing trust root {} & catalog {} (machine={}, tier={:?})",
+                    paths.machine_toml.display(),
+                    catalog_path.display(),
+                    machine_id,
+                    tier
+                ),
+                args_sha256: digest,
+            })
+            .await;
+        if let PresenceOutcome::Denied { reason } = outcome {
+            eprintln!("OS human presence denied `mcpgear init --force`: {reason}");
+            return Ok(ExitCode::from(3));
+        }
+    }
+
     std::fs::create_dir_all(&paths.config_dir)?;
     std::fs::create_dir_all(paths.config_dir.join("profiles"))?;
     std::fs::create_dir_all(paths.config_dir.join("machines"))?;
@@ -764,7 +804,7 @@ servers: {}
             paths.machine_toml.display()
         );
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
@@ -2069,6 +2109,10 @@ async fn cmd_read(
     }
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> {
     if let AuthAction::Discover { url, json: as_json } = action {
         let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2078,40 +2122,67 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
         if as_json {
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
-            println!("OAuth 2.1 Discovery ({}):", report.resource_url);
+            println!(
+                "OAuth 2.1 Discovery ({}):",
+                sanitize_remote_display(&report.resource_url)
+            );
             println!("  RFC 9728 PRM found:  {}", report.prm_found);
             if let Some(res) = &report.prm_resource {
-                println!("  PRM resource:        {res}");
+                println!("  PRM resource:        {}", sanitize_remote_display(res));
             }
             if !report.authorization_servers.is_empty() {
-                println!("  Auth servers:        {:?}", report.authorization_servers);
+                let clean_as: Vec<String> = report
+                    .authorization_servers
+                    .iter()
+                    .map(|s| sanitize_remote_display(s))
+                    .collect();
+                println!("  Auth servers:        {clean_as:?}");
             }
             if let Some(iss) = &report.primary_issuer {
-                println!("  Primary issuer:      {iss}");
+                println!("  Primary issuer:      {}", sanitize_remote_display(iss));
             }
             if let Some(ep) = &report.authorization_endpoint {
-                println!("  Authorize endpoint:  {ep}");
+                println!("  Authorize endpoint:  {}", sanitize_remote_display(ep));
             }
             if let Some(ep) = &report.token_endpoint {
-                println!("  Token endpoint:      {ep}");
+                println!("  Token endpoint:      {}", sanitize_remote_display(ep));
             }
             if let Some(ep) = &report.registration_endpoint {
-                println!("  DCR endpoint:        {ep}");
+                println!("  DCR endpoint:        {}", sanitize_remote_display(ep));
             }
             if !report.scopes_supported.is_empty() {
-                println!("  Scopes supported:    {:?}", report.scopes_supported);
+                let clean_scopes: Vec<String> = report
+                    .scopes_supported
+                    .iter()
+                    .map(|s| sanitize_remote_display(s))
+                    .collect();
+                println!("  Scopes supported:    {clean_scopes:?}");
             }
-            println!("  PKCE S256 supported: {}", report.pkce_s256_supported);
+            let pkce_str = match report.pkce_s256_supported {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "not advertised",
+            };
+            println!("  PKCE S256 supported: {pkce_str}");
             if let Some(cimd) = report.cimd_supported {
                 println!("  CIMD supported:      {cimd}");
             }
             for w in &report.warnings {
-                println!("  WARNING: {w}");
+                println!("  WARNING: {}", sanitize_remote_display(w));
             }
-            if let Some(iss) = &report.primary_issuer {
+            if let Some(iss) = &report.primary_issuer
+                && is_safe_oauth_url_chars(iss)
+            {
+                let res_flag = report
+                    .prm_resource
+                    .as_deref()
+                    .filter(|r| *r != report.resource_url && is_safe_oauth_url_chars(r))
+                    .map(|r| format!(" --oauth-resource {}", shell_single_quote(r)))
+                    .unwrap_or_default();
                 println!("\nExample import command (review issuer & set your expected identity):");
                 println!(
-                    "  mcpgear import --from claude --only <server-id> --auth oauth2 --oauth-issuer \"{iss}\" --expected-email-domain <your-domain>"
+                    "  mcpgear import --from <agent> --only <server-id> --auth oauth2 --oauth-issuer {}{res_flag} --expected-email-domain <your-domain>",
+                    shell_single_quote(iss)
                 );
             }
         }
@@ -2905,35 +2976,115 @@ async fn cmd_import(
         .filter(|p| p.skipped_reason.is_none() && !p.already_exists)
         .collect();
 
+    // Warn if --provider specifies an adapter currently disabled in machine.toml
+    let disabled_requested_providers: Vec<&'static str> = if !import_opts.providers_include.is_empty() {
+        let adapters = default_adapters();
+        import_opts
+            .providers_include
+            .iter()
+            .filter(|kind| {
+                adapters
+                    .iter()
+                    .find(|a| a.kind() == **kind)
+                    .is_some_and(|a| !a.is_enabled(&machine))
+            })
+            .map(|k| k.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let format_plan_detail = |p: &mcpgear_agent_adapters::import::ImportedServerPlan| -> String {
+        let rename = p
+            .original_id
+            .as_deref()
+            .map(|o| format!(" [from {o}]"))
+            .unwrap_or_default();
+        let class = p
+            .binding
+            .as_ref()
+            .map(|b| format!("{:?}", b.credential_class).to_ascii_lowercase())
+            .unwrap_or_else(|| "?".into());
+        let expose_tag = p
+            .expose
+            .map(|e| format!("{e:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "native".into());
+        let prov_tag = if p.providers_include.is_empty() {
+            "all".to_string()
+        } else {
+            p.providers_include
+                .iter()
+                .map(|a| a.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let target = match p.transport.as_ref() {
+            Some(TransportSpec::Stdio { command, args, .. }) => {
+                if args.is_empty() {
+                    command.clone()
+                } else {
+                    let joined: String = args.join(" ").chars().take(120).collect();
+                    format!("{command} {joined}")
+                }
+            }
+            Some(TransportSpec::Http { url, .. }) => url.clone(),
+            _ => p
+                .binding
+                .as_ref()
+                .and_then(|b| b.command.as_deref().or(b.canonical_origin.as_deref()))
+                .unwrap_or("?")
+                .to_string(),
+        };
+        let auth_tag = match (p.auth.as_ref(), p.binding.as_ref()) {
+            (Some(AuthSpec::Oauth2 { scopes, .. }), Some(b)) => {
+                let mut parts = Vec::new();
+                if let Some(iss) = &b.issuer {
+                    parts.push(format!("issuer={iss}"));
+                }
+                if let Some(res) = &b.resource {
+                    parts.push(format!("resource={res}"));
+                }
+                if !scopes.is_empty() {
+                    parts.push(format!("scopes={}", scopes.join(",")));
+                }
+                if let Some(id) = &b.expected_identity {
+                    let mut id_parts = Vec::new();
+                    if let Some(d) = &id.email_domain {
+                        id_parts.push(format!("domain={d}"));
+                    }
+                    if let Some(a) = &id.account_id {
+                        id_parts.push(format!("account={a}"));
+                    }
+                    if let Some(t) = &id.tenant_id {
+                        id_parts.push(format!("tenant={t}"));
+                    }
+                    if !id_parts.is_empty() {
+                        parts.push(format!("identity={}", id_parts.join("+")));
+                    }
+                }
+                format!(", oauth2({})", parts.join("; "))
+            }
+            _ => String::new(),
+        };
+        format!(
+            "{}{rename} (class={class}, expose={expose_tag}, providers={prov_tag}, target={target}{auth_tag})",
+            p.id
+        )
+    };
+
     if !dry_run && !eligible.is_empty() {
-        // Security invariant: show exact server IDs + pinned command/origin/auth/expose AND bind real SHA-256 plan digest!
+        // Security invariant: show full security-relevant plan in terminal AND in OS human-presence prompt!
+        if !as_json {
+            println!("Planned import ({} server(s)):", eligible.len());
+            for p in &eligible {
+                println!("  + {}", format_plan_detail(p));
+            }
+        }
         let plan_summary = eligible
             .iter()
-            .map(|p| {
-                let target = p
-                    .binding
-                    .as_ref()
-                    .and_then(|b| b.command.as_deref().or(b.canonical_origin.as_deref()))
-                    .unwrap_or("?");
-                let rename = p
-                    .original_id
-                    .as_deref()
-                    .map(|o| format!(" [from {o}]"))
-                    .unwrap_or_default();
-                let auth_tag = p
-                    .binding
-                    .as_ref()
-                    .and_then(|b| b.issuer.as_deref())
-                    .map(|iss| format!(", oauth2 issuer={iss}"))
-                    .unwrap_or_default();
-                let expose_tag = p
-                    .expose
-                    .map(|e| format!("{e:?}").to_ascii_lowercase())
-                    .unwrap_or_else(|| "native".into());
-                format!("{}{rename} ({target}, expose={expose_tag}{auth_tag})", p.id)
-            })
+            .map(|p| format_plan_detail(p))
             .collect::<Vec<_>>()
-            .join(", ");
+            .join("; ");
         let plan_digest = compute_import_plan_digest(&plans);
 
         let gate = HumanPresenceGate::from_machine(&machine);
@@ -2978,26 +3129,14 @@ async fn cmd_import(
             skipped.len(),
             wrote
         );
+        if !disabled_requested_providers.is_empty() {
+            println!(
+                "  WARNING: requested --provider(s) {:?} are currently disabled in machine.toml (enable [adapters.<name>] enabled = true to sync them)",
+                disabled_requested_providers
+            );
+        }
         for p in &imported {
-            let class = p
-                .binding
-                .as_ref()
-                .map(|b| format!("{:?}", b.credential_class))
-                .unwrap_or_else(|| "?".into());
-            let expose_str = p
-                .expose
-                .map(|e| format!("{e:?}").to_ascii_lowercase())
-                .unwrap_or_else(|| "native".into());
-            let auth_str = match p.auth.as_ref() {
-                Some(AuthSpec::Oauth2 { .. }) => ", oauth2",
-                _ => "",
-            };
-            let rename_str = p
-                .original_id
-                .as_deref()
-                .map(|o| format!(" [from {o}]"))
-                .unwrap_or_default();
-            println!("  + {}{rename_str} ({class}, expose={expose_str}{auth_str})", p.id);
+            println!("  + {}", format_plan_detail(p));
             if !p.stripped_secret_keys.is_empty() {
                 println!(
                     "      NOTE: stripped literal secret values for keys {:?} — wire them via exec:// or keychain:// in machine.toml & mcpgear.yaml",
@@ -3036,28 +3175,47 @@ async fn cmd_import(
             for id in &oauth_ids {
                 println!("  - Authenticate OAuth2 server: `mcpgear auth login {id}`");
             }
-            let native_same_id: Vec<&str> = imported
+            // Only suggest `adopt --agent <from_agent>` + `sync --force` when the imported server
+            // will actually receive a native proxy on `from_agent`; otherwise adopting + forced sync
+            // would DELETE the legacy entry in `from_agent` without replacing it!
+            let native_handoff_ids: Vec<&str> = imported
                 .iter()
                 .filter(|p| {
+                    let targets_source = p.providers_include.is_empty()
+                        || p.providers_include.contains(&from_agent);
                     p.original_id.is_none()
+                        && targets_source
                         && matches!(p.expose, Some(ExposeMode::Native | ExposeMode::Both) | None)
                 })
                 .map(|p| p.id.as_str())
                 .collect();
-            if !native_same_id.is_empty() {
-                for id in &native_same_id {
+            let non_native_or_scoped_ids: Vec<&str> = imported
+                .iter()
+                .filter(|p| !native_handoff_ids.contains(&p.id.as_str()))
+                .map(|p| p.id.as_str())
+                .collect();
+            if !native_handoff_ids.is_empty() {
+                for id in &native_handoff_ids {
                     println!(
-                        "  - Hand over ownership from {:?}: `mcpgear adopt {id} --agent {}`",
+                        "  - Hand over native ownership from {:?}: `mcpgear adopt {id} --agent {}`",
                         from_agent,
                         from_agent.as_str()
                     );
                 }
                 println!(
                     "  - Preview & sync: `mcpgear sync --dry-run` then `mcpgear sync --force {}`",
-                    native_same_id.join(" --force ")
+                    native_handoff_ids.join(" --force ")
                 );
             } else {
                 println!("  - Preview & sync: `mcpgear sync --dry-run` then `mcpgear sync`");
+            }
+            if !non_native_or_scoped_ids.is_empty() {
+                println!(
+                    "  - NOTE for {:?}: do NOT run `mcpgear adopt ... --agent {}` unless you want `mcpgear sync --force` to remove the legacy native entry from {:?} (for expose=folder or provider-excluded servers, the legacy entry stays untouched until you remove it manually).",
+                    non_native_or_scoped_ids,
+                    from_agent.as_str(),
+                    from_agent
+                );
             }
         }
     }

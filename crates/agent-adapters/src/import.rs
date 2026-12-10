@@ -7,7 +7,10 @@
 
 use mcpgear_core::config::*;
 use mcpgear_core::merge::{atomic_write_preserving_symlink, sha256_bytes};
-use mcpgear_core::policy::{is_safe_server_id, is_safe_tool_name, parse_canonical_origin};
+use mcpgear_core::policy::{
+    is_safe_oauth_url_chars, is_safe_server_id, is_safe_tool_name, parse_canonical_origin,
+    url_matches_resource,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,6 +137,9 @@ pub fn normalize_server_id(raw: &str) -> Option<String> {
 
 fn validate_oauth_url(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if !is_safe_oauth_url_chars(trimmed) {
+        return Err(format!("{label} URL contains disallowed characters"));
+    }
     let parsed = url::Url::parse(trimmed)
         .map_err(|_| format!("invalid {label} URL syntax (value redacted)"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -146,10 +152,28 @@ fn validate_oauth_url(raw: &str, label: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn has_non_empty_identity(id: &ExpectedIdentity) -> bool {
-    id.account_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || id.tenant_id.as_deref().is_some_and(|s| !s.trim().is_empty())
-        || id.email_domain.as_deref().is_some_and(|s| !s.trim().is_empty())
+fn normalize_expected_identity(id: &ExpectedIdentity) -> Result<ExpectedIdentity, String> {
+    let norm = |opt: &Option<String>| -> Option<String> {
+        opt.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let normalized = ExpectedIdentity {
+        account_id: norm(&id.account_id),
+        tenant_id: norm(&id.tenant_id),
+        email_domain: norm(&id.email_domain),
+    };
+    if normalized.account_id.is_none()
+        && normalized.tenant_id.is_none()
+        && normalized.email_domain.is_none()
+    {
+        return Err(
+            "--auth oauth2 requires at least one of --expected-email-domain, --expected-account-id, or --expected-tenant-id"
+                .into(),
+        );
+    }
+    Ok(normalized)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -252,13 +276,24 @@ fn detect_secret_in_arg(arg: &str, prev_was_cred_flag: bool) -> (Option<String>,
         }
     }
 
-    // 2. Embedded URL userinfo (`scheme://user:pass@host`)
+    // 2. Embedded URL userinfo (`scheme://user:pass@host`) or URL query/fragment (`https://x?apiKey=...`)
     if let Some(scheme_pos) = arg.find("://") {
         let after = &arg[scheme_pos + 3..];
         let authority = after.split('/').next().unwrap_or(after);
         if authority.contains('@') {
             return (
                 Some("skipped: URL with embedded userinfo detected in stdio args".into()),
+                false,
+            );
+        }
+        if let Ok(parsed) = url::Url::parse(arg)
+            && (parsed.query().is_some() || parsed.fragment().is_some())
+        {
+            return (
+                Some(
+                    "skipped: URL with query string or fragment in stdio args may carry credentials"
+                        .into(),
+                ),
                 false,
             );
         }
@@ -547,20 +582,17 @@ fn plan_from_json_entry(
                         scopes,
                         expected_identity,
                     } => {
-                        let norm_url = url_str.trim_end_matches('/');
                         let chosen_resource = resource
-                            .as_deref()
-                            .map(|r| r.trim_end_matches('/').to_string())
-                            .unwrap_or_else(|| norm_url.to_string());
-                        if norm_url != chosen_resource
-                            && !norm_url.starts_with(&format!("{chosen_resource}/"))
-                        {
+                            .clone()
+                            .unwrap_or_else(|| url_str.to_string());
+                        if !url_matches_resource(url_str, &chosen_resource) {
                             return Some(skipped_plan(
                                 target_id,
                                 original_id,
                                 stripped_secret_keys,
                                 false,
-                                "HTTP server URL does not match --oauth-resource prefix".into(),
+                                "HTTP server URL does not match --oauth-resource origin/path subtree"
+                                    .into(),
                             ));
                         }
                         binding.issuer = Some(issuer.clone());
@@ -615,11 +647,31 @@ fn plan_from_json_entry(
             .map(ToString::to_string)
             .collect();
         if strs.is_empty() {
+            if explicitly_selected {
+                return Some(skipped_plan(
+                    target_id,
+                    original_id,
+                    stripped_secret_keys,
+                    false,
+                    "entry has an empty stdio command array".into(),
+                ));
+            }
             return None;
         }
         (strs[0].clone(), strs[1..].to_vec())
     } else {
-        let cmd_str = obj.get("command").and_then(Value::as_str)?;
+        let Some(cmd_str) = obj.get("command").and_then(Value::as_str) else {
+            if explicitly_selected {
+                return Some(skipped_plan(
+                    target_id,
+                    original_id,
+                    stripped_secret_keys,
+                    false,
+                    "entry has neither HTTP url nor stdio command".into(),
+                ));
+            }
+            return None;
+        };
         let args_vec = obj
             .get("args")
             .and_then(Value::as_array)
@@ -774,23 +826,24 @@ pub fn plan_import_from_file_with_options(
             scopes,
             expected_identity,
         } => {
+            if options.only.len() != 1 {
+                return Err(
+                    "--auth oauth2 requires selecting exactly one HTTP server via --only <server-id> (prevents pinning one issuer to unrelated servers)"
+                        .into(),
+                );
+            }
             let norm_issuer = validate_oauth_url(issuer, "--oauth-issuer")?;
             let norm_resource = match resource {
                 Some(r) => Some(validate_oauth_url(r, "--oauth-resource")?),
                 None => None,
             };
-            if !has_non_empty_identity(expected_identity) {
-                return Err(
-                    "--auth oauth2 requires at least one of --expected-email-domain, --expected-account-id, or --expected-tenant-id"
-                        .into(),
-                );
-            }
+            let norm_identity = normalize_expected_identity(expected_identity)?;
             let mut next = options.clone();
             next.auth = ImportAuthConfig::Oauth2 {
                 issuer: norm_issuer,
                 resource: norm_resource,
                 scopes: scopes.clone(),
-                expected_identity: expected_identity.clone(),
+                expected_identity: norm_identity,
             };
             next
         }
@@ -928,7 +981,18 @@ pub fn plan_import_from_file_with_options(
         .only
         .iter()
         .filter(|req| !matched_only.contains(*req))
-        .cloned()
+        .map(|req| {
+            if !validated_options.normalize_ids
+                && let Some((orig, _)) = entries
+                    .iter()
+                    .find(|(raw, _)| normalize_server_id(raw).as_deref() == Some(req.as_str()))
+            {
+                return format!(
+                    "{req} (found '{orig}'; re-run with --normalize-ids)"
+                );
+            }
+            req.clone()
+        })
         .collect();
 
     Ok(ImportPlanResult {
@@ -964,7 +1028,20 @@ pub fn apply_import_plans(
         return Ok((imported, skipped, false));
     }
 
-    // Re-read fresh disk state AFTER approval so concurrent edits are never dropped or overwritten!
+    // Serialize the two-file read-modify-write across concurrent `mcpgear import` processes.
+    let lock_path = machine_toml_path.with_extension("toml.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open import lock {}: {e}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .map_err(|e| format!("failed to acquire import lock {}: {e}", lock_path.display()))?;
+
+    // Re-read fresh disk state AFTER approval & lock acquisition so concurrent edits are never dropped!
     let raw_toml = std::fs::read_to_string(machine_toml_path)
         .map_err(|e| format!("failed to read {}: {e}", machine_toml_path.display()))?;
     let mut doc: toml_edit::DocumentMut = raw_toml
@@ -1016,20 +1093,14 @@ pub fn apply_import_plans(
         }
         if let Some(eid) = &binding.expected_identity {
             let mut eid_tbl = toml_edit::Table::new();
-            if let Some(a) = &eid.account_id
-                && !a.trim().is_empty()
-            {
-                eid_tbl["account_id"] = toml_edit::value(a.trim());
+            if let Some(a) = &eid.account_id {
+                eid_tbl["account_id"] = toml_edit::value(a.as_str());
             }
-            if let Some(t) = &eid.tenant_id
-                && !t.trim().is_empty()
-            {
-                eid_tbl["tenant_id"] = toml_edit::value(t.trim());
+            if let Some(t) = &eid.tenant_id {
+                eid_tbl["tenant_id"] = toml_edit::value(t.as_str());
             }
-            if let Some(d) = &eid.email_domain
-                && !d.trim().is_empty()
-            {
-                eid_tbl["email_domain"] = toml_edit::value(d.trim());
+            if let Some(d) = &eid.email_domain {
+                eid_tbl["email_domain"] = toml_edit::value(d.as_str());
             }
             if !eid_tbl.is_empty() {
                 bt["expected_identity"] = toml_edit::Item::Table(eid_tbl);
@@ -1075,17 +1146,23 @@ pub fn apply_import_plans(
     let yaml_out = serde_yaml::to_string(&next_catalog)
         .map_err(|e| format!("failed to serialize mcpgear.yaml: {e}"))?;
     let toml_out = doc.to_string();
-    // Write `mcpgear.yaml` first, then `machine.toml` (if machine.toml fails, restore catalog)
-    let prev_yaml = std::fs::read(catalog_yaml_path).ok();
+    // Snapshot prior mcpgear.yaml strictly before writing; surface rollback errors explicitly!
+    let prev_yaml = std::fs::read(catalog_yaml_path)
+        .map_err(|e| format!("failed to snapshot {} before write: {e}", catalog_yaml_path.display()))?;
     atomic_write_preserving_symlink(catalog_yaml_path, yaml_out.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", catalog_yaml_path.display()))?;
     if let Err(e) = atomic_write_preserving_symlink(machine_toml_path, toml_out.as_bytes()) {
-        if let Some(orig) = prev_yaml {
-            let _ = atomic_write_preserving_symlink(catalog_yaml_path, &orig);
+        if let Err(rb_err) = atomic_write_preserving_symlink(catalog_yaml_path, &prev_yaml) {
+            return Err(format!(
+                "failed to write {}: {e}; AND rollback of {} failed: {rb_err} (manual recovery required)",
+                machine_toml_path.display(),
+                catalog_yaml_path.display()
+            ));
         }
         return Err(format!("failed to write {}: {e}", machine_toml_path.display()));
     }
 
+    drop(lock_file);
     Ok((actually_imported, skipped, true))
 }
 
@@ -1529,5 +1606,18 @@ url = "https://dup2.example.com/mcp"
             resolved["linear"].providers,
             BTreeSet::from([AgentKind::Claude, AgentKind::Codex])
         );
+
+        // 6. Verify dot-segment URL resource traversal is blocked and stdio URL query secrets are skipped
+        assert!(!url_matches_resource(
+            "https://mcp.example.com/mcp/../other",
+            "https://mcp.example.com/mcp"
+        ));
+        assert!(url_matches_resource(
+            "https://mcp.example.com/mcp/v1",
+            "https://mcp.example.com/mcp"
+        ));
+        let (stdio_q_reason, _) =
+            detect_secret_in_arg("https://mcp.example.com/mcp?apiKey=secret123", false);
+        assert!(stdio_q_reason.is_some());
     }
 }

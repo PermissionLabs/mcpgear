@@ -638,6 +638,47 @@ pub fn parse_canonical_origin(raw: &str) -> Result<(String, String, u16), String
     Ok((scheme, host, port))
 }
 
+/// Validates that an OAuth issuer/resource URL contains ONLY strict, shell-safe RFC 3986
+/// URL characters (no control chars, whitespace, `$`, `` ` ``, quotes, backslash, `;`, `|`, `&`, `<`, `>`).
+pub fn is_safe_oauth_url_chars(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 2048
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'[' | b']' | b'@' | b'%' | b'+'
+                )
+        })
+}
+
+/// Compares a request URL against a pinned OAuth `resource` URI using parsed canonical origins
+/// AND resolved path segments (so dot-segment traversal like `/mcp/../other` is NEVER treated
+/// as under `/mcp`).
+pub fn url_matches_resource(url: &str, resource: &str) -> bool {
+    let Ok(url_origin) = parse_canonical_origin(url) else {
+        return false;
+    };
+    let Ok(res_origin) = parse_canonical_origin(resource) else {
+        return false;
+    };
+    if url_origin != res_origin {
+        return false;
+    }
+    let (Ok(u), Ok(r)) = (Url::parse(url), Url::parse(resource)) else {
+        return false;
+    };
+    let u_segs: Vec<&str> = u
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+    let r_segs: Vec<&str> = r
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+    u_segs.starts_with(&r_segs)
+}
+
 const RESERVED_HTTP_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -727,18 +768,14 @@ fn validate_binding(
                     ),
                 };
             }
-            if let Some(pinned_res) = &binding.resource {
-                let norm_url = url.trim_end_matches('/');
-                let norm_res = pinned_res.trim_end_matches('/');
-                if norm_url != norm_res
-                    && !norm_url.starts_with(&format!("{norm_res}/"))
-                {
-                    return ServerPolicyStatus::BindingInvalid {
-                        reason: format!(
-                            "HTTP URL '{url}' does not match pinned binding.resource '{pinned_res}'"
-                        ),
-                    };
-                }
+            if let Some(pinned_res) = &binding.resource
+                && !url_matches_resource(url, pinned_res)
+            {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: format!(
+                        "HTTP URL '{url}' does not match pinned binding.resource '{pinned_res}'"
+                    ),
+                };
             }
             if let AuthSpec::Oauth2 { .. } = &spec.auth {
                 let has_identity = binding.expected_identity.as_ref().is_some_and(|id| {

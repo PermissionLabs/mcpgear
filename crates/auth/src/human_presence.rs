@@ -51,14 +51,18 @@ pub struct HumanPresenceGate {
 }
 
 impl HumanPresenceGate {
-    pub fn from_machine(machine: &MachineConfig) -> Self {
-        let headless_deny = machine.headless
-            || matches!(machine.trust_tier, TrustTier::DevHeadless | TrustTier::Ci);
+    pub fn new(headless_deny: bool) -> Self {
         Self {
             headless_deny,
             #[cfg(test)]
             test_override: None,
         }
+    }
+
+    pub fn from_machine(machine: &MachineConfig) -> Self {
+        let headless_deny = machine.headless
+            || matches!(machine.trust_tier, TrustTier::DevHeadless | TrustTier::Ci);
+        Self::new(headless_deny)
     }
 
     pub fn is_headless_denied(&self) -> bool {

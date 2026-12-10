@@ -123,7 +123,7 @@ cargo install mcpgear --locked
 mcpgear init --machine macbook --trust-tier personal
 ```
 
-Optional: safely migrate existing MCP servers from Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, or Windsurf (**strips env/header values and skips credential-bearing CLI args/URLs**):
+Optional: safely migrate existing MCP servers from Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, or Windsurf (**strips env/header values and skips recognized credential-bearing CLI args/URL queries; always review URL paths & args before committing `mcpgear.yaml`**):
 
 ```bash
 # Preview everything eligible from Claude / Codex / Antigravity (zero writes)
@@ -133,15 +133,16 @@ mcpgear import --from claude --dry-run
 mcpgear import --from antigravity --only playwright --credential-class public --dry-run
 mcpgear import --from antigravity --only playwright --credential-class public
 
-# Remote HTTP OAuth 2.1 server onboarding (read-only metadata discovery + pinned issuer/identity import)
+# Remote HTTP OAuth 2.1 server onboarding (read-only metadata discovery + single-server pinned issuer/identity import)
 mcpgear auth discover https://mcp.linear.app/mcp
 mcpgear import --from claude --only linear --auth oauth2 \
-  --oauth-issuer "https://mcp.linear.app" --expected-email-domain your-domain.com
+  --oauth-issuer 'https://mcp.linear.app' --expected-email-domain your-domain.com
+mcpgear auth login linear
 
-# Then hand over ownership of imported servers from the source editor and restart daemon:
+# Then hand over native ownership from the source editor (ONLY when the server targets that editor as native/both):
 mcpgear validate && mcpgear daemon stop
-mcpgear adopt <server-id> --agent claude
-mcpgear sync --force <server-id>
+mcpgear adopt playwright --agent antigravity
+mcpgear sync --dry-run && mcpgear sync --force playwright
 ```
 
 ### 2. Define broker aliases & mandatory bindings in `~/.local/state/mcpgear/machine.toml`

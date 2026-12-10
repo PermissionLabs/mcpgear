@@ -344,11 +344,24 @@ servers:
 
 #[test]
 fn import_only_normalize_and_oauth_dry_run_flags_work_on_compiled_binary() {
+    if Path::new("/etc/mcpgear/machine.toml").exists() {
+        return;
+    }
+
     let sandbox = tempfile::tempdir().unwrap();
     let home = sandbox.path();
     let run_dir = home.join("run");
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(home.join(".codex")).unwrap();
+
+    // 0. Pre-init `mcpgear auth discover` rejects unsafe URLs without creating any local state
+    let pre_init_bad = mcpgear_cmd(home, &run_dir)
+        .args(["auth", "discover", "https://example.com/$(id)"])
+        .output()
+        .unwrap();
+    assert!(!pre_init_bad.status.success());
+    assert!(!home.join(".config/mcpgear").exists());
+    assert!(!home.join(".local/state/mcpgear").exists());
 
     // Seed a Codex config with camelCase + snake_case + normal HTTP server
     std::fs::write(
@@ -371,6 +384,9 @@ url = "https://other.example.com/mcp"
         .output()
         .unwrap();
     assert!(init.status.success());
+
+    let mt_before = std::fs::read(home.join(".local/state/mcpgear/machine.toml")).unwrap();
+    let cy_before = std::fs::read(home.join(".config/mcpgear/mcpgear.yaml")).unwrap();
 
     // 1. `--only` selects ONLY the requested server + `--normalize-ids` + `--expose folder` + `--provider codex`
     let imp_norm = mcpgear_cmd(home, &run_dir)
@@ -402,6 +418,7 @@ url = "https://other.example.com/mcp"
     assert_eq!(imp_val["imported"][0]["id"], "openai-developer-docs");
     assert_eq!(imp_val["imported"][0]["original_id"], "openaiDeveloperDocs");
     assert_eq!(imp_val["imported"][0]["expose"], "folder");
+    assert_eq!(imp_val["imported"][0]["providers_include"], serde_json::json!(["codex"]));
 
     // 2. `--only` with nonexistent server fails closed (non-zero exit)
     let imp_missing = mcpgear_cmd(home, &run_dir)
@@ -410,7 +427,25 @@ url = "https://other.example.com/mcp"
         .unwrap();
     assert!(!imp_missing.status.success());
 
-    // 3. `--auth oauth2` dry-run produces OAuth2 binding + auth spec
+    // 3. `--auth oauth2` without `--only` fails closed (prevents pinning one issuer to all servers)
+    let bulk_oauth = mcpgear_cmd(home, &run_dir)
+        .args([
+            "import",
+            "--from",
+            "codex",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.linear.app",
+            "--expected-email-domain",
+            "permissionlabs.dev",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bulk_oauth.status.success());
+
+    // 4. `--auth oauth2` with `--only` dry-run produces OAuth2 binding + auth spec
     let imp_oauth = mcpgear_cmd(home, &run_dir)
         .args([
             "import",
@@ -443,7 +478,7 @@ url = "https://other.example.com/mcp"
         "https://mcp.linear.app"
     );
 
-    // 4. `--oauth-issuer` without `--auth oauth2` fails closed
+    // 5. `--oauth-issuer` without `--auth oauth2` fails closed
     let bad_flags = mcpgear_cmd(home, &run_dir)
         .args([
             "import",
@@ -458,4 +493,14 @@ url = "https://other.example.com/mcp"
         .output()
         .unwrap();
     assert!(!bad_flags.status.success());
+
+    // Dry runs MUST leave machine.toml and mcpgear.yaml byte-identical
+    assert_eq!(
+        mt_before,
+        std::fs::read(home.join(".local/state/mcpgear/machine.toml")).unwrap()
+    );
+    assert_eq!(
+        cy_before,
+        std::fs::read(home.join(".config/mcpgear/mcpgear.yaml")).unwrap()
+    );
 }

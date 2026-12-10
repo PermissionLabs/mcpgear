@@ -21,7 +21,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use mcpgear_core::config::{ExpectedIdentity, ServerBinding};
-use mcpgear_core::policy::parse_canonical_origin;
+use mcpgear_core::policy::{is_safe_oauth_url_chars, parse_canonical_origin, url_matches_resource};
+use mcpgear_core::shaping::strip_ansi_osc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -182,6 +183,7 @@ pub fn auth_server_metadata_urls(issuer: &str) -> Result<Vec<String>, OAuthError
             "{origin}/.well-known/oauth-authorization-server{path}"
         ));
         urls.push(format!("{origin}/.well-known/openid-configuration{path}"));
+        urls.push(format!("{origin}{path}/.well-known/openid-configuration"));
     }
     urls.push(format!("{origin}/.well-known/oauth-authorization-server"));
     urls.push(format!("{origin}/.well-known/openid-configuration"));
@@ -750,12 +752,12 @@ async fn read_bounded_text(mut resp: reqwest::Response) -> Result<String, OAuthE
         .await
         .map_err(|e| OAuthError::DiscoveryFailed(e.to_string()))?
     {
-        let remaining = MAX_OAUTH_BODY_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
+        if buf.len().saturating_add(chunk.len()) > MAX_OAUTH_BODY_BYTES {
+            return Err(OAuthError::DiscoveryFailed(format!(
+                "OAuth metadata response exceeded {MAX_OAUTH_BODY_BYTES} byte limit"
+            )));
         }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
+        buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -856,33 +858,168 @@ pub struct OAuthDiscoveryReport {
     pub token_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registration_endpoint: Option<String>,
-    pub pkce_s256_supported: bool,
+    /// `Some(true)` ONLY when the AS explicitly advertises `"S256"` in `code_challenge_methods_supported`;
+    /// `Some(false)` when non-empty without `"S256"`; `None` when omitted/empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkce_s256_supported: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cimd_supported: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-/// Read-only RFC 9728 + RFC 8414 probe for an MCP HTTP server URL.
-/// Rejects userinfo/query/fragment and non-HTTPS (non-loopback) origins; follows NO redirects.
-pub async fn probe_oauth_discovery(
-    http: &reqwest::Client,
-    resource_url: &str,
-) -> Result<OAuthDiscoveryReport, OAuthError> {
-    let parsed = Url::parse(resource_url)
-        .map_err(|_| OAuthError::DiscoveryFailed("invalid resource URL syntax".into()))?;
+const MAX_DISCOVERY_CANDIDATES: usize = 3;
+const DISCOVERY_OVERALL_TIMEOUT_SECS: u64 = 20;
+const DISCOVERY_PER_REQ_TIMEOUT_SECS: u64 = 8;
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "[::1]" || h == "::1"
+}
+
+fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || o[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(std::net::IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Strips ANSI/OSC escapes and ASCII/Unicode control characters from remote metadata strings.
+pub fn sanitize_remote_display(raw: &str) -> String {
+    let no_ansi = strip_ansi_osc(raw);
+    no_ansi
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect()
+}
+
+fn validate_strict_discovery_url(raw: &str, label: &str) -> Result<(String, String, u16), String> {
+    if !is_safe_oauth_url_chars(raw) {
+        return Err(format!("{label} contains disallowed characters"));
+    }
+    let parsed = Url::parse(raw).map_err(|_| format!("invalid {label} URL syntax"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(OAuthError::DiscoveryFailed(
-            "resource URL must not contain userinfo".into(),
-        ));
+        return Err(format!("{label} URL must not contain userinfo"));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(OAuthError::DiscoveryFailed(
-            "resource URL must not contain query string or fragment".into(),
-        ));
+        return Err(format!("{label} URL must not contain query string or fragment"));
     }
+    parse_canonical_origin(raw)
+}
+
+async fn build_pinned_discovery_client(
+    url: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    let (_scheme, host, port) = validate_strict_discovery_url(url, "discovery target")?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if is_loopback_host(&host) {
+        if !allow_loopback {
+            return Err("refused loopback discovery target from non-loopback resource".into());
+        }
+        return reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(DISCOVERY_PER_REQ_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string());
+    }
+    // Check IP literals directly before DNS lookup
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>()
+        && is_private_or_local_ip(ip)
+    {
+        return Err("refused private/local IP discovery target".into());
+    }
+    let resolved: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host_unbracketed, port))
+            .await
+            .map_err(|e| format!("DNS resolution failed for discovery host: {e}"))?
+            .collect();
+    if resolved.is_empty() {
+        return Err("DNS resolution returned no addresses".into());
+    }
+    for addr in &resolved {
+        if is_private_or_local_ip(addr.ip()) {
+            return Err("refused discovery host resolving to private/local/loopback IP".into());
+        }
+    }
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(DISCOVERY_PER_REQ_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host_unbracketed, &resolved)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn extract_www_authenticate_resource_metadata(header_val: &str) -> Option<String> {
+    // Parse `resource_metadata="..."` parameter from WWW-Authenticate header (case-insensitive key)
+    let lower = header_val.to_ascii_lowercase();
+    let idx = lower.find("resource_metadata=")?;
+    let rest = &header_val[idx + "resource_metadata=".len()..];
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        Some(after_quote[..end].to_string())
+    } else {
+        let token = rest
+            .split([',', ' ', '\t'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        }
+    }
+}
+
+/// Read-only RFC 9728 + RFC 8414 probe for an MCP HTTP server URL.
+/// Rejects userinfo/query/fragment, shell-unsafe characters, private/local SSRF targets,
+/// and mismatched metadata identifiers; follows NO redirects and enforces an overall deadline.
+pub async fn probe_oauth_discovery(
+    _http: &reqwest::Client,
+    resource_url: &str,
+) -> Result<OAuthDiscoveryReport, OAuthError> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(DISCOVERY_OVERALL_TIMEOUT_SECS),
+        probe_oauth_discovery_inner(resource_url),
+    )
+    .await
+    .map_err(|_| {
+        OAuthError::DiscoveryFailed(format!(
+            "OAuth discovery timed out after {DISCOVERY_OVERALL_TIMEOUT_SECS}s"
+        ))
+    })?
+}
+
+async fn probe_oauth_discovery_inner(
+    resource_url: &str,
+) -> Result<OAuthDiscoveryReport, OAuthError> {
     let (scheme, host, port) =
-        parse_canonical_origin(resource_url).map_err(OAuthError::DiscoveryFailed)?;
+        validate_strict_discovery_url(resource_url, "resource").map_err(OAuthError::DiscoveryFailed)?;
+    let allow_loopback = is_loopback_host(&host);
     let default_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
     let origin = if default_port {
         format!("{scheme}://{host}")
@@ -890,19 +1027,72 @@ pub async fn probe_oauth_discovery(
         format!("{scheme}://{host}:{port}")
     };
 
+    let resource_client = build_pinned_discovery_client(resource_url, allow_loopback)
+        .await
+        .map_err(OAuthError::DiscoveryFailed)?;
+
     let mut warnings = Vec::new();
     let mut prm: Option<ProtectedResourceMetadata> = None;
-    for url in protected_resource_metadata_urls(resource_url)? {
-        if let Ok(resp) = http.get(&url).send().await
+
+    // 1. Try RFC 9728 well-known URLs (path-bearing expects exact resource_url; root accepts resource_url or origin)
+    let prm_urls = protected_resource_metadata_urls(resource_url)?;
+    let mut candidate_prm_urls: Vec<(String, bool)> = prm_urls
+        .into_iter()
+        .map(|u| {
+            let is_root = u.ends_with("/.well-known/oauth-protected-resource");
+            (u, is_root)
+        })
+        .collect();
+
+    // 2. Also probe unauthenticated GET on resource_url for RFC 9728 WWW-Authenticate resource_metadata="..."
+    if let Ok(resp) = resource_client.get(resource_url).send().await
+        && resp.status() == reqwest::StatusCode::UNAUTHORIZED
+    {
+        for hval in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
+            if let Ok(hstr) = hval.to_str()
+                && let Some(rm_url) = extract_www_authenticate_resource_metadata(hstr)
+            {
+                if validate_strict_discovery_url(&rm_url, "WWW-Authenticate resource_metadata").is_ok()
+                {
+                    // Prepend server-advertised PRM URL first per MCP Authorization spec
+                    candidate_prm_urls.insert(0, (rm_url, false));
+                } else {
+                    warnings.push(
+                        "ignored invalid WWW-Authenticate resource_metadata URL".into(),
+                    );
+                }
+            }
+        }
+    }
+
+    for (url, is_root_fallback) in candidate_prm_urls {
+        let Ok(client) = build_pinned_discovery_client(&url, allow_loopback).await else {
+            warnings.push(format!(
+                "skipped PRM URL '{}' blocked by destination policy",
+                sanitize_remote_display(&url)
+            ));
+            continue;
+        };
+        if let Ok(resp) = client.get(&url).send().await
             && resp.status().is_success()
             && let Ok(body) = read_bounded_text(resp).await
             && let Ok(meta) = serde_json::from_str::<ProtectedResourceMetadata>(&body)
         {
-            if meta.resource.trim_end_matches('/') != resource_url.trim_end_matches('/') {
+            if validate_strict_discovery_url(&meta.resource, "PRM resource").is_err() {
+                warnings.push("discarded PRM with invalid or unsafe resource identifier".into());
+                continue;
+            }
+            let exact_match = meta.resource == resource_url;
+            let root_origin_match = is_root_fallback
+                && (meta.resource == origin || meta.resource == format!("{origin}/"))
+                && url_matches_resource(resource_url, &meta.resource);
+            if !exact_match && !root_origin_match {
                 warnings.push(format!(
-                    "RFC 9728 resource '{}' differs from requested URL '{}' — pass --oauth-resource if intentional",
-                    meta.resource, resource_url
+                    "discarded PRM whose resource '{}' did not match requested URL '{}'",
+                    sanitize_remote_display(&meta.resource),
+                    sanitize_remote_display(resource_url)
                 ));
+                continue;
             }
             prm = Some(meta);
             break;
@@ -910,19 +1100,35 @@ pub async fn probe_oauth_discovery(
     }
 
     let mut auth_servers: Vec<String> = Vec::new();
+    let mut seen_as = std::collections::BTreeSet::new();
     let mut scopes_supported = Vec::new();
     let mut prm_resource = None;
     if let Some(ref p) = prm {
         prm_resource = Some(p.resource.clone());
-        scopes_supported = p.scopes_supported.clone();
+        scopes_supported = p
+            .scopes_supported
+            .iter()
+            .take(64)
+            .map(|s| sanitize_remote_display(s))
+            .collect();
         for s in &p.authorization_servers {
-            if parse_canonical_origin(s).is_ok() {
-                auth_servers.push(s.clone());
-            } else {
-                warnings.push(format!(
-                    "ignored authorization_server '{s}' violating HTTPS/loopback policy"
-                ));
+            if !seen_as.insert(s.clone()) {
+                continue;
             }
+            if validate_strict_discovery_url(s, "authorization_server").is_err() {
+                warnings.push(format!(
+                    "ignored authorization_server '{}' failing strict URL/origin validation",
+                    sanitize_remote_display(s)
+                ));
+                continue;
+            }
+            if auth_servers.len() >= MAX_DISCOVERY_CANDIDATES {
+                warnings.push(format!(
+                    "truncated authorization_servers probe list to {MAX_DISCOVERY_CANDIDATES} candidates"
+                ));
+                break;
+            }
+            auth_servers.push(s.clone());
         }
     }
 
@@ -933,29 +1139,46 @@ pub async fn probe_oauth_discovery(
     };
 
     let mut primary_meta: Option<AuthServerMetadata> = None;
-    'outer: for candidate in &candidate_issuers {
+    'outer: for candidate in candidate_issuers.iter().take(MAX_DISCOVERY_CANDIDATES) {
+        let Ok(client) = build_pinned_discovery_client(candidate, allow_loopback).await else {
+            warnings.push(format!(
+                "skipped authorization_server '{}' blocked by private/loopback destination policy",
+                sanitize_remote_display(candidate)
+            ));
+            continue;
+        };
         let Ok(urls) = auth_server_metadata_urls(candidate) else {
             continue;
         };
         for url in urls {
-            if let Ok(resp) = http.get(&url).send().await
+            if let Ok(resp) = client.get(&url).send().await
                 && resp.status().is_success()
                 && let Ok(body) = read_bounded_text(resp).await
                 && let Ok(as_meta) = serde_json::from_str::<AuthServerMetadata>(&body)
             {
-                if as_meta.issuer.trim_end_matches('/') != candidate.trim_end_matches('/') {
+                if validate_strict_discovery_url(&as_meta.issuer, "AS issuer").is_err() {
+                    warnings.push("discarded AS metadata with invalid/unsafe issuer URL".into());
+                    continue;
+                }
+                if as_meta.issuer != *candidate {
                     warnings.push(format!(
-                        "AS metadata issuer '{}' did not match candidate '{candidate}'",
-                        as_meta.issuer
+                        "discarded AS metadata whose issuer '{}' did not exactly match candidate '{}'",
+                        sanitize_remote_display(&as_meta.issuer),
+                        sanitize_remote_display(candidate)
                     ));
                     continue;
                 }
-                if parse_canonical_origin(&as_meta.authorization_endpoint).is_err()
-                    || parse_canonical_origin(&as_meta.token_endpoint).is_err()
+                if validate_strict_discovery_url(
+                    &as_meta.authorization_endpoint,
+                    "authorization_endpoint",
+                )
+                .is_err()
+                    || validate_strict_discovery_url(&as_meta.token_endpoint, "token_endpoint")
+                        .is_err()
                 {
                     warnings.push(format!(
-                        "AS metadata for '{}' advertised non-HTTPS/invalid endpoints",
-                        as_meta.issuer
+                        "discarded AS metadata for '{}' with invalid/unsafe endpoints",
+                        sanitize_remote_display(&as_meta.issuer)
                     ));
                     continue;
                 }
@@ -967,18 +1190,28 @@ pub async fn probe_oauth_discovery(
 
     if prm.is_none() && primary_meta.is_none() {
         return Err(OAuthError::DiscoveryFailed(
-            "no RFC 9728 Protected Resource Metadata or RFC 8414 Authorization Server Metadata found"
+            "no valid RFC 9728 Protected Resource Metadata or RFC 8414 Authorization Server Metadata found"
                 .into(),
         ));
     }
 
-    let pkce_s256_supported = primary_meta.as_ref().is_some_and(|m| {
-        m.code_challenge_methods_supported.is_empty()
-            || m.code_challenge_methods_supported.iter().any(|s| s == "S256")
+    let pkce_s256_supported = primary_meta.as_ref().and_then(|m| {
+        if m.code_challenge_methods_supported.is_empty() {
+            None
+        } else {
+            Some(m.code_challenge_methods_supported.iter().any(|s| s == "S256"))
+        }
     });
-    if primary_meta.is_some() && !pkce_s256_supported {
+    if primary_meta.is_some() && pkce_s256_supported == Some(false) {
         warnings.push("authorization server does not advertise PKCE S256 support".into());
     }
+
+    let registration_endpoint = primary_meta.as_ref().and_then(|m| {
+        m.registration_endpoint
+            .as_deref()
+            .filter(|ep| validate_strict_discovery_url(ep, "registration_endpoint").is_ok())
+            .map(ToString::to_string)
+    });
 
     Ok(OAuthDiscoveryReport {
         resource_url: resource_url.to_string(),
@@ -991,9 +1224,7 @@ pub async fn probe_oauth_discovery(
             .as_ref()
             .map(|m| m.authorization_endpoint.clone()),
         token_endpoint: primary_meta.as_ref().map(|m| m.token_endpoint.clone()),
-        registration_endpoint: primary_meta
-            .as_ref()
-            .and_then(|m| m.registration_endpoint.clone()),
+        registration_endpoint,
         pkce_s256_supported,
         cimd_supported: primary_meta
             .as_ref()
@@ -1733,7 +1964,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let http = build_oauth_http_client().unwrap();
-        // Reject userinfo, query, fragment, and non-loopback HTTP
+        // Reject userinfo, query, fragment, shell metachars, private IPs, and non-loopback HTTP
         assert!(
             probe_oauth_discovery(&http, "https://u:p@example.com/mcp")
                 .await
@@ -1746,6 +1977,21 @@ mod tests {
         );
         assert!(
             probe_oauth_discovery(&http, "http://evil.example.com/mcp")
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_oauth_discovery(&http, "https://example.com/$(id)")
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_oauth_discovery(&http, "https://169.254.169.254/latest/meta-data")
+                .await
+                .is_err()
+        );
+        assert!(
+            probe_oauth_discovery(&http, "https://10.0.0.1/mcp")
                 .await
                 .is_err()
         );
@@ -1799,7 +2045,7 @@ mod tests {
         assert!(report.prm_found);
         assert_eq!(report.primary_issuer.as_deref(), Some(origin.as_str()));
         assert_eq!(report.scopes_supported, vec!["read", "write"]);
-        assert!(report.pkce_s256_supported);
+        assert_eq!(report.pkce_s256_supported, Some(true));
         assert_eq!(report.cimd_supported, Some(true));
         assert!(report.warnings.is_empty());
 
