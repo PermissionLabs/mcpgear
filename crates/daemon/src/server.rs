@@ -10,8 +10,8 @@ use crate::pool::{ModeBStdioPool, PoolKey};
 use base64::Engine;
 use chrono::Utc;
 use mcpgear_auth::{
-    HumanPresenceGate, OAuthFamilyManager, PresenceOutcome, PresencePrompt, compute_family_id,
-    compute_identity_digest, resolve_secret_ref_unregistered,
+    HumanPresenceGate, OAuthError, OAuthFamilyManager, PresenceOutcome, PresencePrompt,
+    compute_family_id, compute_identity_digest, resolve_secret_ref_unregistered,
 };
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
 use mcpgear_core::config::*;
@@ -108,6 +108,37 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+#[derive(Debug)]
+enum SecretResolveError {
+    AuthRequired(String),
+    StoreLocked(String),
+}
+
+impl SecretResolveError {
+    fn from_oauth(err: OAuthError) -> Self {
+        match err {
+            OAuthError::AuthRequired(_)
+            | OAuthError::RefreshFailed(_)
+            | OAuthError::IdentityMismatch(_)
+            | OAuthError::IssuerMismatch { .. } => Self::AuthRequired(err.to_string()),
+            other => Self::StoreLocked(other.to_string()),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::AuthRequired(msg) | Self::StoreLocked(msg) => msg,
+        }
+    }
+
+    #[cfg(feature = "tailnet-gateway")]
+    fn into_message(self) -> String {
+        match self {
+            Self::AuthRequired(msg) | Self::StoreLocked(msg) => msg,
+        }
+    }
+}
+
 impl DaemonState {
     /// Resolves effective servers using the pinned startup trust root + live narrow-only
     /// `local.override.yaml` (fails closed if malformed!) + workspace overlay.
@@ -133,7 +164,7 @@ impl DaemonState {
     async fn resolve_server_secrets(
         &self,
         srv: &ResolvedServer,
-    ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), String> {
+    ) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>), SecretResolveError> {
         let scrubber_snapshot = self.scrubber.read().await.clone();
         let mut env_out = BTreeMap::new();
         let mut headers_out = BTreeMap::new();
@@ -148,7 +179,7 @@ impl DaemonState {
                     &scrubber_snapshot,
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| SecretResolveError::StoreLocked(e.to_string()))?;
                 headers_out.insert(
                     "Authorization".to_string(),
                     format!("Bearer {}", secret.expose()),
@@ -157,33 +188,53 @@ impl DaemonState {
             }
             AuthSpec::Oauth2 { client_id, cimd_url, .. } => {
                 let binding = self.machine.bindings.get(&srv.id).ok_or_else(|| {
-                    format!("missing OAuth2 binding for '{}'", srv.id)
+                    SecretResolveError::StoreLocked(format!("missing OAuth2 binding for '{}'", srv.id))
                 })?;
-                let issuer = binding
-                    .issuer
-                    .as_deref()
-                    .ok_or_else(|| format!("missing OAuth2 issuer binding for '{}'", srv.id))?;
+                let issuer = binding.issuer.as_deref().ok_or_else(|| {
+                    SecretResolveError::StoreLocked(format!(
+                        "missing OAuth2 issuer binding for '{}'",
+                        srv.id
+                    ))
+                })?;
                 let canonical_origin = binding.canonical_origin.as_deref().ok_or_else(|| {
-                    format!("missing OAuth2 canonical_origin binding for '{}'", srv.id)
+                    SecretResolveError::StoreLocked(format!(
+                        "missing OAuth2 canonical_origin binding for '{}'",
+                        srv.id
+                    ))
                 })?;
                 let expected_identity = binding.expected_identity.as_ref().ok_or_else(|| {
-                    format!("missing OAuth2 expected_identity binding for '{}'", srv.id)
+                    SecretResolveError::StoreLocked(format!(
+                        "missing OAuth2 expected_identity binding for '{}'",
+                        srv.id
+                    ))
                 })?;
-                let identity_digest =
-                    compute_identity_digest(expected_identity).map_err(|e| e.to_string())?;
+                let identity_digest = compute_identity_digest(expected_identity)
+                    .map_err(|e| SecretResolveError::StoreLocked(e.to_string()))?;
                 let url_fallback = match &srv.transport {
                     TransportSpec::Http { url, .. } => url.as_str(),
                     TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => canonical_origin,
                 };
                 let resource = binding.resource.as_deref().unwrap_or(url_fallback);
-                // Look up by explicit client_id/cimd_url OR exact unique (issuer, resource, identity_digest) match!
-                let family_id = if let Some(cid) = client_id.as_deref().or(cimd_url.as_deref()) {
+                // Look up by explicit client_id, CIMD record (falling back to unique binding match
+                // if DCR fallback occurred during login), or exact (issuer, resource, identity_digest) match.
+                let family_id = if let Some(cid) = client_id.as_deref().filter(|s| !s.is_empty()) {
                     compute_family_id(issuer, resource, cid, Some(expected_identity))
+                } else if let Some(cimd) = cimd_url.as_deref().filter(|s| !s.is_empty()) {
+                    let cimd_fid = compute_family_id(issuer, resource, cimd, Some(expected_identity));
+                    match self.oauth.get_record(&cimd_fid).await {
+                        Ok(Some(_)) => cimd_fid,
+                        Ok(None) => self
+                            .oauth
+                            .find_unique_family_for_binding(issuer, resource, &identity_digest)
+                            .await
+                            .map_err(SecretResolveError::from_oauth)?,
+                        Err(e) => return Err(SecretResolveError::from_oauth(e)),
+                    }
                 } else {
                     self.oauth
                         .find_unique_family_for_binding(issuer, resource, &identity_digest)
                         .await
-                        .map_err(|e| e.to_string())?
+                        .map_err(SecretResolveError::from_oauth)?
                 };
                 let (access_token, all_secrets) = self
                     .oauth
@@ -195,7 +246,7 @@ impl DaemonState {
                         &identity_digest,
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(SecretResolveError::from_oauth)?;
                 headers_out.insert(
                     "Authorization".to_string(),
                     format!("Bearer {}", access_token.expose()),
@@ -215,7 +266,7 @@ impl DaemonState {
                         &scrubber_snapshot,
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| SecretResolveError::StoreLocked(e.to_string()))?;
                     env_out.insert(k.clone(), secret.expose().to_string());
                     resolved_secrets.push(secret);
                 }
@@ -229,7 +280,7 @@ impl DaemonState {
                         &scrubber_snapshot,
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| SecretResolveError::StoreLocked(e.to_string()))?;
                     headers_out.insert(k.clone(), secret.expose().to_string());
                     resolved_secrets.push(secret);
                 }
@@ -517,7 +568,7 @@ impl DaemonState {
         let (env_secrets, header_secrets) = self
             .resolve_server_secrets(srv)
             .await
-            .map_err(|e| (502, e))?;
+            .map_err(|e| (502, e.into_message()))?;
         self.ensure_no_short_secrets_for_gateway(server_id).await?;
 
         let live_snap = match &srv.transport {
@@ -680,7 +731,7 @@ impl DaemonState {
             Err(e) => {
                 let scrubber = self.scrubber.read().await;
                 audit_err(&scrubber, "secret_resolution_failed", 4);
-                return Err((502, e));
+                return Err((502, e.into_message()));
             }
         };
         if let Err(err_pair) = self.ensure_no_short_secrets_for_gateway(req.server_id).await {
@@ -1891,15 +1942,31 @@ async fn handle_mode_b_call(
     // Resolve bound secrets before opening the live upstream session
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
-        Err(err_msg) => {
-            let safe_err = state.scrub_and_cap_error(&err_msg).await;
-            state.breakers.lock().await.mark_degraded(
-                server_id,
-                "store_unavailable",
-                format!(
-                    "Ask the user to check the credential store/broker via `mcpgear doctor` for '{server_id}'."
+        Err(err) => {
+            let safe_err = state.scrub_and_cap_error(err.as_str()).await;
+            let (breaker_state, action, audit_outcome, hint) = match &err {
+                SecretResolveError::AuthRequired(_) => (
+                    "auth_required",
+                    format!(
+                        "Ask the user to authenticate '{server_id}' by running `mcpgear auth login {server_id}`."
+                    ),
+                    "auth_required",
+                    format!("Ask the user to run `mcpgear auth login {server_id}`."),
                 ),
-            );
+                SecretResolveError::StoreLocked(_) => (
+                    "store_locked",
+                    format!(
+                        "Ask the user to unlock the credential store or check broker for '{server_id}'."
+                    ),
+                    "secret_resolution_failed",
+                    "Run `mcpgear doctor` to verify secret broker / keychain state.".to_string(),
+                ),
+            };
+            state
+                .breakers
+                .lock()
+                .await
+                .mark_degraded(server_id, breaker_state, action);
             let scrubber = state.scrubber.read().await;
             append_audit_event(
                 &state.cfg.paths.audit_log_path(),
@@ -1909,14 +1976,14 @@ async fn handle_mode_b_call(
                 "mode_b",
                 server_id,
                 tool_name,
-                "secret_resolution_failed",
+                audit_outcome,
                 4,
                 started.elapsed().as_millis(),
             );
             return DaemonResponse::Error {
                 exit_code: 4,
                 message: safe_err,
-                hint: Some("Run `mcpgear doctor` to verify secret broker / keychain state.".into()),
+                hint: Some(hint),
             };
         }
     };
@@ -2717,11 +2784,19 @@ async fn handle_list_resources(
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
         Err(err) => {
-            let safe = state.scrub_and_cap_error(&err).await;
+            let hint = match &err {
+                SecretResolveError::AuthRequired(_) => Some(format!(
+                    "Ask the user to run `mcpgear auth login {server_id}`."
+                )),
+                SecretResolveError::StoreLocked(_) => Some(
+                    "Run `mcpgear doctor` to verify secret broker / keychain state.".into(),
+                ),
+            };
+            let safe = state.scrub_and_cap_error(err.as_str()).await;
             return DaemonResponse::Error {
                 exit_code: 4,
                 message: safe,
-                hint: None,
+                hint,
             };
         }
     };
@@ -2857,11 +2932,19 @@ async fn handle_read_resource(
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
         Err(err) => {
-            let safe = state.scrub_and_cap_error(&err).await;
+            let hint = match &err {
+                SecretResolveError::AuthRequired(_) => Some(format!(
+                    "Ask the user to run `mcpgear auth login {server_id}`."
+                )),
+                SecretResolveError::StoreLocked(_) => Some(
+                    "Run `mcpgear doctor` to verify secret broker / keychain state.".into(),
+                ),
+            };
+            let safe = state.scrub_and_cap_error(err.as_str()).await;
             return DaemonResponse::Error {
                 exit_code: 4,
                 message: safe,
-                hint: None,
+                hint,
             };
         }
     };
@@ -3033,11 +3116,19 @@ async fn handle_snapshot_catalog(
     let (env_secrets, header_secrets) = match state.resolve_server_secrets(srv).await {
         Ok(pair) => pair,
         Err(err) => {
-            let safe = state.scrub_and_cap_error(&err).await;
+            let hint = match &err {
+                SecretResolveError::AuthRequired(_) => Some(format!(
+                    "Ask the user to run `mcpgear auth login {server_id}`."
+                )),
+                SecretResolveError::StoreLocked(_) => Some(
+                    "Run `mcpgear doctor` to verify secret broker / keychain state.".into(),
+                ),
+            };
+            let safe = state.scrub_and_cap_error(err.as_str()).await;
             return DaemonResponse::Error {
                 exit_code: 4,
                 message: safe,
-                hint: None,
+                hint,
             };
         }
     };
@@ -3159,17 +3250,25 @@ async fn connect_native_upstream(
                             }
                             Err(e) => {
                                 let safe = state.scrub_and_cap_error(&e.to_string()).await;
-                                let dstate = if matches!(e, TransportError::AuthRejected { .. }) {
+                                let is_auth = matches!(e, TransportError::AuthRejected { .. });
+                                let dstate = if is_auth {
                                     "auth_required"
                                 } else {
                                     "upstream_unreachable"
                                 };
+                                let action = if is_auth && matches!(s.auth, AuthSpec::Oauth2 { .. }) {
+                                    format!(
+                                        "Ask the user to re-authenticate '{server_id}' by running `mcpgear auth login {server_id}` ({safe})."
+                                    )
+                                } else {
+                                    format!(
+                                        "Ask the user to verify '{server_id}' credentials/connectivity via `mcpgear doctor` ({safe})."
+                                    )
+                                };
                                 state.breakers.lock().await.mark_degraded(
                                     server_id,
                                     dstate,
-                                    format!(
-                                        "Ask the user to verify '{server_id}' credentials/connectivity via `mcpgear doctor` ({safe})."
-                                    ),
+                                    action,
                                 );
                                 NativeUpstream::Degraded
                             }
@@ -3203,7 +3302,18 @@ async fn connect_native_upstream(
                         }
                     }
                 },
-                Err(e) => {
+                Err(SecretResolveError::AuthRequired(e)) => {
+                    let safe = state.scrub_and_cap_error(&e).await;
+                    state.breakers.lock().await.mark_degraded(
+                        server_id,
+                        "auth_required",
+                        format!(
+                            "Ask the user to authenticate '{server_id}' by running `mcpgear auth login {server_id}` ({safe})."
+                        ),
+                    );
+                    NativeUpstream::Degraded
+                }
+                Err(SecretResolveError::StoreLocked(e)) => {
                     let safe = state.scrub_and_cap_error(&e).await;
                     state.breakers.lock().await.mark_degraded(
                         server_id,
@@ -3498,12 +3608,29 @@ async fn handle_native_proxy_stream(
                                     sess.shutdown().await;
                                 }
                                 let safe = state.scrub_and_cap_error(&e.to_string()).await;
-                                state.breakers.lock().await.mark_degraded(
-                                    server_id,
-                                    "upstream_unreachable",
+                                let is_auth = matches!(e, TransportError::AuthRejected { .. });
+                                let dstate = if is_auth {
+                                    "auth_required"
+                                } else {
+                                    "upstream_unreachable"
+                                };
+                                let action = if is_auth
+                                    && srv
+                                        .as_ref()
+                                        .is_some_and(|s| matches!(s.auth, AuthSpec::Oauth2 { .. }))
+                                {
+                                    format!(
+                                        "Ask the user to re-authenticate '{server_id}' by running `mcpgear auth login {server_id}` ({safe})."
+                                    )
+                                } else {
                                     format!(
                                         "Pre-dispatch catalog verification failed for '{server_id}' ({safe})."
-                                    ),
+                                    )
+                                };
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    dstate,
+                                    action,
                                 );
                                 let resp_err = JsonRpcResponse::err(
                                     req_id,
@@ -3630,12 +3757,29 @@ async fn handle_native_proxy_stream(
                                     sess.shutdown().await;
                                 }
                                 let safe = state.scrub_and_cap_error(&e.to_string()).await;
-                                state.breakers.lock().await.mark_degraded(
-                                    server_id,
-                                    "upstream_unreachable",
+                                let is_auth = matches!(e, TransportError::AuthRejected { .. });
+                                let dstate = if is_auth {
+                                    "auth_required"
+                                } else {
+                                    "upstream_unreachable"
+                                };
+                                let action = if is_auth
+                                    && srv
+                                        .as_ref()
+                                        .is_some_and(|s| matches!(s.auth, AuthSpec::Oauth2 { .. }))
+                                {
+                                    format!(
+                                        "Ask the user to re-authenticate '{server_id}' by running `mcpgear auth login {server_id}` ({safe})."
+                                    )
+                                } else {
                                     format!(
                                         "Ask the user to verify '{server_id}' via `mcpgear doctor` ({safe})."
-                                    ),
+                                    )
+                                };
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    dstate,
+                                    action,
                                 );
                                 let scrubber = state.scrubber.read().await;
                                 append_audit_event(
@@ -4765,5 +4909,176 @@ servers:
         assert_eq!(revoked_resp.status().as_u16(), 403);
 
         let _ = gw_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn oauth_missing_token_reports_auth_required_while_broken_broker_reports_store_locked() {
+        let tmp = tempfile::Builder::new()
+            .prefix("mg-auth-req-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let config_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("st");
+        let run_dir = tmp.path().join("run");
+        let mat_dir = tmp.path().join("mat");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let machine_toml_path = state_dir.join("machine.toml");
+        let machine_toml = r#"schema_version = 1
+machine_id = "test-mac"
+trust_tier = "personal"
+max_credential_classes = ["public", "dev", "personal"]
+
+[secret_brokers.broken]
+argv = ["/nonexistent/mcpgear-broker-missing", "{key}"]
+key_pattern = "[a-z_]+"
+
+[bindings.expo-demo]
+credential_class = "personal"
+canonical_origin = "https://mcp.expo.dev"
+resource = "https://mcp.expo.dev/mcp"
+issuer = "https://mcp.expo.dev"
+[bindings.expo-demo.expected_identity]
+opaque_grant_server = "expo-demo"
+
+[bindings.locked-srv]
+credential_class = "personal"
+canonical_origin = "https://locked.example.com"
+allowed_secret_refs = ["exec://broken/tok"]
+"#;
+        std::fs::write(&machine_toml_path, machine_toml).unwrap();
+
+        let catalog_yaml = r#"apiVersion: mcpgear/v1alpha1
+servers:
+  expo-demo:
+    description: "Unauthenticated OAuth2 server"
+    transport:
+      type: http
+      url: "https://mcp.expo.dev/mcp"
+    auth:
+      type: oauth2
+      scopes: ["mcp:access"]
+    credential_class: personal
+    expose: native
+
+  locked-srv:
+    description: "Server with broken secret broker"
+    transport:
+      type: http
+      url: "https://locked.example.com/mcp"
+    auth:
+      type: bearer
+      secret_ref: "exec://broken/tok"
+    credential_class: personal
+    expose: native
+"#;
+        std::fs::write(config_dir.join("mcpgear.yaml"), catalog_yaml).unwrap();
+
+        let paths = McpgearPaths {
+            config_dir,
+            state_dir,
+            materialized_dir: mat_dir,
+            run_dir,
+            machine_toml: machine_toml_path,
+        };
+        let sock = paths.data_socket();
+        let mut dcfg = DaemonConfig::from_paths(paths);
+        dcfg.enforce_root_ownership = false;
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = run_daemon(dcfg, Some(rx)).await;
+        });
+
+        for _ in 0..40 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 1. Native proxy on unauthenticated OAuth2 server -> mcpgear_health reports state=auth_required
+        let mut pstream1 = UnixStream::connect(&sock).await.unwrap();
+        write_frame(
+            &mut pstream1,
+            &DaemonRequest::ProxyAttach {
+                server: "expo-demo".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let ready1: DaemonResponse = read_frame(&mut pstream1).await.unwrap();
+        assert!(matches!(ready1, DaemonResponse::ProxyReady { .. }));
+
+        let (rh1, mut wh1) = pstream1.into_split();
+        let mut rdr1 = BufReader::new(rh1);
+        wh1.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mcpgear_health\",\"arguments\":{}}}\n",
+        )
+        .await
+        .unwrap();
+        let mut health1_line = String::new();
+        rdr1.read_line(&mut health1_line).await.unwrap();
+        let health1_val: Value = serde_json::from_str(&health1_line).unwrap();
+        let sc1 = &health1_val["result"]["structuredContent"];
+        assert_eq!(sc1["state"], json!("auth_required"));
+        assert!(
+            sc1["human_action"]
+                .as_str()
+                .unwrap()
+                .contains("mcpgear auth login expo-demo"),
+            "expected auth login hint, got: {sc1}"
+        );
+
+        // `brief` must report [unavailable: auth_required], NOT store_locked
+        let brief_resp = send_daemon_request(
+            &sock,
+            &DaemonRequest::Brief {
+                for_agent: None,
+                server: None,
+                markdown: true,
+            },
+        )
+        .await
+        .unwrap();
+        let DaemonResponse::Brief { content, .. } = brief_resp else {
+            panic!("expected Brief response, got {brief_resp:?}");
+        };
+        assert!(
+            content.contains("- expo-demo [unavailable: auth_required]"),
+            "expected auth_required in brief, got:\n{content}"
+        );
+
+        // 2. Broken secret broker still reports store_locked!
+        let mut pstream2 = UnixStream::connect(&sock).await.unwrap();
+        write_frame(
+            &mut pstream2,
+            &DaemonRequest::ProxyAttach {
+                server: "locked-srv".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let ready2: DaemonResponse = read_frame(&mut pstream2).await.unwrap();
+        assert!(matches!(ready2, DaemonResponse::ProxyReady { .. }));
+
+        let (rh2, mut wh2) = pstream2.into_split();
+        let mut rdr2 = BufReader::new(rh2);
+        wh2.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"mcpgear_health\",\"arguments\":{}}}\n",
+        )
+        .await
+        .unwrap();
+        let mut health2_line = String::new();
+        rdr2.read_line(&mut health2_line).await.unwrap();
+        let health2_val: Value = serde_json::from_str(&health2_line).unwrap();
+        assert_eq!(
+            health2_val["result"]["structuredContent"]["state"],
+            json!("store_locked")
+        );
+
+        let _ = tx.send(());
+        let _ = handle.await;
     }
 }

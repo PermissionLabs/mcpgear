@@ -9,7 +9,7 @@ use mcpgear_core::config::*;
 use mcpgear_core::merge::{atomic_write_preserving_symlink, sha256_bytes};
 use mcpgear_core::policy::{
     is_safe_oauth_url_chars, is_safe_server_id, is_safe_tool_name, parse_canonical_origin,
-    url_matches_resource,
+    url_matches_resource, validate_cimd_url, validate_oauth_client_id,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum ImportAuthConfig {
     #[default]
     None,
@@ -25,6 +26,9 @@ pub enum ImportAuthConfig {
         resource: Option<String>,
         scopes: Vec<String>,
         expected_identity: ExpectedIdentity,
+        client_id: Option<String>,
+        cimd_url: Option<String>,
+        quirk_profile: Option<String>,
     },
 }
 
@@ -178,6 +182,44 @@ fn normalize_expected_identity(id: &ExpectedIdentity) -> Result<ExpectedIdentity
     Ok(normalized)
 }
 
+struct NormalizedOauthClientOptions {
+    client_id: Option<String>,
+    cimd_url: Option<String>,
+    quirk_profile: Option<String>,
+}
+
+fn normalize_oauth_client_options(
+    client_id: &Option<String>,
+    cimd_url: &Option<String>,
+    quirk_profile: &Option<String>,
+) -> Result<NormalizedOauthClientOptions, String> {
+    let norm_cid = client_id
+        .as_deref()
+        .map(validate_oauth_client_id)
+        .transpose()?;
+    let norm_cimd = cimd_url.as_deref().map(validate_cimd_url).transpose()?;
+    if norm_cid.is_some() && norm_cimd.is_some() {
+        return Err("--oauth-client-id and --oauth-cimd-url are mutually exclusive".into());
+    }
+    let norm_quirk = quirk_profile
+        .as_deref()
+        .map(|raw| {
+            let q = raw.trim();
+            if !is_safe_server_id(q) {
+                return Err(format!(
+                    "invalid --oauth-quirk profile '{q}' (must match ^[a-z][a-z0-9-]{{0,48}}$)"
+                ));
+            }
+            Ok(q.to_string())
+        })
+        .transpose()?;
+    Ok(NormalizedOauthClientOptions {
+        client_id: norm_cid,
+        cimd_url: norm_cimd,
+        quirk_profile: norm_quirk,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub enum AddTransportInput {
     Http { url: String },
@@ -280,6 +322,9 @@ pub fn plan_add_server(
                     resource,
                     scopes,
                     expected_identity,
+                    client_id,
+                    cimd_url,
+                    quirk_profile,
                 } => {
                     let norm_issuer = validate_oauth_url(issuer, "--oauth-issuer")?;
                     let norm_resource = match resource {
@@ -300,14 +345,16 @@ pub fn plan_add_server(
                             "opaque_grant_server must match the exact server ID being added".into(),
                         );
                     }
+                    let client_opts =
+                        normalize_oauth_client_options(client_id, cimd_url, quirk_profile)?;
                     binding.issuer = Some(norm_issuer);
                     binding.resource = Some(norm_resource);
                     binding.expected_identity = Some(norm_id);
                     AuthSpec::Oauth2 {
                         scopes: scopes.clone(),
-                        client_id: None,
-                        cimd_url: None,
-                        quirk_profile: None,
+                        client_id: client_opts.client_id,
+                        cimd_url: client_opts.cimd_url,
+                        quirk_profile: client_opts.quirk_profile,
                     }
                 }
             };
@@ -873,6 +920,9 @@ fn plan_from_json_entry(
                         resource,
                         scopes,
                         expected_identity,
+                        client_id,
+                        cimd_url,
+                        quirk_profile,
                     } => {
                         let chosen_resource = resource
                             .clone()
@@ -892,9 +942,9 @@ fn plan_from_json_entry(
                         binding.expected_identity = Some(expected_identity.clone());
                         AuthSpec::Oauth2 {
                             scopes: scopes.clone(),
-                            client_id: None,
-                            cimd_url: None,
-                            quirk_profile: None,
+                            client_id: client_id.clone(),
+                            cimd_url: cimd_url.clone(),
+                            quirk_profile: quirk_profile.clone(),
                         }
                     }
                 };
@@ -1117,6 +1167,9 @@ pub fn plan_import_from_file_with_options(
             resource,
             scopes,
             expected_identity,
+            client_id,
+            cimd_url,
+            quirk_profile,
         } => {
             if options.only.len() != 1 {
                 return Err(
@@ -1130,12 +1183,17 @@ pub fn plan_import_from_file_with_options(
                 None => None,
             };
             let norm_identity = normalize_expected_identity(expected_identity)?;
+            let client_opts =
+                normalize_oauth_client_options(client_id, cimd_url, quirk_profile)?;
             let mut next = options.clone();
             next.auth = ImportAuthConfig::Oauth2 {
                 issuer: norm_issuer,
                 resource: norm_resource,
                 scopes: scopes.clone(),
                 expected_identity: norm_identity,
+                client_id: client_opts.client_id,
+                cimd_url: client_opts.cimd_url,
+                quirk_profile: client_opts.quirk_profile,
             };
             next
         }
@@ -1793,6 +1851,9 @@ url = "https://dup2.example.com/mcp"
                     resource: None,
                     scopes: vec![],
                     expected_identity: ExpectedIdentity::default(),
+                    client_id: None,
+                    cimd_url: None,
+                    quirk_profile: None,
                 },
                 ..ImportOptions::default()
             },
@@ -1817,6 +1878,9 @@ url = "https://dup2.example.com/mcp"
                         email_domain: Some("example.com".into()),
                         ..ExpectedIdentity::default()
                     },
+                    client_id: None,
+                    cimd_url: None,
+                    quirk_profile: None,
                 },
                 ..ImportOptions::default()
             },
@@ -1851,6 +1915,9 @@ url = "https://dup2.example.com/mcp"
                         email_domain: Some("permissionlabs.dev".into()),
                         ..ExpectedIdentity::default()
                     },
+                    client_id: None,
+                    cimd_url: None,
+                    quirk_profile: None,
                 },
                 ..ImportOptions::default()
             },
@@ -1965,6 +2032,9 @@ url = "https://dup2.example.com/mcp"
                         opaque_grant_server: Some("notion".into()),
                         ..ExpectedIdentity::default()
                     },
+                    client_id: None,
+                    cimd_url: None,
+                    quirk_profile: None,
                 },
             },
             &empty_cat,
@@ -2011,5 +2081,96 @@ url = "https://dup2.example.com/mcp"
 
         // Removing again fails closed
         assert!(remove_server_from_configs("notion", &machine_path, &catalog_path, false).is_err());
+
+        // 4. OAuth2 client_id / cimd_url / quirk_profile propagation and validation
+        let cimd_plan = plan_add_server(
+            &AddServerInput {
+                id: "expo-work".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://mcp.expo.dev/mcp".into(),
+                },
+                credential_class: CredentialClass::Personal,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.expo.dev".into(),
+                    resource: Some("https://mcp.expo.dev/mcp".into()),
+                    scopes: vec!["mcp:access".into()],
+                    expected_identity: ExpectedIdentity {
+                        opaque_grant_server: Some("expo-work".into()),
+                        ..ExpectedIdentity::default()
+                    },
+                    client_id: None,
+                    cimd_url: Some("https://mcpgear.dev/oauth/client.json".into()),
+                    quirk_profile: Some("expo".into()),
+                },
+            },
+            &empty_cat,
+            &machine,
+        )
+        .unwrap();
+        assert!(matches!(
+            cimd_plan.auth,
+            Some(AuthSpec::Oauth2 {
+                client_id: None,
+                cimd_url: Some(ref u),
+                quirk_profile: Some(ref q),
+                ..
+            }) if u == "https://mcpgear.dev/oauth/client.json" && q == "expo"
+        ));
+
+        let both_err = plan_add_server(
+            &AddServerInput {
+                id: "rc".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://mcp.revenuecat.ai/mcp".into(),
+                },
+                credential_class: CredentialClass::Personal,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.revenuecat.ai".into(),
+                    resource: None,
+                    scopes: vec![],
+                    expected_identity: ExpectedIdentity {
+                        opaque_grant_server: Some("rc".into()),
+                        ..ExpectedIdentity::default()
+                    },
+                    client_id: Some("cid-1".into()),
+                    cimd_url: Some("https://mcpgear.dev/oauth/client.json".into()),
+                    quirk_profile: None,
+                },
+            },
+            &empty_cat,
+            &machine,
+        );
+        assert!(both_err.is_err());
+
+        let bad_cimd_err = plan_add_server(
+            &AddServerInput {
+                id: "rc".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://mcp.revenuecat.ai/mcp".into(),
+                },
+                credential_class: CredentialClass::Personal,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.revenuecat.ai".into(),
+                    resource: None,
+                    scopes: vec![],
+                    expected_identity: ExpectedIdentity {
+                        opaque_grant_server: Some("rc".into()),
+                        ..ExpectedIdentity::default()
+                    },
+                    client_id: None,
+                    cimd_url: Some("http://127.0.0.1/client.json".into()),
+                    quirk_profile: None,
+                },
+            },
+            &empty_cat,
+            &machine,
+        );
+        assert!(bad_cimd_err.is_err());
     }
 }

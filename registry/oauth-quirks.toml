@@ -7,6 +7,7 @@ registration = "dcr"
 supports_pkce_s256 = true
 supports_device_flow = false
 supports_select_account = true
+issuer_hosts = ["mcp.linear.app"]
 default_scopes = ["read", "write"]
 
 [providers.github]
@@ -14,6 +15,7 @@ registration = "static_client"
 supports_pkce_s256 = true
 supports_device_flow = true
 supports_select_account = false
+issuer_hosts = ["github.com"]
 default_scopes = ["repo", "read:org"]
 
 [providers.notion]
@@ -21,4 +23,13 @@ registration = "cimd_or_dcr"
 supports_pkce_s256 = true
 supports_device_flow = false
 supports_select_account = true
+issuer_hosts = ["mcp.notion.com"]
 default_scopes = []
+
+[providers.expo]
+registration = "cimd_or_dcr"
+supports_pkce_s256 = true
+supports_device_flow = false
+supports_select_account = false
+issuer_hosts = ["mcp.expo.dev"]
+default_scopes = ["mcp:access"]

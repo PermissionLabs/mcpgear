@@ -991,3 +991,247 @@ argv = ["-V"]
         "rollback conflict hint should not recommend sync --force, got:\n{rb_err}"
     );
 }
+
+#[test]
+fn add_and_import_oauth_client_cimd_and_quirk_flags() {
+    if Path::new("/etc/mcpgear/machine.toml").exists() {
+        return;
+    }
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        "[mcp_servers.linear]\nurl = \"https://mcp.linear.app/mcp\"\n",
+    )
+    .unwrap();
+
+    let init = mcpgear_cmd(home, &run_dir)
+        .args(["init", "--machine", "oauth-flags-test", "--trust-tier", "personal"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 1. Static --oauth-client-id with `add --auth oauth2 --oauth-issuer`
+    let add_cid = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "revenuecat",
+            "https://mcp.revenuecat.ai/mcp",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.revenuecat.ai",
+            "--oauth-client-id",
+            "rc-static-client-123",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_cid.status.success(),
+        "add --oauth-client-id failed: {}",
+        String::from_utf8_lossy(&add_cid.stderr)
+    );
+    let cid_val: Value = serde_json::from_slice(&add_cid.stdout).unwrap();
+    assert_eq!(cid_val["server"]["auth"]["type"], "oauth2");
+    assert_eq!(cid_val["server"]["auth"]["client_id"], "rc-static-client-123");
+    assert!(cid_val["server"]["auth"]["cimd_url"].is_null());
+
+    // 2. --oauth-cimd-url + --oauth-quirk expo auto-picks mcp:access default scope and renders plan details
+    let add_cimd = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "expo-work",
+            "https://mcp.expo.dev/mcp",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.expo.dev",
+            "--oauth-cimd-url",
+            "https://mcpgear.dev/oauth/client.json",
+            "--oauth-quirk",
+            "expo",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add_cimd.status.success(),
+        "add --oauth-cimd-url --oauth-quirk failed: {}",
+        String::from_utf8_lossy(&add_cimd.stderr)
+    );
+    let cimd_val: Value = serde_json::from_slice(&add_cimd.stdout).unwrap();
+    assert_eq!(
+        cimd_val["server"]["auth"]["cimd_url"],
+        "https://mcpgear.dev/oauth/client.json"
+    );
+    assert_eq!(cimd_val["server"]["auth"]["quirk_profile"], "expo");
+    assert_eq!(
+        cimd_val["server"]["auth"]["scopes"],
+        serde_json::json!(["mcp:access"])
+    );
+
+    let add_cimd_text = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "expo-work",
+            "https://mcp.expo.dev/mcp",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.expo.dev",
+            "--oauth-cimd-url",
+            "https://mcpgear.dev/oauth/client.json",
+            "--oauth-quirk",
+            "expo",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(add_cimd_text.status.success());
+    let text_out = String::from_utf8_lossy(&add_cimd_text.stdout);
+    assert!(
+        text_out.contains("cimd=https://mcpgear.dev/oauth/client.json")
+            && text_out.contains("quirk=expo"),
+        "expected cimd and quirk in dry-run output, got:\n{text_out}"
+    );
+
+    // 3. Reject mutually exclusive --oauth-client-id + --oauth-cimd-url
+    let both_flags = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "expo",
+            "https://mcp.expo.dev/mcp",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.expo.dev",
+            "--oauth-client-id",
+            "cid-1",
+            "--oauth-cimd-url",
+            "https://mcpgear.dev/oauth/client.json",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!both_flags.status.success());
+
+    // 4. Reject non-HTTPS / root / traversal CIMD URLs
+    for bad_cimd in [
+        "http://127.0.0.1/client.json",
+        "https://mcpgear.dev/",
+        "https://mcpgear.dev/a/../client.json",
+    ] {
+        let bad_res = mcpgear_cmd(home, &run_dir)
+            .args([
+                "add",
+                "expo",
+                "https://mcp.expo.dev/mcp",
+                "--auth",
+                "oauth2",
+                "--oauth-issuer",
+                "https://mcp.expo.dev",
+                "--oauth-cimd-url",
+                bad_cimd,
+                "--dry-run",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !bad_res.status.success(),
+            "expected invalid CIMD URL '{bad_cimd}' to fail"
+        );
+    }
+
+    // 5. Reject unknown --oauth-quirk profile with known profiles hint
+    let bad_quirk = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "expo",
+            "https://mcp.expo.dev/mcp",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.expo.dev",
+            "--oauth-quirk",
+            "unknown-provider",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_quirk.status.success());
+    let bad_quirk_err = String::from_utf8_lossy(&bad_quirk.stderr);
+    assert!(
+        bad_quirk_err.contains("expo") && bad_quirk_err.contains("linear"),
+        "expected known quirk profiles listed, got:\n{bad_quirk_err}"
+    );
+
+    // 6. `mcpgear import` propagates --oauth-client-id and --oauth-quirk
+    let imp_cid = mcpgear_cmd(home, &run_dir)
+        .args([
+            "import",
+            "--from",
+            "codex",
+            "--only",
+            "linear",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.linear.app",
+            "--oauth-client-id",
+            "import-cid-99",
+            "--oauth-quirk",
+            "linear",
+            "--expected-email-domain",
+            "permissionlabs.dev",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_cid.status.success(),
+        "import --oauth-client-id failed: {}",
+        String::from_utf8_lossy(&imp_cid.stderr)
+    );
+    let imp_val: Value = serde_json::from_slice(&imp_cid.stdout).unwrap();
+    assert_eq!(
+        imp_val["imported"][0]["auth"]["client_id"],
+        "import-cid-99"
+    );
+    assert_eq!(imp_val["imported"][0]["auth"]["quirk_profile"], "linear");
+
+    // 7. `mcpgear import` rejects --oauth-client-id + --oauth-cimd-url together
+    let imp_both = mcpgear_cmd(home, &run_dir)
+        .args([
+            "import",
+            "--from",
+            "codex",
+            "--only",
+            "linear",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.linear.app",
+            "--oauth-client-id",
+            "cid-1",
+            "--oauth-cimd-url",
+            "https://mcpgear.dev/oauth/client.json",
+            "--expected-email-domain",
+            "permissionlabs.dev",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!imp_both.status.success());
+}

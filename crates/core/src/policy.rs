@@ -652,6 +652,76 @@ pub fn is_safe_oauth_url_chars(raw: &str) -> bool {
         })
 }
 
+/// Validates a static OAuth 2.1 `client_id` (visible ASCII 0x21..=0x7E, non-empty, <= 512 bytes).
+pub fn validate_oauth_client_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("OAuth2 client_id cannot be empty".into());
+    }
+    if trimmed.len() > 512 {
+        return Err("OAuth2 client_id exceeds 512 byte limit".into());
+    }
+    if !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(
+            "OAuth2 client_id must contain only visible ASCII characters (no whitespace, control chars, or non-ASCII)"
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an OAuth Client ID Metadata Document (CIMD) HTTPS URL per MCP 2025-11-25.
+/// Requires `https://`, a non-empty path without query/fragment/userinfo/dot-segment traversal,
+/// canonical origin check, and bounded length (`<= 512`).
+pub fn validate_cimd_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("CIMD URL cannot be empty".into());
+    }
+    if trimmed.len() > 512 {
+        return Err("CIMD URL exceeds 512 byte limit".into());
+    }
+    if trimmed.contains('\\') || !is_safe_oauth_url_chars(trimmed) {
+        return Err("CIMD URL contains disallowed characters".into());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid CIMD URL syntax: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("CIMD URL must use https:// scheme".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("CIMD URL must not contain userinfo".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("CIMD URL must not contain query string or fragment".into());
+    }
+    parse_canonical_origin(trimmed)?;
+
+    let (_, after_scheme) = trimmed
+        .split_once("://")
+        .ok_or_else(|| "CIMD URL missing '://' separator".to_string())?;
+    let Some(slash_idx) = after_scheme.find('/') else {
+        return Err("CIMD URL must contain a non-empty HTTPS path".into());
+    };
+    let raw_path = &after_scheme[slash_idx..];
+    if raw_path == "/" || raw_path.contains("//") {
+        return Err("CIMD URL must contain a valid non-empty path without '//'".into());
+    }
+    for seg in raw_path.split('/').skip(1) {
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+        ) {
+            return Err("CIMD URL path must not contain dot segments".into());
+        }
+    }
+    if parsed.path().len() <= 1 || parsed.path() == "/" {
+        return Err("CIMD URL must contain a non-empty path".into());
+    }
+
+    Ok(trimmed.to_string())
+}
+
 /// Compares a request URL against a pinned OAuth `resource` URI using parsed canonical origins
 /// AND resolved path segments (so dot-segment traversal like `/mcp/../other` is NEVER treated
 /// as under `/mcp`).
@@ -778,7 +848,37 @@ fn validate_binding(
                     ),
                 };
             }
-            if let AuthSpec::Oauth2 { .. } = &spec.auth {
+            if let AuthSpec::Oauth2 {
+                client_id,
+                cimd_url,
+                quirk_profile,
+                ..
+            } = &spec.auth
+            {
+                let has_client_id = client_id.as_deref().is_some_and(|s| !s.is_empty());
+                let has_cimd_url = cimd_url.as_deref().is_some_and(|s| !s.is_empty());
+                if has_client_id && has_cimd_url {
+                    return ServerPolicyStatus::BindingInvalid {
+                        reason: "OAuth2 auth cannot specify both client_id and cimd_url".into(),
+                    };
+                }
+                if let Some(cid) = client_id
+                    && let Err(reason) = validate_oauth_client_id(cid)
+                {
+                    return ServerPolicyStatus::BindingInvalid { reason };
+                }
+                if let Some(cimd) = cimd_url
+                    && let Err(reason) = validate_cimd_url(cimd)
+                {
+                    return ServerPolicyStatus::BindingInvalid { reason };
+                }
+                if let Some(qp) = quirk_profile
+                    && !is_safe_server_id(qp)
+                {
+                    return ServerPolicyStatus::BindingInvalid {
+                        reason: format!("invalid OAuth2 quirk_profile '{qp}'"),
+                    };
+                }
                 let has_identity = binding.expected_identity.as_ref().is_some_and(|id| {
                     id.account_id.as_deref().is_some_and(|s| !s.is_empty())
                         || id.tenant_id.as_deref().is_some_and(|s| !s.is_empty())
@@ -1256,5 +1356,159 @@ mod tests {
             resolved["gmail"].status,
             ServerPolicyStatus::PolicyBlocked { .. }
         ));
+    }
+
+    #[test]
+    fn validates_oauth_client_id_and_cimd_url_strictly() {
+        assert_eq!(
+            validate_oauth_client_id("  app_123-XYZ  ").unwrap(),
+            "app_123-XYZ"
+        );
+        assert!(validate_oauth_client_id("").is_err());
+        assert!(validate_oauth_client_id("   ").is_err());
+        assert!(validate_oauth_client_id("has space").is_err());
+        assert!(validate_oauth_client_id("bad\nline").is_err());
+        assert!(validate_oauth_client_id("nonascii_é").is_err());
+        assert!(validate_oauth_client_id(&"a".repeat(513)).is_err());
+
+        assert_eq!(
+            validate_cimd_url("  https://mcpgear.dev/oauth/client.json  ").unwrap(),
+            "https://mcpgear.dev/oauth/client.json"
+        );
+        for bad in [
+            "",
+            "http://127.0.0.1:8080/client.json",
+            "http://example.com/client.json",
+            "https://example.com",
+            "https://example.com/",
+            "https://user:pass@example.com/client.json",
+            "https://example.com/client.json?foo=bar",
+            "https://example.com/client.json#frag",
+            "https://example.com/a/../client.json",
+            "https://example.com/%2e%2e/client.json",
+            "https://example.com/.%2E/client.json",
+            "https://example.com/%2e./client.json",
+            "https://example.com/./client.json",
+            "https://example.com/%2e/client.json",
+            "https://example.com//client.json",
+            "https://example.com/a\\b/client.json",
+        ] {
+            assert!(
+                validate_cimd_url(bad).is_err(),
+                "expected validate_cimd_url to reject '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_binding_rejects_conflicting_or_malformed_oauth_client_fields() {
+        let mut machine = sample_machine();
+        machine.bindings.insert(
+            "srv".into(),
+            ServerBinding {
+                credential_class: CredentialClass::Dev,
+                canonical_origin: Some("https://mcp.example.com".into()),
+                resource: Some("https://mcp.example.com/mcp".into()),
+                issuer: Some("https://mcp.example.com".into()),
+                expected_identity: Some(ExpectedIdentity {
+                    opaque_grant_server: Some("srv".into()),
+                    ..Default::default()
+                }),
+                allowed_secret_refs: BTreeSet::new(),
+                allowed_env_refs: BTreeMap::new(),
+                command: None,
+                argv: None,
+                command_sha256: None,
+                remote_server: None,
+            },
+        );
+
+        let make_resolved = |auth: AuthSpec| {
+            let mut servers = BTreeMap::new();
+            servers.insert(
+                "srv".into(),
+                ServerSpec {
+                    description: "OAuth test".into(),
+                    transport: TransportSpec::Http {
+                        url: "https://mcp.example.com/mcp".into(),
+                        header_refs: BTreeMap::new(),
+                    },
+                    auth,
+                    credential_class: Some(CredentialClass::Dev),
+                    expose: Some(ExposeMode::Native),
+                    proxy: None,
+                    providers: ProviderFilter::default(),
+                    tools: ToolPolicySpec::default(),
+                    catalog_integrity: None,
+                    idle_timeout_secs: None,
+                },
+            );
+            let catalog = CatalogConfig {
+                api_version: "mcpgear/v1alpha1".into(),
+                defaults: CatalogDefaults::default(),
+                servers,
+            };
+            resolve_effective_servers(
+                &machine,
+                &catalog,
+                &BTreeMap::new(),
+                &MachineGitOverlay::default(),
+                &LocalOverride::default(),
+                None,
+            )
+            .unwrap()
+        };
+
+        let both = make_resolved(AuthSpec::Oauth2 {
+            scopes: vec![],
+            client_id: Some("cid-1".into()),
+            cimd_url: Some("https://client.example.com/meta.json".into()),
+            quirk_profile: None,
+        });
+        assert!(matches!(
+            both["srv"].status,
+            ServerPolicyStatus::BindingInvalid { .. }
+        ));
+
+        let bad_cid = make_resolved(AuthSpec::Oauth2 {
+            scopes: vec![],
+            client_id: Some("bad space".into()),
+            cimd_url: None,
+            quirk_profile: None,
+        });
+        assert!(matches!(
+            bad_cid["srv"].status,
+            ServerPolicyStatus::BindingInvalid { .. }
+        ));
+
+        let bad_cimd = make_resolved(AuthSpec::Oauth2 {
+            scopes: vec![],
+            client_id: None,
+            cimd_url: Some("http://127.0.0.1/meta.json".into()),
+            quirk_profile: None,
+        });
+        assert!(matches!(
+            bad_cimd["srv"].status,
+            ServerPolicyStatus::BindingInvalid { .. }
+        ));
+
+        let bad_quirk = make_resolved(AuthSpec::Oauth2 {
+            scopes: vec![],
+            client_id: None,
+            cimd_url: None,
+            quirk_profile: Some("../evil".into()),
+        });
+        assert!(matches!(
+            bad_quirk["srv"].status,
+            ServerPolicyStatus::BindingInvalid { .. }
+        ));
+
+        let valid = make_resolved(AuthSpec::Oauth2 {
+            scopes: vec![],
+            client_id: None,
+            cimd_url: Some("https://client.example.com/meta.json".into()),
+            quirk_profile: Some("expo".into()),
+        });
+        assert_eq!(valid["srv"].status, ServerPolicyStatus::Allowed);
     }
 }

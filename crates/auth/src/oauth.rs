@@ -21,7 +21,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use mcpgear_core::config::{ExpectedIdentity, ServerBinding};
-use mcpgear_core::policy::{is_safe_oauth_url_chars, parse_canonical_origin, url_matches_resource};
+use mcpgear_core::policy::{
+    is_safe_oauth_url_chars, parse_canonical_origin, url_matches_resource, validate_cimd_url,
+    validate_oauth_client_id,
+};
 use mcpgear_core::shaping::strip_ansi_osc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -226,6 +229,10 @@ pub struct AuthServerMetadata {
     pub code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
     pub scopes_supported: Vec<String>,
+    #[serde(default)]
+    pub grant_types_supported: Vec<String>,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
     #[serde(default)]
     pub client_id_metadata_document_supported: Option<bool>,
 }
@@ -923,6 +930,8 @@ pub struct OAuthDiscoveryReport {
     pub scopes_supported: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub as_scopes_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_types_supported: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_issuer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1327,6 +1336,7 @@ async fn probe_oauth_discovery_inner(
     });
 
     let mut as_scopes_supported = Vec::new();
+    let mut grant_types_supported = Vec::new();
     if let Some(m) = primary_meta.as_ref() {
         for raw_scope in m.scopes_supported.iter().take(64) {
             if is_valid_oauth_scope_token(raw_scope) {
@@ -1335,6 +1345,16 @@ async fn probe_oauth_discovery_inner(
                 warnings.push(format!(
                     "discarded invalid AS scope token '{}'",
                     sanitize_remote_display(raw_scope)
+                ));
+            }
+        }
+        for raw_gt in m.grant_types_supported.iter().take(16) {
+            if is_valid_oauth_scope_token(raw_gt) {
+                grant_types_supported.push(raw_gt.clone());
+            } else {
+                warnings.push(format!(
+                    "discarded invalid AS grant_type token '{}'",
+                    sanitize_remote_display(raw_gt)
                 ));
             }
         }
@@ -1348,6 +1368,7 @@ async fn probe_oauth_discovery_inner(
         authorization_servers: auth_servers,
         scopes_supported,
         as_scopes_supported,
+        grant_types_supported,
         primary_issuer: primary_meta.as_ref().map(|m| m.issuer.clone()),
         authorization_endpoint: primary_meta
             .as_ref()
@@ -1362,7 +1383,7 @@ async fn probe_oauth_discovery_inner(
     })
 }
 
-/// Resolves client_id via StaticClient, CIMD HTTPS URL (checking AS support), or RFC 7591 DCR.
+/// Resolves client_id via StaticClient, CIMD HTTPS URL (requiring AS support), or RFC 7591 DCR.
 pub async fn resolve_client_id(
     http: &reqwest::Client,
     as_meta: &AuthServerMetadata,
@@ -1371,29 +1392,74 @@ pub async fn resolve_client_id(
     cimd_url: Option<&str>,
     redirect_uri: &str,
 ) -> Result<String, OAuthError> {
-    if let Some(cid) = configured_client_id.filter(|s| !s.is_empty()) {
-        return Ok(cid.to_string());
+    if let Some(raw_cid) = configured_client_id.filter(|s| !s.trim().is_empty()) {
+        return validate_oauth_client_id(raw_cid).map_err(OAuthError::RegistrationFailed);
     }
     let mode = quirk
         .map(|q| q.registration)
         .unwrap_or(RegistrationMode::CimdOrDcr);
 
-    if matches!(mode, RegistrationMode::CimdOrDcr)
-        && as_meta.client_id_metadata_document_supported != Some(false)
-        && let Some(cimd) = cimd_url.filter(|s| !s.is_empty())
-    {
-        parse_canonical_origin(cimd).map_err(OAuthError::RegistrationFailed)?;
-        return Ok(cimd.to_string());
+    if let Some(raw_cimd) = cimd_url.filter(|s| !s.trim().is_empty()) {
+        let validated_cimd =
+            validate_cimd_url(raw_cimd).map_err(OAuthError::RegistrationFailed)?;
+        if as_meta.client_id_metadata_document_supported == Some(true) {
+            return Ok(validated_cimd);
+        }
+        if matches!(mode, RegistrationMode::Dcr | RegistrationMode::CimdOrDcr)
+            && as_meta.registration_endpoint.is_some()
+        {
+            eprintln!(
+                "Note: authorization server does not advertise client_id_metadata_document_supported=true; falling back to DCR."
+            );
+        } else {
+            return Err(OAuthError::RegistrationFailed(
+                "authorization server does not advertise client_id_metadata_document_supported=true and has no DCR registration_endpoint; pass --oauth-client-id <id> instead"
+                    .into(),
+            ));
+        }
     }
 
     if matches!(mode, RegistrationMode::Dcr | RegistrationMode::CimdOrDcr)
         && let Some(reg_ep) = &as_meta.registration_endpoint
     {
         parse_canonical_origin(reg_ep).map_err(OAuthError::RegistrationFailed)?;
+        if !as_meta.token_endpoint_auth_methods_supported.is_empty()
+            && !as_meta
+                .token_endpoint_auth_methods_supported
+                .iter()
+                .any(|m| m == "none")
+        {
+            return Err(OAuthError::RegistrationFailed(
+                "authorization server does not advertise public client auth method 'none'".into(),
+            ));
+        }
+        let grant_types: Vec<&str> = if as_meta.grant_types_supported.is_empty() {
+            vec!["authorization_code", "refresh_token"]
+        } else if !as_meta
+            .grant_types_supported
+            .iter()
+            .any(|g| g == "authorization_code")
+        {
+            return Err(OAuthError::RegistrationFailed(
+                "authorization server does not advertise 'authorization_code' in grant_types_supported"
+                    .into(),
+            ));
+        } else {
+            let mut gt = vec!["authorization_code"];
+            if as_meta
+                .grant_types_supported
+                .iter()
+                .any(|g| g == "refresh_token")
+            {
+                gt.push("refresh_token");
+            }
+            gt
+        };
+
         let payload = serde_json::json!({
             "client_name": "mcpgear",
             "redirect_uris": [redirect_uri],
-            "grant_types": ["authorization_code", "refresh_token"],
+            "grant_types": grant_types,
             "response_types": ["code"],
             "token_endpoint_auth_method": "none"
         });
@@ -1406,17 +1472,25 @@ pub async fn resolve_client_id(
         let status = resp.status();
         let body = read_bounded_text(resp).await?;
         if !status.is_success() {
+            let hint = if as_meta.client_id_metadata_document_supported == Some(true)
+                && cimd_url.is_none()
+            {
+                "; retry with --oauth-cimd-url <https-url> or --oauth-client-id <id>"
+            } else {
+                "; retry with --oauth-client-id <id>"
+            };
             return Err(OAuthError::RegistrationFailed(format!(
-                "DCR HTTP {}: {}",
+                "DCR HTTP {}: {}{hint}",
                 status.as_u16(),
                 truncate_diag(&body)
             )));
         }
         let val: Value = serde_json::from_str(&body)
             .map_err(|e| OAuthError::RegistrationFailed(e.to_string()))?;
-        if let Some(cid) = val.get("client_id").and_then(|v| v.as_str()) {
-            return Ok(cid.to_string());
-        }
+        let raw_cid = val.get("client_id").and_then(|v| v.as_str()).ok_or_else(|| {
+            OAuthError::RegistrationFailed("DCR response missing 'client_id' field".into())
+        })?;
+        return validate_oauth_client_id(raw_cid).map_err(OAuthError::RegistrationFailed);
     }
 
     Err(OAuthError::RegistrationFailed(
@@ -2383,5 +2457,248 @@ mod tests {
             drop_start.elapsed() < std::time::Duration::from_secs(2),
             "Tokio runtime shutdown stalled waiting on stdin"
         );
+    }
+
+    fn base_as_meta(origin: &str) -> AuthServerMetadata {
+        AuthServerMetadata {
+            issuer: origin.into(),
+            authorization_endpoint: format!("{origin}/authorize"),
+            token_endpoint: format!("{origin}/token"),
+            registration_endpoint: Some(format!("{origin}/register")),
+            revocation_endpoint: None,
+            device_authorization_endpoint: None,
+            userinfo_endpoint: None,
+            code_challenge_methods_supported: vec!["S256".into()],
+            scopes_supported: vec![],
+            grant_types_supported: vec![],
+            token_endpoint_auth_methods_supported: vec![],
+            client_id_metadata_document_supported: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_client_id_negotiates_dcr_grant_types_and_validates_auth_method() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let http = build_oauth_http_client().unwrap();
+
+        // 1. Authorization-code only AS (Meta case) -> DCR sends ONLY ["authorization_code"]
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded_srv = recorded.clone();
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body_str)) = req.split_once("\r\n\r\n")
+                    && let Ok(val) = serde_json::from_str::<Value>(body_str)
+                {
+                    recorded_srv.lock().await.push(val);
+                }
+                let body = if idx == 0 {
+                    r#"{"client_id":"dcr-auth-only"}"#.to_string()
+                } else {
+                    r#"{"client_id":"dcr-both"}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut meta_auth_only = base_as_meta(&origin);
+        meta_auth_only.grant_types_supported = vec!["authorization_code".into()];
+        let cid1 = resolve_client_id(
+            &http,
+            &meta_auth_only,
+            None,
+            None,
+            None,
+            "http://127.0.0.1:1234/callback",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cid1, "dcr-auth-only");
+
+        let mut meta_both = base_as_meta(&origin);
+        meta_both.grant_types_supported =
+            vec!["authorization_code".into(), "refresh_token".into()];
+        let cid2 = resolve_client_id(
+            &http,
+            &meta_both,
+            None,
+            None,
+            None,
+            "http://127.0.0.1:1234/callback",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cid2, "dcr-both");
+        srv.await.unwrap();
+
+        let payloads = recorded.lock().await;
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[0]["grant_types"], json!(["authorization_code"]));
+        assert_eq!(
+            payloads[1]["grant_types"],
+            json!(["authorization_code", "refresh_token"])
+        );
+
+        // 2. Fail closed when AS excludes authorization_code
+        let mut meta_no_auth_code = base_as_meta(&origin);
+        meta_no_auth_code.grant_types_supported = vec!["client_credentials".into()];
+        assert!(matches!(
+            resolve_client_id(
+                &http,
+                &meta_no_auth_code,
+                None,
+                None,
+                None,
+                "http://127.0.0.1:1234/callback",
+            )
+            .await,
+            Err(OAuthError::RegistrationFailed(_))
+        ));
+
+        // 3. Fail closed when AS omits "none" from token_endpoint_auth_methods_supported
+        let mut meta_confidential_only = base_as_meta(&origin);
+        meta_confidential_only.token_endpoint_auth_methods_supported =
+            vec!["client_secret_basic".into()];
+        assert!(matches!(
+            resolve_client_id(
+                &http,
+                &meta_confidential_only,
+                None,
+                None,
+                None,
+                "http://127.0.0.1:1234/callback",
+            )
+            .await,
+            Err(OAuthError::RegistrationFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_client_id_handles_static_cimd_and_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let http = build_oauth_http_client().unwrap();
+
+        // 1. Static client_id skips CIMD and DCR completely
+        let meta_unreachable = base_as_meta("http://127.0.0.1:1");
+        let cid = resolve_client_id(
+            &http,
+            &meta_unreachable,
+            None,
+            Some("static-cid-1"),
+            None,
+            "http://127.0.0.1:1234/callback",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cid, "static-cid-1");
+
+        // 2. CIMD returns URL directly when client_id_metadata_document_supported == Some(true)
+        let mut meta_cimd = base_as_meta("http://127.0.0.1:1");
+        meta_cimd.client_id_metadata_document_supported = Some(true);
+        let cimd_cid = resolve_client_id(
+            &http,
+            &meta_cimd,
+            None,
+            None,
+            Some("https://mcpgear.dev/oauth/client.json"),
+            "http://127.0.0.1:1234/callback",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cimd_cid, "https://mcpgear.dev/oauth/client.json");
+
+        // 3. CIMD falls back to DCR when client_id_metadata_document_supported is None or Some(false)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"client_id":"dcr-fallback-1"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        for supported in [None, Some(false)] {
+            let mut meta_fb = base_as_meta(&origin);
+            meta_fb.client_id_metadata_document_supported = supported;
+            let fb_cid = resolve_client_id(
+                &http,
+                &meta_fb,
+                None,
+                None,
+                Some("https://mcpgear.dev/oauth/client.json"),
+                "http://127.0.0.1:1234/callback",
+            )
+            .await
+            .unwrap();
+            assert_eq!(fb_cid, "dcr-fallback-1");
+        }
+        srv.await.unwrap();
+
+        // 4. CIMD with unsupported AS and NO registration_endpoint fails closed
+        let mut meta_no_dcr = base_as_meta("https://as.example.com");
+        meta_no_dcr.client_id_metadata_document_supported = Some(false);
+        meta_no_dcr.registration_endpoint = None;
+        assert!(matches!(
+            resolve_client_id(
+                &http,
+                &meta_no_dcr,
+                None,
+                None,
+                Some("https://mcpgear.dev/oauth/client.json"),
+                "http://127.0.0.1:1234/callback",
+            )
+            .await,
+            Err(OAuthError::RegistrationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn build_authorize_url_honors_select_account_flag() {
+        let tx = OAuthTransaction::new(
+            "https://mcp.expo.dev".into(),
+            "cid-1".into(),
+            "https://mcp.expo.dev/mcp".into(),
+            "http://127.0.0.1:43210/callback".into(),
+            "inst-1".into(),
+        )
+        .unwrap();
+        let without_prompt = tx
+            .build_authorize_url(
+                "https://mcp.expo.dev/oauth/authorize",
+                &["mcp:access".into()],
+                false,
+            )
+            .unwrap();
+        assert!(!without_prompt.contains("prompt=select_account"));
+
+        let with_prompt = tx
+            .build_authorize_url(
+                "https://mcp.expo.dev/oauth/authorize",
+                &["mcp:access".into()],
+                true,
+            )
+            .unwrap();
+        assert!(with_prompt.contains("prompt=select_account"));
     }
 }
