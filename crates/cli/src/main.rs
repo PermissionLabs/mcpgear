@@ -19,7 +19,7 @@ use mcpgear_auth::{
     PresenceOutcome, PresencePrompt, build_oauth_http_client,
     collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
     execute_oauth_login_record, is_valid_oauth_scope_token, probe_oauth_discovery,
-    run_oauth_login, sanitize_account_label, sanitize_remote_display,
+    sanitize_account_label, sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -2746,7 +2746,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                         binding.issuer.as_deref(),
                     )
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let rec = run_oauth_login(
+                let uncommitted = execute_oauth_login_record(
                     &oauth_mgr,
                     binding,
                     url,
@@ -2757,6 +2757,14 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                     use_headless_relay,
                     &machine.machine_id,
                     label.as_deref(),
+                )
+                .await?;
+                let rec = commit_login_record_under_config_lock(
+                    paths,
+                    &oauth_mgr,
+                    &srv_id,
+                    uncommitted,
+                    true,
                 )
                 .await?;
                 let label_suffix = rec
@@ -3701,6 +3709,67 @@ async fn revoke_server_oauth_tokens(
     }
 }
 
+async fn commit_login_record_under_config_lock(
+    paths: &McpgearPaths,
+    oauth_mgr: &OAuthFamilyManager,
+    server: &str,
+    record: mcpgear_auth::OAuthFamilyRecord,
+    enforce_root_ownership: bool,
+) -> Result<mcpgear_auth::OAuthFamilyRecord> {
+    let config_lock = lock_config_files(&paths.machine_toml).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let fresh_machine = paths.load_machine_config().map_err(|e| {
+        anyhow::anyhow!(
+            "cannot save OAuth token for '{server}' because its configuration changed or was removed concurrently ({e})"
+        )
+    })?;
+    validate_machine_trust_root(&fresh_machine, &paths.machine_toml, enforce_root_ownership)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "cannot save OAuth token for '{server}' because its configuration changed or was removed concurrently ({e})"
+            )
+        })?;
+    let fresh_catalog = paths.load_catalog().map_err(|e| {
+        anyhow::anyhow!(
+            "cannot save OAuth token for '{server}' because its configuration changed or was removed concurrently ({e})"
+        )
+    })?;
+    let target = resolve_server_oauth_target(server, &fresh_machine, &fresh_catalog).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot save OAuth token for '{server}' because its configuration changed or was removed concurrently ({e})"
+        )
+    })?;
+    let matches_target = match &target {
+        ServerOAuthTarget::ExactFamily(fid) => *fid == record.family_id,
+        ServerOAuthTarget::UnpinnedUnique {
+            issuer,
+            resource,
+            identity_digest,
+            excluded,
+        } => {
+            !excluded.contains(&record.family_id)
+                && record.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                && record.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                && record.identity_digest == *identity_digest
+        }
+    };
+    let binding_origin = fresh_machine
+        .bindings
+        .get(server)
+        .and_then(|b| b.canonical_origin.as_deref())
+        .and_then(|o| parse_canonical_origin(o).ok());
+    let rec_origin = parse_canonical_origin(&record.canonical_origin).ok();
+    let origin_matches = binding_origin.is_some() && binding_origin == rec_origin;
+    if !matches_target || !origin_matches {
+        drop(config_lock);
+        bail!(
+            "cannot save OAuth token for '{server}' because its configuration changed concurrently (token binding mismatch)"
+        );
+    }
+    let committed = oauth_mgr.commit_record(record, None).await?;
+    drop(config_lock);
+    Ok(committed)
+}
+
 struct FinalizedAddOutcome {
     added: Vec<ImportedServerPlan>,
     wrote: bool,
@@ -4323,8 +4392,9 @@ async fn remove_server_and_revoke_oauth_locked(
             Some(spec) if matches!(spec.auth, AuthSpec::Oauth2 { .. }) && has_oauth_binding => {
                 let target = resolve_server_oauth_target(server, &fresh_machine, &fresh_catalog)?;
                 let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
-                let preview_rec = preview_server_oauth_target(&oauth_mgr, &target).await?;
-                Some((oauth_mgr, target, preview_rec))
+                preview_server_oauth_target(&oauth_mgr, &target)
+                    .await?
+                    .map(|rec| (oauth_mgr, rec))
             }
             Some(_) => None,
             None if has_oauth_binding => {
@@ -4340,10 +4410,10 @@ async fn remove_server_and_revoke_oauth_locked(
     };
 
     // Step B: Perform bounded RFC 7009 provider revocation WHILE `config_lock` is held and BEFORE
-    // deleting config or the local token record (zero `oauth-tokens.lock` held). This ensures:
-    // - Concurrent `add` cannot obtain/commit a new token while old grant revocation is in flight.
-    // - Config write errors in Step C preserve the local token record so retry remains possible.
-    if let Some((ref oauth_mgr, _, Some(ref rec))) = pending_oauth {
+    // deleting config or the local token record (zero `oauth-tokens.lock` held). Because `add` and
+    // `auth login` both commit under `config_lock`, neither can obtain/rotate tokens mid-flight,
+    // and config write errors in Step C preserve the local token record so retry remains possible.
+    if let Some((ref oauth_mgr, ref rec)) = pending_oauth {
         oauth_mgr.best_effort_revoke_record(rec).await;
     }
 
@@ -4356,22 +4426,13 @@ async fn remove_server_and_revoke_oauth_locked(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // Step D: Durably delete the local token record only after config removal succeeded.
-    let mut revoked = false;
-    if let Some((oauth_mgr, target, preview_rec)) = pending_oauth {
-        if let Some(removed_rec) = delete_server_oauth_target(&oauth_mgr, &target).await? {
-            let changed_in_flight = preview_rec.as_ref().is_none_or(|p| {
-                p.access_token != removed_rec.access_token
-                    || p.refresh_token != removed_rec.refresh_token
-            });
-            if changed_in_flight {
-                oauth_mgr.best_effort_revoke_record(&removed_rec).await;
-            }
-            revoked = true;
-        } else if preview_rec.is_some() {
-            revoked = true;
-        }
-    }
+    // Step D: Durably delete the previewed local token record only after config removal succeeded.
+    let revoked = if let Some((oauth_mgr, rec)) = pending_oauth {
+        oauth_mgr.delete_family_record(&rec.family_id).await?;
+        true
+    } else {
+        false
+    };
 
     drop(config_lock);
     Ok((report, revoked))
@@ -5513,18 +5574,17 @@ mod tests {
         )
         .unwrap();
 
-        let revoke_started = Arc::new(tokio::sync::Notify::new());
+        let (revoke_started_tx, mut revoke_started_rx) = tokio::sync::watch::channel(false);
         let revoke_done = Arc::new(AtomicBool::new(false));
         let revoke_hits = Arc::new(AtomicUsize::new(0));
         let rev_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rev_port = rev_listener.local_addr().unwrap().port();
-        let started_srv = revoke_started.clone();
         let done_srv = revoke_done.clone();
         let hits_srv = revoke_hits.clone();
         let rev_srv = tokio::spawn(async move {
             while let Ok((mut sock, _)) = rev_listener.accept().await {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
-                started_srv.notify_waiters();
+                let _ = revoke_started_tx.send(true);
                 let mut buf = [0u8; 1024];
                 let _ = sock.read(&mut buf).await;
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -5612,7 +5672,7 @@ mod tests {
         let rem_handle = tokio::spawn(async move {
             remove_server_and_revoke_oauth_locked(&paths_rem, "expo", true, false).await
         });
-        revoke_started.notified().await;
+        revoke_started_rx.wait_for(|v| *v).await.unwrap();
         assert!(
             !revoke_done.load(Ordering::SeqCst),
             "mock provider revoke should still be in flight"
@@ -5690,6 +5750,21 @@ mod tests {
                     && retry_revoked
             );
             assert!(revoke_hits.load(Ordering::SeqCst) > hits_before_retry);
+            assert!(oauth_mgr.list_records().await.unwrap().is_empty());
+
+            // Stale `auth login` finishing after server removal MUST NOT recreate a token record!
+            let stale_login = commit_login_record_under_config_lock(
+                &paths,
+                &oauth_mgr,
+                "expo",
+                make_rec("stale-login-tok"),
+                false,
+            )
+            .await;
+            assert!(
+                stale_login.is_err(),
+                "stale auth login finishing after remove MUST fail without saving a token"
+            );
             assert!(oauth_mgr.list_records().await.unwrap().is_empty());
         }
 
