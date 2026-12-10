@@ -58,8 +58,15 @@ pub trait AgentAdapter {
         !self.target_paths(machine).is_empty()
     }
 
-    /// Primary and optional extra config paths for this agent on the current host.
+    /// Primary and optional extra config paths for this agent on the current host
+    /// (empty when the adapter is disabled).
     fn target_paths(&self, machine: &MachineConfig) -> Vec<PathBuf>;
+
+    /// Primary and optional extra config paths regardless of `enabled`, used to cleanly
+    /// roll back previously managed entries if an adapter is later disabled.
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
+        self.target_paths(machine)
+    }
 
     /// Directory where flat `mcpgear-<server>/SKILL.md` directories are copied.
     fn skills_dir(&self, machine: &MachineConfig) -> PathBuf;

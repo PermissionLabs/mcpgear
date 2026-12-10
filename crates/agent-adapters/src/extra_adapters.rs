@@ -37,6 +37,10 @@ impl AgentAdapter for CursorAdapter {
         if !machine.adapters.cursor.enabled {
             return Vec::new();
         }
+        self.configured_paths(machine)
+    }
+
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let primary = machine
             .adapters
@@ -118,6 +122,10 @@ impl AgentAdapter for GeminiCliAdapter {
         if !machine.adapters.gemini_cli.enabled {
             return Vec::new();
         }
+        self.configured_paths(machine)
+    }
+
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let primary = machine
             .adapters
@@ -210,6 +218,10 @@ impl AgentAdapter for OpenCodeAdapter {
         if !machine.adapters.opencode.enabled {
             return Vec::new();
         }
+        self.configured_paths(machine)
+    }
+
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let primary = machine
             .adapters
@@ -302,6 +314,10 @@ impl AgentAdapter for WindsurfAdapter {
         if !machine.adapters.windsurf.enabled {
             return Vec::new();
         }
+        self.configured_paths(machine)
+    }
+
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let primary = machine
             .adapters
@@ -437,6 +453,10 @@ mod tests {
         assert_eq!(parsed["theme"], json!("Default"));
         assert!(parsed["mcpServers"]["user-gemini-tool"].is_object());
         assert!(parsed["mcpServers"]["playwright"].is_object());
+        GeminiCliAdapter.rollback_target(&gemini_path, &mut st, false).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&gemini_path).unwrap()).unwrap();
+        assert!(after["mcpServers"]["user-gemini-tool"].is_object());
+        assert!(after["mcpServers"].get("playwright").is_none());
 
         // 3. OpenCode (uses `"mcp"` key and `type: "local"` + `command` array!)
         let oc_path = dir.path().join("opencode.json");
@@ -468,5 +488,32 @@ mod tests {
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&ws_path).unwrap()).unwrap();
         assert!(parsed["mcpServers"]["user-windsurf-tool"].is_object());
         assert!(parsed["mcpServers"]["playwright"].is_object());
+        WindsurfAdapter.rollback_target(&ws_path, &mut st, false).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&ws_path).unwrap()).unwrap();
+        assert!(after["mcpServers"]["user-windsurf-tool"].is_object());
+        assert!(after["mcpServers"].get("playwright").is_none());
+
+        // 5. Opt-in adapters remain disabled even when config_path is overridden without `enabled = true`,
+        //    and `"opencode"` deserializes cleanly to `AgentKind::OpenCode`!
+        let parsed_kind: AgentKind = serde_json::from_str("\"opencode\"").unwrap();
+        assert_eq!(parsed_kind, AgentKind::OpenCode);
+        let mc: MachineConfig = serde_json::from_value(json!({
+            "schema_version": 1,
+            "machine_id": "test",
+            "trust_tier": "personal",
+            "max_credential_classes": ["public"],
+            "adapters": {
+                "cursor": {
+                    "config_path": "/tmp/custom-cursor.json"
+                }
+            }
+        }))
+        .unwrap();
+        assert!(!mc.adapters.cursor.enabled);
+        assert!(CursorAdapter.target_paths(&mc).is_empty());
+        assert_eq!(
+            CursorAdapter.configured_paths(&mc),
+            vec![PathBuf::from("/tmp/custom-cursor.json")]
+        );
     }
 }

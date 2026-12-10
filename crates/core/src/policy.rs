@@ -295,10 +295,29 @@ pub fn validate_gateway_hub_config(
             "gateway listen_addr '{ip}' must be a Tailscale CGNAT (100.64.0.0/10) or loopback address"
         )));
     }
+    let mut seen_nodes = BTreeSet::new();
     for (peer_label, peer) in &gw.peers {
-        if peer.node_name.trim().is_empty() {
+        let norm = peer.node_name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty() {
             return Err(PolicyError::InvalidGatewayConfig(format!(
                 "gateway peer '{peer_label}' must specify a non-empty enrolled node_name"
+            )));
+        }
+        if !seen_nodes.insert(norm.clone()) {
+            return Err(PolicyError::InvalidGatewayConfig(format!(
+                "duplicate enrolled gateway peer node_name '{norm}'"
+            )));
+        }
+        if let Some(nk) = &peer.node_key
+            && nk.trim().is_empty()
+        {
+            return Err(PolicyError::InvalidGatewayConfig(format!(
+                "gateway peer '{peer_label}' node_key cannot be empty"
+            )));
+        }
+        if peer.max_requests_per_minute == 0 || peer.max_requests_per_minute > 6000 {
+            return Err(PolicyError::InvalidGatewayConfig(format!(
+                "gateway peer '{peer_label}' max_requests_per_minute must be in 1..=6000"
             )));
         }
     }
@@ -828,18 +847,35 @@ fn validate_binding(
                     ),
                 };
             }
+            if let Some(pinned_srv) = &binding.remote_server
+                && pinned_srv != remote_server
+            {
+                return ServerPolicyStatus::BindingInvalid {
+                    reason: format!(
+                        "gateway remote_server '{remote_server}' does not match pinned binding remote_server '{pinned_srv}'"
+                    ),
+                };
+            }
         }
     }
 
     ServerPolicyStatus::Allowed
 }
 
-/// Parses a Tailnet Dev Gateway hub URL: allows `https://`, loopback `http://`,
-/// or `http://` strictly over Tailscale CGNAT (`100.64.0.0/10`) / `.ts.net` (WireGuard encrypted).
+/// Parses a Tailnet Dev Gateway hub URL:
+/// - Rejects userinfo, non-root paths, query strings, and fragments.
+/// - Permits `https://` for any host, or plaintext `http://` STRICTLY for literal loopback
+///   (`127.0.0.1` / `[::1]`) or literal Tailscale CGNAT/ULA IPs (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`).
 pub fn parse_gateway_origin(raw: &str) -> Result<(String, String, u16), String> {
     let parsed = Url::parse(raw).map_err(|e| format!("invalid gateway URL '{raw}': {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("gateway URL must not contain userinfo".into());
+    }
+    if (!parsed.path().is_empty() && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("gateway hub_url must be a bare origin without path, query, or fragment".into());
     }
     let scheme = parsed.scheme().to_ascii_lowercase();
     if scheme != "https" && scheme != "http" {
@@ -849,14 +885,17 @@ pub fn parse_gateway_origin(raw: &str) -> Result<(String, String, u16), String> 
         .host_str()
         .ok_or_else(|| "gateway URL missing host".to_string())?
         .to_ascii_lowercase();
-    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host == "::1";
-    let is_tailnet = host.ends_with(".ts.net")
-        || host
-            .trim_matches(|c| c == '[' || c == ']')
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(is_tailscale_cgnat_ip);
-    if scheme == "http" && !is_loopback && !is_tailnet {
-        return Err("gateway HTTP URLs are only permitted on loopback or Tailscale Tailnet hosts".into());
+    let parsed_ip = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let is_literal_loopback = parsed_ip.is_some_and(|ip| ip.is_loopback());
+    let is_literal_tailnet = parsed_ip.is_some_and(is_tailscale_cgnat_ip);
+    if scheme == "http" && !is_literal_loopback && !is_literal_tailnet {
+        return Err(
+            "plaintext http:// gateway URLs require a literal loopback or Tailscale CGNAT/ULA IP (use https:// for DNS names)"
+                .into(),
+        );
     }
     let port = parsed
         .port_or_known_default()
@@ -959,6 +998,7 @@ mod tests {
                 command: None,
                 argv: None,
                 command_sha256: None,
+                remote_server: None,
             },
         );
         MachineConfig {

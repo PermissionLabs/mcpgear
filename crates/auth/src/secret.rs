@@ -287,6 +287,7 @@ mod tests {
                 command: None,
                 argv: None,
                 command_sha256: None,
+                remote_server: None,
             },
         );
         let machine = MachineConfig {

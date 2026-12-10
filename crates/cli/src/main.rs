@@ -594,7 +594,7 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let quirks_ok = OAuthQuirkRegistry::load_builtin().is_ok();
     let profiles = load_profiles_map(&paths.config_dir);
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let local_ov = load_local_override_strict(&paths.local_override_path())?;
 
     let resolved =
         resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
@@ -735,7 +735,7 @@ async fn cmd_sync(
     let catalog = paths.load_catalog()?;
     let profiles = load_profiles_map(&paths.config_dir);
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let local_ov = load_local_override_strict(&paths.local_override_path())?;
 
     let resolved =
         resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
@@ -752,6 +752,36 @@ async fn cmd_sync(
 
     for adapter in &adapters {
         if !adapter.is_enabled(&machine) {
+            // If this adapter was previously enabled and later disabled, cleanly roll back
+            // any recorded managed targets and prune its mcpgear-* skills!
+            for target in adapter.configured_paths(&machine) {
+                let key = target.display().to_string();
+                let had_managed = state
+                    .targets
+                    .get(&key)
+                    .is_some_and(|t| !t.owned_entries.is_empty());
+                if had_managed && target.exists() {
+                    let rep = adapter.rollback_target(&target, &mut state, dry_run)?;
+                    if !rep.conflicts.is_empty() {
+                        has_conflicts = true;
+                    }
+                    if !dry_run && rep.wrote {
+                        state.save(&paths.managed_state_path())?;
+                    }
+                    reports.push(rep);
+                }
+            }
+            let sdir = adapter.skills_dir(&machine);
+            if sdir.exists() {
+                let _ = materialize_mode_b(
+                    &machine,
+                    &paths.materialized_dir,
+                    &[(adapter.kind(), sdir)],
+                    &BTreeMap::new(),
+                    &ApprovalsStore::default(),
+                    dry_run,
+                );
+            }
             continue;
         }
         provider_skill_dirs.push((adapter.kind(), adapter.skills_dir(&machine)));
@@ -766,6 +796,11 @@ async fn cmd_sync(
             )?;
             if !rep.conflicts.is_empty() {
                 has_conflicts = true;
+            }
+            // Persist ownership immediately after each target write so a later failure
+            // cannot orphan installed entries!
+            if !dry_run && rep.wrote {
+                state.save(&paths.managed_state_path())?;
             }
             reports.push(rep);
         }
@@ -833,20 +868,41 @@ fn cmd_adopt(paths: &McpgearPaths, server: &str, agent: AgentKind) -> Result<Exi
         .iter()
         .find(|a| a.kind() == agent)
         .context("unsupported agent")?;
+    if !adapter.is_enabled(&machine) {
+        bail!(
+            "adapter '{:?}' is disabled in machine.toml (enable `[adapters.{}]` first)",
+            agent,
+            agent.as_str().replace('-', "_")
+        );
+    }
 
-    for target in adapter.target_paths(&machine) {
+    let targets = adapter.target_paths(&machine);
+    if targets.is_empty() {
+        bail!("adapter '{:?}' has no configured target paths", agent);
+    }
+
+    let mut newly_adopted = 0usize;
+    for target in targets {
         let key = target.display().to_string();
         let entry = state.targets.entry(key).or_default();
-        // Record placeholder base without copying potential credentials into managed-state.json
-        entry
-            .owned_entries
-            .insert(server.to_string(), json!({"__adopted__": true}));
+        // Idempotent: preserve existing managed baseline if already owned!
+        if !entry.owned_entries.contains_key(server) {
+            // Record placeholder base without copying potential credentials into managed-state.json
+            entry
+                .owned_entries
+                .insert(server.to_string(), json!({"__adopted__": true}));
+            newly_adopted += 1;
+        }
     }
     state.save(&paths.managed_state_path())?;
-    println!(
-        "Adopted '{server}' for {:?}. Run `mcpgear sync --force {server}` to replace with mcpgear proxy entry.",
-        agent
-    );
+    if newly_adopted == 0 {
+        println!("'{server}' is already owned by mcpgear for {:?} (no change).", agent);
+    } else {
+        println!(
+            "Adopted '{server}' for {:?}. Run `mcpgear sync --force {server}` to replace with mcpgear proxy entry.",
+            agent
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -884,7 +940,7 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let catalog = paths.load_catalog()?;
     let profiles = load_profiles_map(&paths.config_dir);
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let local_ov = load_local_override_strict(&paths.local_override_path())?;
     let resolved =
         resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
     if as_json {
@@ -2001,7 +2057,7 @@ fn cmd_permissions_export(
     let catalog = paths.load_catalog()?;
     let profiles = load_profiles_map(&paths.config_dir);
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let local_ov = load_local_override_strict(&paths.local_override_path())?;
     let servers =
         resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
 
@@ -2099,45 +2155,69 @@ fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) -> Res
     let machine = paths.load_machine_config()?;
     let mut state = ManagedState::load(&paths.managed_state_path())?;
     let adapters = default_adapters();
+    let mut has_conflicts = false;
 
     for adapter in &adapters {
-        if !adapter.is_enabled(&machine) {
-            continue;
-        }
-        for target in adapter.target_paths(&machine) {
+        let enabled = adapter.is_enabled(&machine);
+        // Inspect configured_paths even when disabled so previously managed entries are still rolled back!
+        for target in adapter.configured_paths(&machine) {
+            let key = target.display().to_string();
+            let has_state = state
+                .targets
+                .get(&key)
+                .is_some_and(|t| !t.owned_entries.is_empty());
+            if !enabled && !has_state {
+                continue;
+            }
             if target.exists() {
                 let rep = adapter.rollback_target(&target, &mut state, dry_run)?;
+                if !rep.conflicts.is_empty() {
+                    has_conflicts = true;
+                }
+                if !dry_run && rep.wrote {
+                    state.save(&paths.managed_state_path())?;
+                }
                 println!(
-                    "Rollback [{:?}] {} (wrote={}, changes={})",
+                    "Rollback [{:?}] {} (wrote={}, changes={}, conflicts={})",
                     rep.agent,
                     rep.target_path.display(),
                     rep.wrote,
-                    rep.changes.len()
+                    rep.changes.len(),
+                    rep.conflicts.len()
                 );
+                for c in &rep.conflicts {
+                    eprintln!("  CONFLICT: {c:?}");
+                }
             }
         }
         if remove_skills {
             let sdir = adapter.skills_dir(&machine);
-            let mat = materialize_mode_b(
-                &machine,
-                &paths.materialized_dir,
-                &[(adapter.kind(), sdir)],
-                &BTreeMap::new(),
-                &ApprovalsStore::default(),
-                dry_run,
-            )?;
-            println!(
-                "Removed {} mcpgear skills for {:?}",
-                mat.removed_skills.len(),
-                adapter.kind()
-            );
+            if enabled || sdir.exists() {
+                let mat = materialize_mode_b(
+                    &machine,
+                    &paths.materialized_dir,
+                    &[(adapter.kind(), sdir)],
+                    &BTreeMap::new(),
+                    &ApprovalsStore::default(),
+                    dry_run,
+                )?;
+                println!(
+                    "Removed {} mcpgear skills for {:?}",
+                    mat.removed_skills.len(),
+                    adapter.kind()
+                );
+            }
         }
     }
 
     if !dry_run {
         state.save(&paths.managed_state_path())?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(if has_conflicts {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
@@ -2219,15 +2299,26 @@ fn cmd_codegen(
     let catalog = paths.load_catalog()?;
     let profiles = load_profiles_map(&paths.config_dir);
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-    let local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
-    let resolved =
-        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+    let local_ov = load_local_override_strict(&paths.local_override_path())?;
+    let ws_ov = match std::env::current_dir() {
+        Ok(cwd) => load_workspace_overlay_strict(&cwd)?,
+        Err(_) => None,
+    };
+    let resolved = resolve_effective_servers(
+        &machine,
+        &catalog,
+        &profiles,
+        &machine_ov,
+        &local_ov,
+        ws_ov.as_ref(),
+    )?;
     let approvals = ApprovalsStore::load(&paths.approvals_path()).unwrap_or_default();
     let out_dir = out_override
         .map(PathBuf::from)
         .unwrap_or_else(|| paths.materialized_dir.join("sdk"));
 
     let report = generate_sdk_wrappers(&resolved, &approvals, &out_dir, lang, filter_server)?;
+    let missing_filter = filter_server.is_some() && report.written_files.is_empty();
     if as_json {
         println!(
             "{}",
@@ -2238,24 +2329,66 @@ fn cmd_codegen(
                     .iter()
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>(),
+                "removed_files": report
+                    .removed_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
             }))?
+        );
+    } else if missing_filter {
+        eprintln!(
+            "No active Mode B server matched --server '{}'.",
+            filter_server.unwrap_or("")
         );
     } else if report.written_files.is_empty() {
         println!(
-            "No active Mode B servers matched for codegen (out: {}).",
-            out_dir.display()
+            "No active Mode B servers matched for codegen (out: {}, removed: {}).",
+            out_dir.display(),
+            report.removed_files.len()
         );
     } else {
         println!(
-            "Generated {} Mode B SDK wrapper file(s) in {}:",
+            "Generated {} Mode B SDK wrapper file(s) in {} (removed: {}):",
             report.written_files.len(),
-            out_dir.display()
+            out_dir.display(),
+            report.removed_files.len()
         );
         for f in &report.written_files {
             println!("  - {}", f.display());
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(if missing_filter {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn load_local_override_strict(path: &Path) -> Result<LocalOverride> {
+    if !path.exists() {
+        return Ok(LocalOverride::default());
+    }
+    load_yaml::<LocalOverride>(path)
+        .with_context(|| format!("invalid local.override.yaml at {}", path.display()))
+}
+
+fn load_workspace_overlay_strict(cwd: &Path) -> Result<Option<WorkspaceOverlay>> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dir: Option<&Path> = Some(cwd);
+    while let Some(curr) = dir {
+        let candidate = curr.join(".mcpgear.yaml");
+        if candidate.exists() {
+            let parsed = load_yaml::<WorkspaceOverlay>(&candidate)
+                .with_context(|| format!("invalid workspace overlay {}", candidate.display()))?;
+            return Ok(Some(parsed));
+        }
+        if curr.join(".git").exists() || home.as_deref() == Some(curr) {
+            break;
+        }
+        dir = curr.parent();
+    }
+    Ok(None)
 }
 
 fn load_profiles_map(config_dir: &Path) -> BTreeMap<String, ProfileConfig> {

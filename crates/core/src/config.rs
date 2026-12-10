@@ -74,6 +74,7 @@ pub enum AgentKind {
     Antigravity,
     Cursor,
     GeminiCli,
+    #[serde(rename = "opencode", alias = "open-code")]
     OpenCode,
     Windsurf,
 }
@@ -155,8 +156,12 @@ pub struct GatewayHubConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayPeerPolicy {
-    /// Exact enrolled Tailscale DNSName (trailing dot optional) or NodeKey verified via WhoIs.
+    /// Exact enrolled Tailscale DNSName (trailing dot optional) verified via WhoIs.
     pub node_name: String,
+    /// Optional stable Tailscale NodeKey (`nodekey:...`) pinned against WhoIs `Node.Key`
+    /// to prevent DNSName reassignment from inheriting grants.
+    #[serde(default)]
+    pub node_key: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Read-only by default! Must be explicitly `true` to permit non-readonly allowlisted tools.
@@ -165,7 +170,7 @@ pub struct GatewayPeerPolicy {
     /// Explicit map of `server_id -> allowed tool names` exported to this peer.
     #[serde(default)]
     pub allowed_servers: BTreeMap<String, BTreeSet<String>>,
-    /// Sliding-window per-peer rate limit (requests per minute).
+    /// Sliding-window per-peer rate limit (requests per minute; bounded 1..=6000).
     #[serde(default = "default_gateway_rpm")]
     pub max_requests_per_minute: u32,
 }
@@ -203,7 +208,7 @@ pub struct EnvAllowlist {
     pub vars: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdapterMachineConfigs {
     #[serde(default)]
@@ -212,37 +217,29 @@ pub struct AdapterMachineConfigs {
     pub codex: ProviderMachineConfig,
     #[serde(default)]
     pub antigravity: ProviderMachineConfig,
-    #[serde(default = "disabled_provider_config")]
-    pub cursor: ProviderMachineConfig,
-    #[serde(default = "disabled_provider_config")]
-    pub gemini_cli: ProviderMachineConfig,
-    #[serde(default = "disabled_provider_config")]
-    pub opencode: ProviderMachineConfig,
-    #[serde(default = "disabled_provider_config")]
-    pub windsurf: ProviderMachineConfig,
+    #[serde(default)]
+    pub cursor: OptInProviderMachineConfig,
+    #[serde(default)]
+    pub gemini_cli: OptInProviderMachineConfig,
+    #[serde(default)]
+    pub opencode: OptInProviderMachineConfig,
+    #[serde(default)]
+    pub windsurf: OptInProviderMachineConfig,
 }
 
-impl Default for AdapterMachineConfigs {
-    fn default() -> Self {
-        Self {
-            claude: ProviderMachineConfig::default(),
-            codex: ProviderMachineConfig::default(),
-            antigravity: ProviderMachineConfig::default(),
-            cursor: disabled_provider_config(),
-            gemini_cli: disabled_provider_config(),
-            opencode: disabled_provider_config(),
-            windsurf: disabled_provider_config(),
-        }
-    }
-}
-
-fn disabled_provider_config() -> ProviderMachineConfig {
-    ProviderMachineConfig {
-        enabled: false,
-        config_path: None,
-        skills_dir: None,
-        extra_config_paths: Vec::new(),
-    }
+/// Opt-in extra-editor adapter config whose `enabled` ALWAYS defaults to `false`,
+/// even when a `[adapters.<editor>]` table overrides `config_path` or `skills_dir`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptInProviderMachineConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub skills_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_config_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +295,9 @@ pub struct ServerBinding {
     pub argv: Option<Vec<String>>,
     #[serde(default)]
     pub command_sha256: Option<String>,
+    /// Optional pinned remote server ID for `TransportSpec::Gateway` bindings.
+    #[serde(default)]
+    pub remote_server: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

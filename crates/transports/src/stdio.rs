@@ -29,6 +29,10 @@ pub enum TransportError {
     Rpc { code: i64, message: String },
     #[error("HTTP authentication rejected ({status}): {body}")]
     AuthRejected { status: u16, body: String },
+    #[error("gateway policy denied ({status}): {body}")]
+    PolicyDenied { status: u16, body: String },
+    #[error("gateway rejected invalid arguments ({status}): {body}")]
+    InvalidArguments { status: u16, body: String },
     #[error("HTTP transport error: {0}")]
     Http(String),
     #[error("upstream JSON-RPC line exceeded safety limit ({0} bytes)")]

@@ -78,6 +78,7 @@ pub(crate) struct DaemonState {
     profiles: BTreeMap<String, ProfileConfig>,
     machine_overlay: MachineGitOverlay,
     http_client: Client,
+    gateway_http_client: Client,
     oauth: OAuthFamilyManager,
     presence: HumanPresenceGate,
     tickets: Mutex<ConfirmTicketStore>,
@@ -89,10 +90,10 @@ pub(crate) struct DaemonState {
     active_connections: AtomicUsize,
 }
 
-struct ActiveConnGuard(Arc<DaemonState>);
+pub(crate) struct ActiveConnGuard(Arc<DaemonState>);
 
 impl ActiveConnGuard {
-    fn enter(state: Arc<DaemonState>) -> Self {
+    pub(crate) fn enter(state: Arc<DaemonState>) -> Self {
         state.active_connections.fetch_add(1, Ordering::AcqRel);
         Self(state)
     }
@@ -290,7 +291,7 @@ impl DaemonState {
         );
         let _ = store.save(&self.cfg.paths.approvals_path());
     }
-    async fn touch_activity(&self) {
+    pub(crate) async fn touch_activity(&self) {
         self.last_activity_epoch
             .store(Utc::now().timestamp() as u64, Ordering::Relaxed);
     }
@@ -323,7 +324,7 @@ pub(crate) struct GatewayToolDispatch<'a> {
     pub(crate) server_id: &'a str,
     pub(crate) tool_name: &'a str,
     pub(crate) arguments: Value,
-    pub(crate) allow_write: bool,
+    pub(crate) peer: &'a crate::gateway::AuthenticatedPeer,
     pub(crate) peer_audit_tag: &'a str,
     pub(crate) started: Instant,
 }
@@ -332,7 +333,8 @@ pub(crate) struct GatewayToolDispatch<'a> {
 impl DaemonState {
     /// Narrow-only live reload of `[gateway]` from `machine.toml`.
     /// Revocations (`enabled = false`, removed peers/servers/tools, lowered rate limits,
-    /// `allow_write: true -> false`) take effect immediately; widening changes require a restart.
+    /// `allow_write: true -> false`, newly tightened `required_tailnet` or `node_key`) take effect
+    /// immediately; widening changes require a restart.
     pub(crate) fn reload_gateway_config(&self) -> Result<GatewayHubConfig, String> {
         let base_gw = self
             .machine
@@ -351,8 +353,25 @@ impl DaemonState {
         mcpgear_core::policy::validate_gateway_hub_config(&reloaded_machine, reloaded_gw)
             .map_err(|e| e.to_string())?;
 
-        // Intersect reloaded peers with startup peers (narrow-only!)
+        // Intersect reloaded config with startup config (narrow-only!)
         let mut effective = base_gw.clone();
+        // Tighten `required_tailnet` if live adds one; NEVER allow live to drop or change startup's pin!
+        effective.required_tailnet = match (&base_gw.required_tailnet, &reloaded_gw.required_tailnet)
+        {
+            (None, Some(live_tn)) => Some(live_tn.clone()),
+            (Some(base_tn), Some(live_tn))
+                if base_tn
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(live_tn.trim_end_matches('.')) =>
+            {
+                Some(base_tn.clone())
+            }
+            (Some(_), _) => {
+                return Err("live machine.toml attempted to weaken or alter required_tailnet".into());
+            }
+            (None, None) => None,
+        };
+
         effective.peers.clear();
         for (peer_label, base_peer) in &base_gw.peers {
             let Some(live_peer) = reloaded_gw.peers.get(peer_label) else {
@@ -368,6 +387,13 @@ impl DaemonState {
             {
                 continue;
             }
+            // Narrow-only `node_key` pin: allow adding a key live, NEVER removing or changing one!
+            let effective_node_key = match (&base_peer.node_key, &live_peer.node_key) {
+                (None, Some(lk)) => Some(lk.clone()),
+                (Some(bk), Some(lk)) if bk.trim() == lk.trim() => Some(bk.clone()),
+                (Some(_), _) => continue,
+                (None, None) => None,
+            };
             let mut narrowed_servers = BTreeMap::new();
             for (srv_id, base_tools) in &base_peer.allowed_servers {
                 if let Some(live_tools) = live_peer.allowed_servers.get(srv_id) {
@@ -385,6 +411,7 @@ impl DaemonState {
                 peer_label.clone(),
                 GatewayPeerPolicy {
                     node_name: base_peer.node_name.clone(),
+                    node_key: effective_node_key,
                     enabled: true,
                     allow_write: base_peer.allow_write && live_peer.allow_write,
                     max_requests_per_minute: base_peer
@@ -395,6 +422,58 @@ impl DaemonState {
             );
         }
         Ok(effective)
+    }
+
+    /// Rejects gateway export if any bound secret for this server was too short (< 12 bytes)
+    /// to be safely registered in the egress scrubber.
+    async fn ensure_no_short_secrets_for_gateway(&self, server_id: &str) -> Result<(), (u16, String)> {
+        let scrubber = self.scrubber.read().await;
+        let has_short = scrubber
+            .short_secret_warnings()
+            .iter()
+            .any(|w| w.contains(&format!("'{server_id}'")) || w.contains(server_id));
+        if has_short {
+            return Err((
+                403,
+                format!(
+                    "server '{server_id}' has a bound secret shorter than 12 bytes and cannot be exported over Tailnet Gateway"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Gateway catalog integrity check: NEVER trusts stale/drifted fallback annotations!
+    /// Returns `Ok(Some(lock))` ONLY when a signed lockfile matches the live catalog verbatim.
+    /// Returns `Err` if a signed lockfile exists and has drifted (or if `Enforce` has no lock).
+    async fn verify_live_catalog_for_gateway(
+        &self,
+        srv: &ResolvedServer,
+        live: &CatalogSnapshot,
+    ) -> Result<Option<SignedCatalogLock>, String> {
+        let lock_path = lockfile_path(&self.cfg.paths.locks_dir(), &srv.id);
+        let signed_lock = load_signed_lock(&lock_path)
+            .map_err(|e| format!("failed to load signed lockfile for '{}': {e}", srv.id))?;
+        match evaluate_catalog_integrity(
+            CatalogIntegrityMode::Enforce,
+            &srv.id,
+            live,
+            signed_lock.as_ref(),
+            &self.machine.approver_keys,
+        ) {
+            IntegrityVerdict::Verified { lock } => Ok(lock),
+            IntegrityVerdict::Warning { reason, .. } | IntegrityVerdict::Blocked { reason } => {
+                // If NO lockfile exists and server isn't `Enforce`, return `None` (so read-only peers
+                // cannot trust unsigned readOnlyHint; only write-enabled peers can proceed unless
+                // live metadata declares destructiveHint). If a lockfile DOES exist and drifted,
+                // ALWAYS block!
+                if signed_lock.is_none() && srv.catalog_integrity != CatalogIntegrityMode::Enforce {
+                    Ok(None)
+                } else {
+                    Err(reason)
+                }
+            }
+        }
     }
 
     pub(crate) async fn gateway_list_tools(
@@ -416,6 +495,18 @@ impl DaemonState {
                 "gateway structurally blocks personal/prod credential classes".into(),
             ));
         }
+        if matches!(
+            srv.transport,
+            TransportSpec::Stdio {
+                lifecycle: StdioLifecycle::Stateful,
+                ..
+            }
+        ) {
+            return Err((
+                403,
+                "stateful stdio servers cannot be exported over Tailnet Gateway".into(),
+            ));
+        }
         if matches!(srv.transport, TransportSpec::Gateway { .. }) {
             return Err((
                 403,
@@ -427,6 +518,7 @@ impl DaemonState {
             .resolve_server_secrets(srv)
             .await
             .map_err(|e| (502, e))?;
+        self.ensure_no_short_secrets_for_gateway(server_id).await?;
 
         let live_snap = match &srv.transport {
             TransportSpec::Stdio { command, args, .. } => {
@@ -460,18 +552,27 @@ impl DaemonState {
             }
         };
 
-        let (verified_lock, _) = verify_live_catalog_for_server(self, srv, &live_snap)
+        let verified_lock = self
+            .verify_live_catalog_for_gateway(srv, &live_snap)
             .await
             .map_err(|e| (403, format!("catalog integrity check failed: {e}")))?;
 
         let mut out = Vec::new();
         for tool in live_snap.tools.values() {
-            if !peer_allowed_tools.contains(&tool.name) {
+            if !is_safe_tool_name(&tool.name)
+                || tool.name.starts_with("mcpgear_")
+                || !peer_allowed_tools.contains(&tool.name)
+            {
                 continue;
             }
             let locked_tool = verified_lock
                 .as_ref()
                 .and_then(|l| l.snapshot.tools.get(&tool.name));
+            let live_destructive = tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.destructive_hint)
+                == Some(true);
             if crate::gateway::check_gateway_tool_eligibility(
                 srv.credential_class,
                 &tool.name,
@@ -479,6 +580,7 @@ impl DaemonState {
                 &srv.confirm_tools,
                 &srv.deny_tools,
                 locked_tool,
+                live_destructive,
                 peer_allow_write,
             )
             .is_ok()
@@ -581,6 +683,11 @@ impl DaemonState {
                 return Err((502, e));
             }
         };
+        if let Err(err_pair) = self.ensure_no_short_secrets_for_gateway(req.server_id).await {
+            let scrubber = self.scrubber.read().await;
+            audit_err(&scrubber, "short_secret_blocked", 3);
+            return Err(err_pair);
+        }
 
         let call_res = match &srv.transport {
             TransportSpec::Stdio { command, args, .. } => {
@@ -628,6 +735,12 @@ impl DaemonState {
                 };
                 self.gateway_pre_dispatch_check(srv, &req, &live_snap)
                     .await?;
+                // Audit dispatch start BEFORE invoking upstream so even a hard disconnect/timeout
+                // leaves an immutable peer-attributed record!
+                {
+                    let scrubber = self.scrubber.read().await;
+                    audit_err(&scrubber, "dispatch_started", 0);
+                }
                 let res = guard
                     .call_tool(req.tool_name, req.arguments.clone(), self.cfg.call_timeout)
                     .await;
@@ -658,6 +771,10 @@ impl DaemonState {
                 };
                 self.gateway_pre_dispatch_check(srv, &req, &live_snap)
                     .await?;
+                {
+                    let scrubber = self.scrubber.read().await;
+                    audit_err(&scrubber, "dispatch_started", 0);
+                }
                 http.call_tool(req.tool_name, req.arguments.clone(), self.cfg.call_timeout)
                     .await
             }
@@ -708,6 +825,67 @@ impl DaemonState {
         req: &GatewayToolDispatch<'_>,
         live_snap: &CatalogSnapshot,
     ) -> Result<(), (u16, String)> {
+        // 0. Re-check LIVE peer grant & server policy IMMEDIATELY before dispatch
+        //    (closes the queued-call-after-revocation race!)
+        let live_gw = match self.reload_gateway_config() {
+            Ok(g) => g,
+            Err(_) => {
+                let scrubber = self.scrubber.read().await;
+                append_audit_event(
+                    &self.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    None,
+                    Some(req.peer_audit_tag),
+                    "tailnet_gateway",
+                    req.server_id,
+                    req.tool_name,
+                    "live_gateway_policy_failed_closed",
+                    3,
+                    req.started.elapsed().as_millis(),
+                );
+                return Err((403, "gateway policy reload failed closed".into()));
+            }
+        };
+        let (_, live_peer_policy) = match crate::gateway::match_enrolled_peer(&live_gw, req.peer) {
+            Ok(p) => p,
+            Err(reason) => {
+                let scrubber = self.scrubber.read().await;
+                append_audit_event(
+                    &self.cfg.paths.audit_log_path(),
+                    &scrubber,
+                    None,
+                    Some(req.peer_audit_tag),
+                    "tailnet_gateway",
+                    req.server_id,
+                    req.tool_name,
+                    "peer_revoked_before_dispatch",
+                    3,
+                    req.started.elapsed().as_millis(),
+                );
+                return Err((403, reason.into()));
+            }
+        };
+        if !live_peer_policy
+            .allowed_servers
+            .get(req.server_id)
+            .is_some_and(|tools| tools.contains(req.tool_name))
+        {
+            let scrubber = self.scrubber.read().await;
+            append_audit_event(
+                &self.cfg.paths.audit_log_path(),
+                &scrubber,
+                None,
+                Some(req.peer_audit_tag),
+                "tailnet_gateway",
+                req.server_id,
+                req.tool_name,
+                "tool_revoked_before_dispatch",
+                3,
+                req.started.elapsed().as_millis(),
+            );
+            return Err((403, "tool grant revoked prior to dispatch".into()));
+        }
+
         // 1. Validate required schema arguments BEFORE dispatch
         if let Some(live_tool) = live_snap.tools.get(req.tool_name)
             && let Some(req_keys) = live_tool.input_schema.get("required").and_then(Value::as_array)
@@ -740,8 +918,8 @@ impl DaemonState {
             }
         }
 
-        // 2. Verify live catalog integrity
-        let (verified_lock, _) = match verify_live_catalog_for_server(self, srv, live_snap).await {
+        // 2. Verify live catalog integrity (NEVER trusts drifted fallback annotations!)
+        let verified_lock = match self.verify_live_catalog_for_gateway(srv, live_snap).await {
             Ok(v) => v,
             Err(reason) => {
                 let scrubber = self.scrubber.read().await;
@@ -761,10 +939,16 @@ impl DaemonState {
             }
         };
 
-        // 3. Enforce dev-only, non-confirm, and read-only-by-default risk tier
+        // 3. Enforce dev-only, non-confirm, live destructiveHint tightening, and fresh allow_write
         let locked_tool = verified_lock
             .as_ref()
             .and_then(|l| l.snapshot.tools.get(req.tool_name));
+        let live_destructive = live_snap
+            .tools
+            .get(req.tool_name)
+            .and_then(|t| t.annotations.as_ref())
+            .and_then(|a| a.destructive_hint)
+            == Some(true);
         if let Err(reason) = crate::gateway::check_gateway_tool_eligibility(
             srv.credential_class,
             req.tool_name,
@@ -772,7 +956,8 @@ impl DaemonState {
             &srv.confirm_tools,
             &srv.deny_tools,
             locked_tool,
-            req.allow_write,
+            live_destructive,
+            live_peer_policy.allow_write,
         ) {
             let scrubber = self.scrubber.read().await;
             append_audit_event(
@@ -879,6 +1064,13 @@ pub async fn run_daemon(
         .redirect(reqwest::redirect::Policy::none())
         .pool_idle_timeout(Duration::from_secs(90))
         .build()?;
+    // Dedicated direct client for Tailnet Dev Gateway (`no_proxy()` ensures HTTP(S)_PROXY env
+    // vars can NEVER intercept plaintext Tailnet tool arguments!).
+    let gateway_http_client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()?;
 
     let idle_exit_secs = cfg.idle_exit_secs;
     let state = Arc::new(DaemonState {
@@ -889,6 +1081,7 @@ pub async fn run_daemon(
         profiles,
         machine_overlay,
         http_client,
+        gateway_http_client,
         oauth,
         presence,
         tickets: Mutex::new(ConfirmTicketStore::default()),
@@ -1831,7 +2024,7 @@ async fn handle_mode_b_call(
             remote_server,
         } => {
             let gw = GatewayMcpSession::new(
-                state.http_client.clone(),
+                state.gateway_http_client.clone(),
                 hub_url.clone(),
                 remote_server.clone(),
             );
@@ -1954,21 +2147,42 @@ async fn handle_transport_failure(
     err: &TransportError,
     started: Instant,
 ) -> DaemonResponse {
-    let is_auth = matches!(err, TransportError::AuthRejected { .. });
-    let exit_code = if is_auth { 4 } else { 6 };
-    let degraded_state = if is_auth {
-        "auth_required"
-    } else {
-        "upstream_unreachable"
+    let (exit_code, degraded_state, audit_outcome, msg_prefix) = match err {
+        TransportError::InvalidArguments { .. } => (
+            2,
+            "invalid_arguments",
+            "gateway_invalid_arguments",
+            "upstream gateway rejected invalid arguments",
+        ),
+        TransportError::PolicyDenied { .. } => (
+            3,
+            "policy_blocked",
+            "gateway_policy_denied",
+            "upstream gateway policy denied request",
+        ),
+        TransportError::AuthRejected { .. } => (
+            4,
+            "auth_required",
+            "upstream_auth_rejected",
+            "upstream rejected credentials",
+        ),
+        _ => (
+            6,
+            "upstream_unreachable",
+            "transport_error",
+            "upstream transport failure (execution outcome unknown — do not auto-replay writes)",
+        ),
     };
     let safe_err = state.scrub_and_cap_error(&err.to_string()).await;
-    state.breakers.lock().await.mark_degraded(
-        server_id,
-        degraded_state,
-        format!(
-            "Ask the user to verify credentials or connectivity for '{server_id}' via `mcpgear doctor`."
-        ),
-    );
+    if exit_code != 2 {
+        state.breakers.lock().await.mark_degraded(
+            server_id,
+            degraded_state,
+            format!(
+                "Ask the user to verify credentials or connectivity for '{server_id}' via `mcpgear doctor`."
+            ),
+        );
+    }
     let scrubber = state.scrubber.read().await;
     append_audit_event(
         &state.cfg.paths.audit_log_path(),
@@ -1978,23 +2192,13 @@ async fn handle_transport_failure(
         "mode_b",
         server_id,
         tool_name,
-        if is_auth {
-            "upstream_auth_rejected"
-        } else {
-            "transport_error"
-        },
+        audit_outcome,
         exit_code,
         started.elapsed().as_millis(),
     );
     DaemonResponse::Error {
         exit_code,
-        message: if is_auth {
-            format!("upstream rejected credentials: {safe_err}")
-        } else {
-            format!(
-                "upstream transport failure (execution outcome unknown — do not auto-replay writes): {safe_err}"
-            )
-        },
+        message: format!("{msg_prefix}: {safe_err}"),
         hint: None,
     }
 }
@@ -2849,7 +3053,7 @@ async fn handle_snapshot_catalog(
             remote_server,
         } => {
             let gw = GatewayMcpSession::new(
-                state.http_client.clone(),
+                state.gateway_http_client.clone(),
                 hub_url.clone(),
                 remote_server.clone(),
             );
@@ -2956,7 +3160,7 @@ async fn connect_native_upstream(
                         remote_server,
                     } => {
                         let gw = GatewayMcpSession::new(
-                            state.http_client.clone(),
+                            state.gateway_http_client.clone(),
                             hub_url.clone(),
                             remote_server.clone(),
                         );
@@ -3215,35 +3419,45 @@ async fn handle_native_proxy_stream(
                             }
                             NativeUpstream::Degraded => None,
                         };
-                        if let Some(Ok(snap)) = live_snap_res {
-                            match verify_live_catalog_for_server(&state, s, &snap).await {
-                                Err(reason) => {
-                                    let resp_err = JsonRpcResponse::err(
-                                        req_id,
-                                        -32005,
-                                        format!("catalog integrity check failed: {reason}"),
-                                        None,
-                                    );
-                                    let out_line = serde_json::to_string(&resp_err).unwrap_or_default();
-                                    write_half.write_all(out_line.as_bytes()).await?;
-                                    write_half.write_all(b"\n").await?;
-                                    write_half.flush().await?;
-                                    continue;
+                        // CRITICAL (fail-closed): Enforce live catalog integrity & signed destructive
+                        // confirm-tier BEFORE dispatch! If pre-call `tools/list` fails, NEVER fall
+                        // through to `call_tool`!
+                        match live_snap_res {
+                            Some(Err(e)) => {
+                                if let NativeUpstream::Stdio(mut sess) =
+                                    std::mem::replace(&mut upstream, NativeUpstream::Degraded)
+                                {
+                                    sess.shutdown().await;
                                 }
-                                Ok((verified_lock, _)) => {
-                                    let is_destructive = verified_lock
-                                        .as_ref()
-                                        .and_then(|l| l.snapshot.tools.get(tool_name))
-                                        .and_then(|lt| lt.annotations.as_ref())
-                                        .and_then(|a| a.destructive_hint)
-                                        == Some(true);
-                                    if is_destructive {
+                                let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                                state.breakers.lock().await.mark_degraded(
+                                    server_id,
+                                    "upstream_unreachable",
+                                    format!(
+                                        "Pre-dispatch catalog verification failed for '{server_id}' ({safe})."
+                                    ),
+                                );
+                                let resp_err = JsonRpcResponse::err(
+                                    req_id,
+                                    -32005,
+                                    format!(
+                                        "pre-dispatch catalog verification failed (call aborted): {safe}"
+                                    ),
+                                    None,
+                                );
+                                let out_line = serde_json::to_string(&resp_err).unwrap_or_default();
+                                write_half.write_all(out_line.as_bytes()).await?;
+                                write_half.write_all(b"\n").await?;
+                                write_half.flush().await?;
+                                continue;
+                            }
+                            Some(Ok(snap)) => {
+                                match verify_live_catalog_for_server(&state, s, &snap).await {
+                                    Err(reason) => {
                                         let resp_err = JsonRpcResponse::err(
                                             req_id,
-                                            -32003,
-                                            format!(
-                                                "tool '{tool_name}' is confirm-tier (destructiveHint) and cannot be called via native proxy; use Mode B `mcpgear call` with human approval"
-                                            ),
+                                            -32005,
+                                            format!("catalog integrity check failed: {reason}"),
                                             None,
                                         );
                                         let out_line =
@@ -3253,8 +3467,33 @@ async fn handle_native_proxy_stream(
                                         write_half.flush().await?;
                                         continue;
                                     }
+                                    Ok((verified_lock, _)) => {
+                                        let is_destructive = verified_lock
+                                            .as_ref()
+                                            .and_then(|l| l.snapshot.tools.get(tool_name))
+                                            .and_then(|lt| lt.annotations.as_ref())
+                                            .and_then(|a| a.destructive_hint)
+                                            == Some(true);
+                                        if is_destructive {
+                                            let resp_err = JsonRpcResponse::err(
+                                                req_id,
+                                                -32003,
+                                                format!(
+                                                    "tool '{tool_name}' is confirm-tier (destructiveHint) and cannot be called via native proxy; use Mode B `mcpgear call` with human approval"
+                                                ),
+                                                None,
+                                            );
+                                            let out_line =
+                                                serde_json::to_string(&resp_err).unwrap_or_default();
+                                            write_half.write_all(out_line.as_bytes()).await?;
+                                            write_half.write_all(b"\n").await?;
+                                            write_half.flush().await?;
+                                            continue;
+                                        }
+                                    }
                                 }
                             }
+                            None => {}
                         }
                         let call_res = match &mut upstream {
                             NativeUpstream::Stdio(sess) => {
@@ -4158,6 +4397,7 @@ required_tailnet = "example.ts.net"
 
 [gateway.peers.worker1]
 node_name = "worker-1.example.ts.net"
+node_key = "nodekey:worker1-pinned-key"
 enabled = {peer_enabled}
 allow_write = false
 max_requests_per_minute = {max_rpm}
@@ -4166,7 +4406,7 @@ allowed_servers = {{ gw-dev = ["read_issue", "write_comment", "delete_project"] 
                 mock_server.display()
             )
         };
-        std::fs::write(&machine_toml_path, make_machine_toml(true, 6)).unwrap();
+        std::fs::write(&machine_toml_path, make_machine_toml(true, 10)).unwrap();
 
         let catalog_yaml = format!(
             r#"apiVersion: mcpgear/v1alpha1
@@ -4232,6 +4472,7 @@ servers:
             profiles: BTreeMap::new(),
             machine_overlay: MachineGitOverlay::default(),
             http_client: http_client.clone(),
+            gateway_http_client: http_client.clone(),
             oauth: OAuthFamilyManager::new(paths.oauth_tokens_path()).unwrap(),
             presence: HumanPresenceGate::from_machine(&machine),
             tickets: Mutex::new(ConfirmTicketStore::default()),
@@ -4284,16 +4525,7 @@ servers:
             .unwrap();
         let hub_url = format!("http://{bound_addr}");
 
-        // 1. Non-exported endpoint MUST return 404
-        let bad_ep = http_client
-            .post(format!("{hub_url}/v1/gateway/resources/read"))
-            .json(&json!({"server": "gw-dev"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_ep.status().as_u16(), 404);
-
-        // 2. Unauthenticated peer MUST be rejected with 403 even with spoofed headers!
+        // 1. Unauthenticated peer MUST be rejected with 403 BEFORE reading body even with spoofed headers!
         let unauth = http_client
             .post(format!("{hub_url}/v1/gateway/tools/list"))
             .header("X-Tailscale-Node", "worker-1.example.ts.net")
@@ -4304,10 +4536,11 @@ servers:
             .unwrap();
         assert_eq!(unauth.status().as_u16(), 403);
 
-        // 3. Wrong-tailnet peer MUST be rejected with 403
+        // 2. Wrong-tailnet peer MUST be rejected with 403
         *whois_state.lock().await = Ok(AuthenticatedPeer {
             node_name: "worker-1.evil.ts.net".into(),
             tailnet: "evil.ts.net".into(),
+            node_key: Some("nodekey:worker1-pinned-key".into()),
             user_login: None,
         });
         let wrong_tn = http_client
@@ -4318,12 +4551,59 @@ servers:
             .unwrap();
         assert_eq!(wrong_tn.status().as_u16(), 403);
 
-        // 4. Enrolled read-only peer: tools/list returns ONLY read_issue (confirm & write filtered!)
+        // 3. Matching DNSName with wrong NodeKey MUST be rejected with 403
         *whois_state.lock().await = Ok(AuthenticatedPeer {
             node_name: "worker-1.example.ts.net".into(),
             tailnet: "example.ts.net".into(),
+            node_key: Some("nodekey:reassigned-impostor".into()),
+            user_login: None,
+        });
+        let wrong_key = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_key.status().as_u16(), 403);
+
+        // 4. Enrolled read-only peer (exact DNSName + exact NodeKey):
+        *whois_state.lock().await = Ok(AuthenticatedPeer {
+            node_name: "worker-1.example.ts.net".into(),
+            tailnet: "example.ts.net".into(),
+            node_key: Some("nodekey:worker1-pinned-key".into()),
             user_login: Some("ci@example.com".into()),
         });
+
+        // 4a. Non-exported endpoint MUST return 404 (req 1)
+        let bad_ep = http_client
+            .post(format!("{hub_url}/v1/gateway/resources/read"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ep.status().as_u16(), 404);
+
+        // 4b. Browser CSRF defense: Origin header MUST return 403 (req 2)
+        let csrf_origin = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .header("Origin", "https://evil.example")
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_origin.status().as_u16(), 403);
+
+        // 4c. Browser CSRF defense: text/plain Content-Type MUST return 415 (req 3)
+        let csrf_ct = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .header("Content-Type", "text/plain")
+            .body(r#"{"server":"gw-dev"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_ct.status().as_u16(), 415);
+
+        // 4d. tools/list returns ONLY read_issue (confirm & write filtered!) (req 4)
         let gw_client = GatewayMcpSession::new(
             http_client.clone(),
             hub_url.clone(),
@@ -4336,7 +4616,7 @@ servers:
         let names: Vec<&str> = listed.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["read_issue"]);
 
-        // 5. Confirm-tier tool MUST be rejected with 403
+        // 5. Confirm-tier tool MUST be rejected with 403 (req 5)
         let confirm_res = http_client
             .post(format!("{hub_url}/v1/gateway/tools/call"))
             .json(&json!({"server": "gw-dev", "tool": "delete_project", "arguments": {}}))
@@ -4345,7 +4625,7 @@ servers:
             .unwrap();
         assert_eq!(confirm_res.status().as_u16(), 403);
 
-        // 6. Write-tier tool on read-only peer (`allow_write = false`) MUST be rejected with 403
+        // 6. Write-tier tool on read-only peer (`allow_write = false`) MUST be rejected with 403 (req 6)
         let write_res = http_client
             .post(format!("{hub_url}/v1/gateway/tools/call"))
             .json(&json!({"server": "gw-dev", "tool": "write_comment", "arguments": {}}))
@@ -4354,7 +4634,7 @@ servers:
             .unwrap();
         assert_eq!(write_res.status().as_u16(), 403);
 
-        // 7. Missing required argument MUST be rejected with 400 BEFORE dispatch
+        // 7. Missing required argument MUST be rejected with 400 BEFORE dispatch (req 7)
         let missing_arg = http_client
             .post(format!("{hub_url}/v1/gateway/tools/call"))
             .json(&json!({"server": "gw-dev", "tool": "read_issue", "arguments": {}}))
@@ -4363,7 +4643,7 @@ servers:
             .unwrap();
         assert_eq!(missing_arg.status().as_u16(), 400);
 
-        // 8. Valid read-only call via GatewayMcpSession succeeds, SCRUBS secret, and logs peer attribution!
+        // 8. Valid read-only call via GatewayMcpSession succeeds, SCRUBS secret, and logs peer attribution! (req 8)
         let call_ok = gw_client
             .call_tool("read_issue", json!({"id": "DEV-42"}), Duration::from_secs(10))
             .await
@@ -4376,8 +4656,12 @@ servers:
         assert!(audit_text.contains("gateway_peer=worker1(worker-1.example.ts.net)"));
         assert!(audit_text.contains("tailnet_gateway"));
 
-        // 9. Per-peer rate limit (max_requests_per_minute = 6; we used 5 so 1 more ok, then 429!)
-        let _sixth = gw_client
+        // 9. Per-peer rate limit (max_requests_per_minute = 10; req 9 & 10 ok, req 11 -> 429!)
+        let _ninth = gw_client
+            .list_tools(Duration::from_secs(10))
+            .await
+            .unwrap();
+        let _tenth = gw_client
             .list_tools(Duration::from_secs(10))
             .await
             .unwrap();
@@ -4389,7 +4673,20 @@ servers:
             .unwrap();
         assert_eq!(rl_resp.status().as_u16(), 429);
 
-        // 10. Live peer revocation (`enabled = false` in machine.toml) takes effect immediately WITHOUT restart!
+        // 10. Corrupted machine.toml fails closed with 403 WITHOUT leaking path or file contents!
+        std::fs::write(&machine_toml_path, "broken = [ --token=top_secret_value_leak").unwrap();
+        let corrupt_resp = http_client
+            .post(format!("{hub_url}/v1/gateway/tools/list"))
+            .json(&json!({"server": "gw-dev"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(corrupt_resp.status().as_u16(), 403);
+        let corrupt_body = corrupt_resp.text().await.unwrap();
+        assert!(!corrupt_body.contains("top_secret_value_leak"));
+        assert!(!corrupt_body.contains("machine.toml"));
+
+        // 11. Live peer revocation (`enabled = false` in machine.toml) takes effect immediately WITHOUT restart!
         std::fs::write(&machine_toml_path, make_machine_toml(false, 60)).unwrap();
         let revoked_resp = http_client
             .post(format!("{hub_url}/v1/gateway/tools/list"))
