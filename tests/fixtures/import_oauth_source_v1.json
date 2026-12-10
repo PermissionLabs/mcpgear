@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "expoDocs": {
+      "url": "https://mcp.expo.dev/mcp"
+    },
+    "localTool": {
+      "command": "/usr/local/bin/example-mcp",
+      "args": ["--mode", "readonly"]
+    }
+  }
+}

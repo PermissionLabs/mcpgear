@@ -780,23 +780,27 @@ impl OAuthFamilyManager {
         }
     }
 
-    /// Revokes (best-effort RFC 7009) and durably deletes an exact refresh-token family record.
-    pub async fn revoke_and_delete(&self, family_id: &str) -> Result<bool, OAuthError> {
+    /// Durably deletes an exact refresh-token family record under locks without performing network I/O.
+    pub async fn delete_family_record(
+        &self,
+        family_id: &str,
+    ) -> Result<Option<OAuthFamilyRecord>, OAuthError> {
         let fam_lock = self.lock_for_family(family_id).await;
         let _guard = fam_lock.lock().await;
 
-        let rec = {
-            let _fg = self.file_lock.lock().await;
-            let _flock = lock_oauth_store_file(&self.store_path)?;
-            let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
-            let removed = store.families.remove(family_id);
-            if removed.is_some() {
-                store.save_0600(&self.store_path)?;
-            }
-            removed
-        };
+        let _fg = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
+        let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let removed = store.families.remove(family_id);
+        if removed.is_some() {
+            store.save_0600(&self.store_path)?;
+        }
+        Ok(removed)
+    }
 
-        if let Some(r) = rec {
+    /// Revokes (best-effort RFC 7009) and durably deletes an exact refresh-token family record.
+    pub async fn revoke_and_delete(&self, family_id: &str) -> Result<bool, OAuthError> {
+        if let Some(r) = self.delete_family_record(family_id).await? {
             self.best_effort_revoke_record(&r).await;
             Ok(true)
         } else {
@@ -805,9 +809,46 @@ impl OAuthFamilyManager {
     }
 
     /// Atomically checks under `file_lock` + interprocess `flock` that at most ONE non-excluded
-    /// family matches `(issuer, resource, identity_digest)`, removes & persists it if unique,
-    /// fails closed with `OAuthError::AuthRequired` if multiple families match, and invokes
-    /// best-effort RFC 7009 revocation only after releasing the file locks.
+    /// family matches `(issuer, resource, identity_digest)`, removes & persists it if unique
+    /// (without network I/O), and fails closed with `OAuthError::AuthRequired` if multiple match.
+    pub async fn delete_unique_family_excluding(
+        &self,
+        issuer: &str,
+        resource: &str,
+        identity_digest: &str,
+        excluded_family_ids: &BTreeSet<String>,
+    ) -> Result<Option<OAuthFamilyRecord>, OAuthError> {
+        let _fg = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
+        let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let matching_ids: Vec<String> = store
+            .families
+            .values()
+            .filter(|r| {
+                !excluded_family_ids.contains(&r.family_id)
+                    && r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                    && r.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                    && r.identity_digest == identity_digest
+            })
+            .map(|r| r.family_id.clone())
+            .collect();
+        match matching_ids.len() {
+            0 => Ok(None),
+            1 => {
+                let removed = store.families.remove(&matching_ids[0]);
+                if removed.is_some() {
+                    store.save_0600(&self.store_path)?;
+                }
+                Ok(removed)
+            }
+            n => Err(OAuthError::AuthRequired(format!(
+                "ambiguous OAuth binding ({n} families matched {issuer}/{resource}); specify explicit client_id"
+            ))),
+        }
+    }
+
+    /// Atomically checks uniqueness and deletes under lock, then invokes best-effort RFC 7009
+    /// revocation only after releasing the file locks.
     pub async fn revoke_unique_family_excluding(
         &self,
         issuer: &str,
@@ -815,39 +856,10 @@ impl OAuthFamilyManager {
         identity_digest: &str,
         excluded_family_ids: &BTreeSet<String>,
     ) -> Result<bool, OAuthError> {
-        let rec = {
-            let _fg = self.file_lock.lock().await;
-            let _flock = lock_oauth_store_file(&self.store_path)?;
-            let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
-            let matching_ids: Vec<String> = store
-                .families
-                .values()
-                .filter(|r| {
-                    !excluded_family_ids.contains(&r.family_id)
-                        && r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
-                        && r.resource.trim_end_matches('/') == resource.trim_end_matches('/')
-                        && r.identity_digest == identity_digest
-                })
-                .map(|r| r.family_id.clone())
-                .collect();
-            match matching_ids.len() {
-                0 => None,
-                1 => {
-                    let removed = store.families.remove(&matching_ids[0]);
-                    if removed.is_some() {
-                        store.save_0600(&self.store_path)?;
-                    }
-                    removed
-                }
-                n => {
-                    return Err(OAuthError::AuthRequired(format!(
-                        "ambiguous OAuth binding ({n} families matched {issuer}/{resource}); specify explicit client_id"
-                    )));
-                }
-            }
-        };
-
-        if let Some(r) = rec {
+        if let Some(r) = self
+            .delete_unique_family_excluding(issuer, resource, identity_digest, excluded_family_ids)
+            .await?
+        {
             self.best_effort_revoke_record(&r).await;
             Ok(true)
         } else {

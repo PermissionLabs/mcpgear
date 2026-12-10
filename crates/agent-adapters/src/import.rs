@@ -418,6 +418,22 @@ pub fn plan_add_server(
     }
 }
 
+/// Acquires the exclusive advisory config lock (`machine.toml.lock`) shared by
+/// `add`/`import`, `remove`, and atomic OAuth token commit/delete paths.
+pub fn lock_config_files(machine_toml_path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = machine_toml_path.with_extension("toml.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
+    f.lock()
+        .map_err(|e| format!("failed to acquire lock {}: {e}", lock_path.display()))?;
+    Ok(f)
+}
+
 /// Removes a server cleanly from `mcpgear.yaml` and `machine.toml` `[bindings]` under an
 /// exclusive lock with rollback protection.
 pub fn remove_server_from_configs(
@@ -426,25 +442,50 @@ pub fn remove_server_from_configs(
     catalog_yaml_path: &Path,
     dry_run: bool,
 ) -> Result<RemoveServerReport, String> {
+    if dry_run {
+        if !is_safe_server_id(server_id) {
+            return Err(format!("invalid server ID '{server_id}'"));
+        }
+        let raw_toml = std::fs::read_to_string(machine_toml_path)
+            .map_err(|e| format!("failed to read {}: {e}", machine_toml_path.display()))?;
+        let doc: toml_edit::DocumentMut = raw_toml
+            .parse()
+            .map_err(|_| format!("failed to parse {}", machine_toml_path.display()))?;
+        let catalog: CatalogConfig = load_yaml(catalog_yaml_path)
+            .map_err(|e| format!("failed to read {}: {e}", catalog_yaml_path.display()))?;
+        let in_catalog = catalog.servers.contains_key(server_id);
+        let in_bindings = doc
+            .get("bindings")
+            .and_then(toml_edit::Item::as_table)
+            .is_some_and(|t| t.contains_key(server_id));
+        if !in_catalog && !in_bindings {
+            return Err(format!(
+                "server '{server_id}' not found in mcpgear.yaml or machine.toml"
+            ));
+        }
+        return Ok(RemoveServerReport {
+            id: server_id.to_string(),
+            removed_from_catalog: in_catalog,
+            removed_from_bindings: in_bindings,
+            wrote: false,
+        });
+    }
+
+    let config_lock = lock_config_files(machine_toml_path)?;
+    remove_server_from_configs_locked(server_id, machine_toml_path, catalog_yaml_path, &config_lock)
+}
+
+/// Removes a server cleanly from `mcpgear.yaml` and `machine.toml` `[bindings]` while the
+/// caller already holds [`lock_config_files`].
+pub fn remove_server_from_configs_locked(
+    server_id: &str,
+    machine_toml_path: &Path,
+    catalog_yaml_path: &Path,
+    _config_lock: &std::fs::File,
+) -> Result<RemoveServerReport, String> {
     if !is_safe_server_id(server_id) {
         return Err(format!("invalid server ID '{server_id}'"));
     }
-
-    let lock_path = machine_toml_path.with_extension("toml.lock");
-    let lock_file = if dry_run {
-        None
-    } else {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| format!("failed to open lock {}: {e}", lock_path.display()))?;
-        f.lock()
-            .map_err(|e| format!("failed to acquire lock {}: {e}", lock_path.display()))?;
-        Some(f)
-    };
 
     let raw_toml = std::fs::read_to_string(machine_toml_path)
         .map_err(|e| format!("failed to read {}: {e}", machine_toml_path.display()))?;
@@ -461,19 +502,9 @@ pub fn remove_server_from_configs(
         .is_some_and(|t| t.contains_key(server_id));
 
     if !in_catalog && !in_bindings {
-        drop(lock_file);
         return Err(format!(
             "server '{server_id}' not found in mcpgear.yaml or machine.toml"
         ));
-    }
-
-    if dry_run {
-        return Ok(RemoveServerReport {
-            id: server_id.to_string(),
-            removed_from_catalog: in_catalog,
-            removed_from_bindings: in_bindings,
-            wrote: false,
-        });
     }
 
     if in_catalog {
@@ -505,7 +536,6 @@ pub fn remove_server_from_configs(
         return Err(format!("failed to write {}: {e}", machine_toml_path.display()));
     }
 
-    drop(lock_file);
     Ok(RemoveServerReport {
         id: server_id.to_string(),
         removed_from_catalog: in_catalog,
@@ -1353,12 +1383,9 @@ pub fn plan_import_from_file_with_options(
 /// Applies eligible (non-skipped) import plans into `mcpgear.yaml` and `machine.toml`
 /// (re-reading fresh disk state to avoid clobbering concurrent edits during human approval,
 /// writing `mcpgear.yaml` first so a failed write never strands an orphaned binding!).
-pub fn apply_import_plans(
+fn partition_import_plans(
     plans: &[ImportedServerPlan],
-    machine_toml_path: &Path,
-    catalog_yaml_path: &Path,
-    dry_run: bool,
-) -> Result<(Vec<ImportedServerPlan>, Vec<ImportedServerPlan>, bool), String> {
+) -> (Vec<ImportedServerPlan>, Vec<ImportedServerPlan>) {
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
     for p in plans {
@@ -1372,23 +1399,36 @@ pub fn apply_import_plans(
             imported.push(p.clone());
         }
     }
+    (imported, skipped)
+}
 
+pub fn apply_import_plans(
+    plans: &[ImportedServerPlan],
+    machine_toml_path: &Path,
+    catalog_yaml_path: &Path,
+    dry_run: bool,
+) -> Result<(Vec<ImportedServerPlan>, Vec<ImportedServerPlan>, bool), String> {
+    let (imported, skipped) = partition_import_plans(plans);
     if dry_run || imported.is_empty() {
         return Ok((imported, skipped, false));
     }
 
-    // Serialize the two-file read-modify-write across concurrent `mcpgear import` processes.
-    let lock_path = machine_toml_path.with_extension("toml.lock");
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| format!("failed to open import lock {}: {e}", lock_path.display()))?;
-    lock_file
-        .lock()
-        .map_err(|e| format!("failed to acquire import lock {}: {e}", lock_path.display()))?;
+    let config_lock = lock_config_files(machine_toml_path)?;
+    apply_import_plans_locked(plans, machine_toml_path, catalog_yaml_path, &config_lock)
+}
+
+/// Atomically applies non-skipped import plans to `mcpgear.yaml` and `machine.toml` while the
+/// caller already holds [`lock_config_files`].
+pub fn apply_import_plans_locked(
+    plans: &[ImportedServerPlan],
+    machine_toml_path: &Path,
+    catalog_yaml_path: &Path,
+    _config_lock: &std::fs::File,
+) -> Result<(Vec<ImportedServerPlan>, Vec<ImportedServerPlan>, bool), String> {
+    let (imported, mut skipped) = partition_import_plans(plans);
+    if imported.is_empty() {
+        return Ok((imported, skipped, false));
+    }
 
     // Re-read fresh disk state AFTER approval & lock acquisition so concurrent edits are never dropped!
     let raw_toml = std::fs::read_to_string(machine_toml_path)
@@ -1514,7 +1554,6 @@ pub fn apply_import_plans(
         return Err(format!("failed to write {}: {e}", machine_toml_path.display()));
     }
 
-    drop(lock_file);
     Ok((actually_imported, skipped, true))
 }
 
@@ -2171,5 +2210,96 @@ url = "https://dup2.example.com/mcp"
             &machine,
         );
         assert!(bad_cimd_err.is_err());
+    }
+
+    #[test]
+    fn golden_import_oauth_fixture_and_locked_config_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("import_oauth_source_v1.json");
+        std::fs::write(
+            &src_path,
+            include_str!("../../../tests/fixtures/import_oauth_source_v1.json"),
+        )
+        .unwrap();
+
+        let machine_path = tmp.path().join("machine.toml");
+        std::fs::write(
+            &machine_path,
+            "schema_version = 1\nmachine_id = \"mac\"\ntrust_tier = \"personal\"\nmax_credential_classes = [\"public\", \"dev\", \"personal\"]\n",
+        )
+        .unwrap();
+        let catalog_path = tmp.path().join("mcpgear.yaml");
+        let empty_cat = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers: BTreeMap::new(),
+        };
+        std::fs::write(&catalog_path, serde_yaml::to_string(&empty_cat).unwrap()).unwrap();
+        let machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+
+        let plan_res = plan_import_from_file_with_options(
+            AgentKind::Claude,
+            &src_path,
+            &empty_cat,
+            &machine,
+            &ImportOptions {
+                default_class: CredentialClass::Personal,
+                normalize_ids: true,
+                only: BTreeSet::from(["expo-docs".to_string()]),
+                expose: ExposeMode::Native,
+                providers_include: vec![AgentKind::Claude],
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.expo.dev".into(),
+                    resource: Some("https://mcp.expo.dev/mcp".into()),
+                    scopes: vec!["mcp:access".into()],
+                    expected_identity: ExpectedIdentity {
+                        opaque_grant_server: Some("expo-docs".into()),
+                        ..ExpectedIdentity::default()
+                    },
+                    client_id: None,
+                    cimd_url: Some("https://mcpgear.dev/oauth/client.json".into()),
+                    quirk_profile: Some("expo".into()),
+                },
+            },
+        )
+        .unwrap();
+        assert!(plan_res.missing_only.is_empty());
+        assert_eq!(plan_res.plans.len(), 1);
+        assert_eq!(plan_res.plans[0].id, "expo-docs");
+        assert_eq!(plan_res.plans[0].original_id.as_deref(), Some("expoDocs"));
+
+        let lock = lock_config_files(&machine_path).unwrap();
+        let (added, skipped, wrote) =
+            apply_import_plans_locked(&plan_res.plans, &machine_path, &catalog_path, &lock)
+                .unwrap();
+        assert!(wrote);
+        assert_eq!(added.len(), 1);
+        assert!(skipped.is_empty());
+
+        let persisted_cat: CatalogConfig = load_yaml(&catalog_path).unwrap();
+        assert!(matches!(
+            persisted_cat.servers.get("expo-docs").map(|s| &s.auth),
+            Some(AuthSpec::Oauth2 {
+                client_id: None,
+                cimd_url: Some(u),
+                quirk_profile: Some(q),
+                ..
+            }) if u == "https://mcpgear.dev/oauth/client.json" && q == "expo"
+        ));
+        let persisted_machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_path).unwrap()).unwrap();
+        assert!(persisted_machine.bindings.contains_key("expo-docs"));
+
+        let rem =
+            remove_server_from_configs_locked("expo-docs", &machine_path, &catalog_path, &lock)
+                .unwrap();
+        assert!(rem.wrote);
+        assert!(rem.removed_from_catalog);
+        assert!(rem.removed_from_bindings);
+        drop(lock);
+
+        let after_cat: CatalogConfig = load_yaml(&catalog_path).unwrap();
+        assert!(!after_cat.servers.contains_key("expo-docs"));
     }
 }
