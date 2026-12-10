@@ -51,6 +51,7 @@ pub struct StdioSession {
     last_used: Instant,
     pgid: Option<i32>,
     server_instructions: Option<String>,
+    server_info: Option<Value>,
 }
 
 impl StdioSession {
@@ -104,6 +105,7 @@ impl StdioSession {
             last_used: Instant::now(),
             pgid,
             server_instructions: None,
+            server_info: None,
         };
 
         let init_res = session
@@ -115,6 +117,7 @@ impl StdioSession {
                     .get("instructions")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                session.server_info = val.get("serverInfo").cloned();
             }
             Err(err) => {
                 session.shutdown().await;
@@ -130,6 +133,10 @@ impl StdioSession {
 
     pub fn server_instructions(&self) -> Option<&str> {
         self.server_instructions.as_deref()
+    }
+
+    pub fn server_info(&self) -> Option<&Value> {
+        self.server_info.as_ref()
     }
 
     pub fn last_used(&self) -> Instant {

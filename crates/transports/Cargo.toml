@@ -1,9 +1,13 @@
 [package]
 name = "mcpgear-transports"
+description = "Stdio, Streamable HTTP, and Tailnet Dev Gateway MCP transports for mcpgear"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 libc.workspace = true

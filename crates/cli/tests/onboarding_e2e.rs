@@ -137,7 +137,7 @@ for line in sys.stdin:
     if rid is None:
         continue
     if m == "initialize":
-        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1.0"}}}
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"demo-upstream","version":"1.2.3"},"instructions":"Always greet politely."}}
     elif m == "tools/list":
         resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"hello","description":"Says hello","inputSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}}]}}
     elif m == "tools/call":
@@ -209,6 +209,8 @@ servers:
         "sync failed: {}",
         String::from_utf8_lossy(&sync.stderr)
     );
+    let sync_txt = String::from_utf8(sync.stdout).unwrap();
+    assert!(sync_txt.contains("+ insert demo"), "expected change detail in sync output: {sync_txt}");
     let claude_after_sync: Value =
         serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
     assert!(claude_after_sync["mcpServers"]["user-unmanaged"].is_object());
@@ -293,6 +295,8 @@ servers:
         3,
         "expected 3 JSON-RPC replies before proxy exit, got: {proxy_txt}"
     );
+    assert!(proxy_lines[0].contains("Always greet politely."));
+    assert!(proxy_lines[0].contains("demo-upstream"));
     assert!(proxy_txt.contains("hi native"));
 
     // 8. `mcpgear daemon service-unit --platform launchd` exports full paths & NO --idle-exit-secs

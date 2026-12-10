@@ -1,9 +1,13 @@
 [package]
 name = "mcpgear-daemon"
+description = "Local UDS daemon, circuit-breaking native proxy, and policy-enforced dispatcher for mcpgear"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = []
@@ -16,9 +20,9 @@ chrono.workspace = true
 dirs.workspace = true
 hex.workspace = true
 libc.workspace = true
-mcpgear-auth = { path = "../auth" }
-mcpgear-core = { path = "../core" }
-mcpgear-transports = { path = "../transports" }
+mcpgear-auth = { version = "0.3.0", path = "../auth" }
+mcpgear-core = { version = "0.3.0", path = "../core" }
+mcpgear-transports = { version = "0.3.0", path = "../transports" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

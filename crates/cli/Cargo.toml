@@ -1,9 +1,13 @@
 [package]
 name = "mcpgear"
+description = "Ultra-lightweight Rust MCP switchgear unifying Claude Code, Codex CLI, and Antigravity"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = []
@@ -17,10 +21,10 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
-mcpgear-agent-adapters = { path = "../agent-adapters" }
-mcpgear-auth = { path = "../auth" }
-mcpgear-core = { path = "../core" }
-mcpgear-daemon = { path = "../daemon" }
+mcpgear-agent-adapters = { version = "0.3.0", path = "../agent-adapters" }
+mcpgear-auth = { version = "0.3.0", path = "../auth" }
+mcpgear-core = { version = "0.3.0", path = "../core" }
+mcpgear-daemon = { version = "0.3.0", path = "../daemon" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

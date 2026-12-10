@@ -223,6 +223,8 @@ pub struct AuthServerMetadata {
     #[serde(default)]
     pub code_challenge_methods_supported: Vec<String>,
     #[serde(default)]
+    pub scopes_supported: Vec<String>,
+    #[serde(default)]
     pub client_id_metadata_document_supported: Option<bool>,
 }
 
@@ -858,6 +860,8 @@ pub struct OAuthDiscoveryReport {
     pub prm_resource: Option<String>,
     pub authorization_servers: Vec<String>,
     pub scopes_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub as_scopes_supported: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_issuer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1221,12 +1225,24 @@ async fn probe_oauth_discovery_inner(
             .map(ToString::to_string)
     });
 
+    let as_scopes_supported: Vec<String> = primary_meta
+        .as_ref()
+        .map(|m| {
+            m.scopes_supported
+                .iter()
+                .take(64)
+                .map(|s| sanitize_remote_display(s))
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(OAuthDiscoveryReport {
         resource_url: resource_url.to_string(),
         prm_found: prm.is_some(),
         prm_resource,
         authorization_servers: auth_servers,
         scopes_supported,
+        as_scopes_supported,
         primary_issuer: primary_meta.as_ref().map(|m| m.issuer.clone()),
         authorization_endpoint: primary_meta
             .as_ref()
@@ -1668,14 +1684,22 @@ pub async fn run_oauth_login(
         .filter(|s| !s.is_empty())
     {
         // Pure OAuth 2.1 server-scoped opaque grant (pinned to this exact server ID by human Touch ID):
-        // validate id_token if present, otherwise record opaque server-scoped subject.
+        // validate id_token if present and display verified email/sub; otherwise record opaque server-scoped subject.
         if let Some(id_tok) = &tok_resp.id_token {
             match decode_and_validate_id_token_claims(id_tok, &as_meta.issuer, &client_id) {
-                Ok(claims) => Ok(claims
-                    .get("sub")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| Some(format!("opaque:{srv}")))),
+                Ok(claims) => {
+                    let verified_email = claims
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .filter(|_| claims.get("email_verified").and_then(Value::as_bool) == Some(true));
+                    let sub = claims.get("sub").and_then(Value::as_str);
+                    let display = match (verified_email, sub) {
+                        (Some(e), _) => Some(e.to_string()),
+                        (None, Some(s)) => Some(s.to_string()),
+                        (None, None) => Some(format!("opaque:{srv}")),
+                    };
+                    Ok(display)
+                }
                 Err(e) => Err(e),
             }
         } else {

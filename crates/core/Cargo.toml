@@ -1,9 +1,13 @@
 [package]
 name = "mcpgear-core"
+description = "Core configuration, policy, 3-way merge, secret scrubbing, and lockfile verification for mcpgear"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 base64.workspace = true

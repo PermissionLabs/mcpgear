@@ -1,12 +1,16 @@
 [package]
 name = "mcpgear-auth"
+description = "Secret brokers, OAuth 2.1 PKCE engine, and native OS human-presence gating for mcpgear"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-mcpgear-core = { path = "../core" }
+mcpgear-core = { version = "0.3.0", path = "../core" }
 base64.workspace = true
 chrono.workspace = true
 libc.workspace = true

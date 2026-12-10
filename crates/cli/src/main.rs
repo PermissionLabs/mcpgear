@@ -24,7 +24,9 @@ use mcpgear_core::locks::{
     CatalogSnapshot, diff_catalogs, load_signed_lock, lockfile_path, save_signed_lock,
     sign_catalog_snapshot, verify_signed_lock,
 };
-use mcpgear_core::merge::{ManagedState, atomic_write_preserving_symlink, sha256_bytes};
+use mcpgear_core::merge::{
+    ManagedState, MergeChange, atomic_write_preserving_symlink, sha256_bytes,
+};
 use mcpgear_core::policy::{
     is_safe_oauth_url_chars, resolve_effective_servers, validate_machine_trust_root,
 };
@@ -1362,6 +1364,20 @@ async fn cmd_sync(
                 rep.changes.len(),
                 rep.conflicts.len()
             );
+            for ch in &rep.changes {
+                match ch {
+                    MergeChange::Insert { id } => println!("  + insert {id}"),
+                    MergeChange::Update { id } => println!("  ~ update {id}"),
+                    MergeChange::Delete { id } => println!("  - delete {id}"),
+                    MergeChange::PreserveExternalEdit { id } => {
+                        println!("  = preserve external edit {id}")
+                    }
+                    MergeChange::PreserveExternalDelete { id } => {
+                        println!("  = preserve external delete {id}")
+                    }
+                    MergeChange::Noop { .. } => {}
+                }
+            }
             for c in &rep.conflicts {
                 eprintln!("  CONFLICT: {c:?}");
             }
@@ -1489,14 +1505,30 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
             }))?
         );
     } else {
+        let tier_str = serde_json::to_value(machine.trust_tier)
+            .ok()
+            .and_then(|v| v.as_str().map(ToString::to_string))
+            .unwrap_or_else(|| format!("{:?}", machine.trust_tier).to_ascii_lowercase());
         println!(
-            "mcpgeard: stopped (run `mcpgear daemon start`)\nmachine: {}",
+            "mcpgeard: stopped (run `mcpgear daemon start`)\nmachine: {} ({tier_str})",
             machine.machine_id
         );
         for s in resolved.values() {
+            let expose_str = serde_json::to_value(s.expose)
+                .ok()
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| format!("{:?}", s.expose).to_ascii_lowercase());
+            let class_str = serde_json::to_value(s.credential_class)
+                .ok()
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .unwrap_or_else(|| format!("{:?}", s.credential_class).to_ascii_lowercase());
+            let status_val = serde_json::to_value(&s.status).unwrap_or(Value::Null);
             println!(
-                "  - {:<16} expose={:?} class={:?} status={:?}",
-                s.id, s.expose, s.credential_class, s.status
+                "  - {:<16} expose={:<6} class={:<8} status={}",
+                s.id,
+                expose_str,
+                class_str,
+                format_policy_status(&status_val)
             );
         }
     }
@@ -2321,7 +2353,34 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             let items: Vec<Value> = records
                 .into_iter()
                 .map(|r| {
+                    let matched_servers: Vec<String> = machine
+                        .bindings
+                        .iter()
+                        .filter_map(|(srv_id, b)| {
+                            let b_iss = b.issuer.as_deref()?;
+                            let b_id = b.expected_identity.as_ref()?;
+                            let b_digest = compute_identity_digest(b_id).ok()?;
+                            let url_fb = catalog.servers.get(srv_id).and_then(|spec| match &spec.transport {
+                                TransportSpec::Http { url, .. } => Some(url.as_str()),
+                                _ => None,
+                            });
+                            let b_res = b
+                                .resource
+                                .as_deref()
+                                .or(url_fb)
+                                .or(b.canonical_origin.as_deref())?;
+                            if b_iss.trim_end_matches('/') == r.issuer.trim_end_matches('/')
+                                && b_res.trim_end_matches('/') == r.resource.trim_end_matches('/')
+                                && b_digest == r.identity_digest
+                            {
+                                Some(srv_id.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     json!({
+                        "servers": matched_servers,
                         "family_id": &r.family_id[..12.min(r.family_id.len())],
                         "generation": r.generation,
                         "issuer": r.issuer,
@@ -2339,8 +2398,19 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 println!("No OAuth 2.1 token families stored.");
             } else {
                 for it in &items {
+                    let srvs = it["servers"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "-".into());
                     println!(
-                        "{}  issuer={}  fresh={}  subject={}",
+                        "{:<16} fam={}  issuer={}  fresh={}  subject={}",
+                        srvs,
                         it["family_id"].as_str().unwrap_or(""),
                         it["issuer"].as_str().unwrap_or(""),
                         it["fresh"],
@@ -3183,6 +3253,26 @@ async fn cmd_add(
         || !oauth_scopes.is_empty()
         || has_claim_pins;
 
+    let quirks = OAuthQuirkRegistry::load_builtin()?;
+    let compute_effective_scopes = |explicit: Vec<String>, as_supported: &[String]| -> Vec<String> {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+        let mut out = quirks
+            .providers
+            .get(server)
+            .map(|q| q.default_scopes.clone())
+            .unwrap_or_default();
+        if as_supported.iter().any(|s| s == "openid") && as_supported.iter().any(|s| s == "email") {
+            for extra in ["openid", "email"] {
+                if !out.iter().any(|s| s == extra) {
+                    out.push(extra.to_string());
+                }
+            }
+        }
+        out
+    };
+
     let (transport_input, import_auth, auto_discovered_oauth) = if is_http {
         let url = target[0].clone();
         match auth_mode {
@@ -3193,8 +3283,8 @@ async fn cmd_add(
                 (AddTransportInput::Http { url }, ImportAuthConfig::None, false)
             }
             CliAddAuth::Oauth2 => {
-                let (issuer, discovered_res) = if let Some(iss) = oauth_issuer {
-                    (iss, None)
+                let (issuer, discovered_res, as_supported) = if let Some(iss) = oauth_issuer {
+                    (iss, None, Vec::new())
                 } else {
                     let http = build_oauth_http_client().map_err(|e| anyhow::anyhow!("{e}"))?;
                     let report = probe_oauth_discovery(&http, &url)
@@ -3203,17 +3293,18 @@ async fn cmd_add(
                     let iss = report.primary_issuer.context(
                         "OAuth 2.1 discovery found no valid authorization server issuer; pass --oauth-issuer explicitly",
                     )?;
-                    (iss, report.prm_resource)
+                    (iss, report.prm_resource, report.as_scopes_supported)
                 };
                 if !has_claim_pins {
                     expected_identity.opaque_grant_server = Some(server.to_string());
                 }
+                let eff_scopes = compute_effective_scopes(oauth_scopes, &as_supported);
                 (
                     AddTransportInput::Http { url },
                     ImportAuthConfig::Oauth2 {
                         issuer,
                         resource: oauth_resource.or(discovered_res),
-                        scopes: oauth_scopes,
+                        scopes: eff_scopes,
                         expected_identity,
                     },
                     true,
@@ -3224,12 +3315,13 @@ async fn cmd_add(
                     if !has_claim_pins {
                         expected_identity.opaque_grant_server = Some(server.to_string());
                     }
+                    let eff_scopes = compute_effective_scopes(oauth_scopes, &[]);
                     (
                         AddTransportInput::Http { url },
                         ImportAuthConfig::Oauth2 {
                             issuer: iss,
                             resource: oauth_resource,
-                            scopes: oauth_scopes,
+                            scopes: eff_scopes,
                             expected_identity,
                         },
                         false,
@@ -3242,12 +3334,14 @@ async fn cmd_add(
                             if !has_claim_pins {
                                 expected_identity.opaque_grant_server = Some(server.to_string());
                             }
+                            let eff_scopes =
+                                compute_effective_scopes(oauth_scopes, &report.as_scopes_supported);
                             (
                                 AddTransportInput::Http { url },
                                 ImportAuthConfig::Oauth2 {
                                     issuer: iss,
                                     resource: oauth_resource.or(report.prm_resource),
-                                    scopes: oauth_scopes,
+                                    scopes: eff_scopes,
                                     expected_identity,
                                 },
                                 true,

@@ -1,12 +1,16 @@
 [package]
 name = "mcpgear-agent-adapters"
+description = "Modular agent config adapters, Mode B skills, SDK codegen, and safe importer for mcpgear"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-mcpgear-core = { path = "../core" }
+mcpgear-core = { version = "0.3.0", path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

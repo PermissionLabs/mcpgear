@@ -31,6 +31,7 @@ pub struct HttpMcpSession {
     session_id: Option<String>,
     protocol_version: String,
     server_instructions: Option<String>,
+    server_info: Option<Value>,
     next_id: AtomicI64,
 }
 
@@ -43,12 +44,17 @@ impl HttpMcpSession {
             session_id: None,
             protocol_version: MCP_PROTOCOL_VERSION_2025_11_25.to_string(),
             server_instructions: None,
+            server_info: None,
             next_id: AtomicI64::new(1),
         }
     }
 
     pub fn server_instructions(&self) -> Option<&str> {
         self.server_instructions.as_deref()
+    }
+
+    pub fn server_info(&self) -> Option<&Value> {
+        self.server_info.as_ref()
     }
 
     pub async fn initialize(&mut self, timeout: Duration) -> Result<(), TransportError> {
@@ -62,6 +68,7 @@ impl HttpMcpSession {
             .get("instructions")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        self.server_info = init_res.get("serverInfo").cloned();
         // Complete MCP lifecycle handshake with `notifications/initialized`
         let _ = self
             .notify("notifications/initialized", Some(json!({})), timeout)

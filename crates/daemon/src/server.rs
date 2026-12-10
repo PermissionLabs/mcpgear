@@ -3265,7 +3265,55 @@ async fn handle_native_proxy_stream(
         };
 
         let resp = match req.method.as_str() {
-            "initialize" => JsonRpcResponse::ok(req_id, proxy_initialize_result(server_id)),
+            "initialize" => {
+                let mut init_val = proxy_initialize_result(server_id);
+                let (up_instructions, up_info) = match &upstream {
+                    NativeUpstream::Stdio(sess) => {
+                        (sess.server_instructions(), sess.server_info())
+                    }
+                    NativeUpstream::Http(sess) => {
+                        (sess.server_instructions(), sess.server_info())
+                    }
+                    NativeUpstream::Gateway(_) | NativeUpstream::Degraded => (None, None),
+                };
+                if let Some(obj) = init_val.as_object_mut() {
+                    if let Some(instr) = up_instructions
+                        && !instr.is_empty()
+                    {
+                        let scrubber = state.scrubber.read().await;
+                        let scrubbed = scrubber.scrub_text(instr, RedactChannel::ToolResult);
+                        let capped: String = scrubbed.chars().take(8192).collect();
+                        obj.insert("instructions".into(), Value::String(capped));
+                    }
+                    if let Some(info) = up_info
+                        && let Some(info_obj) = info.as_object()
+                    {
+                        let scrubber = state.scrubber.read().await;
+                        let name = info_obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic))
+                            .filter(|s| !s.is_empty());
+                        let version = info_obj
+                            .get("version")
+                            .and_then(Value::as_str)
+                            .map(|s| scrubber.scrub_text(s, RedactChannel::Diagnostic))
+                            .filter(|s| !s.is_empty());
+                        if let Some(n) = name {
+                            let mut merged = serde_json::Map::new();
+                            merged.insert("name".into(), Value::String(n));
+                            merged.insert(
+                                "version".into(),
+                                Value::String(
+                                    version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+                                ),
+                            );
+                            obj.insert("serverInfo".into(), Value::Object(merged));
+                        }
+                    }
+                }
+                JsonRpcResponse::ok(req_id, init_val)
+            }
             "tools/list" => {
                 // Re-evaluate live policy on every tools/list
                 let current_srv = state
