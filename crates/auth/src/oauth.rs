@@ -20,7 +20,9 @@ use crate::secret::SecretString;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
-use mcpgear_core::config::{ExpectedIdentity, ServerBinding};
+use mcpgear_core::config::{
+    AuthSpec, CatalogConfig, ExpectedIdentity, MachineConfig, ServerBinding, TransportSpec,
+};
 use mcpgear_core::policy::{
     is_safe_oauth_url_chars, parse_canonical_origin, url_matches_resource, validate_cimd_url,
     validate_oauth_client_id,
@@ -29,7 +31,7 @@ use mcpgear_core::shaping::strip_ansi_osc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -611,6 +613,36 @@ impl OAuthFamilyManager {
         Ok(store.families.into_values().collect())
     }
 
+    /// Finds the unique stored family matching `(issuer, resource, identity_digest)`,
+    /// excluding any `family_id` explicitly pinned by another server.
+    /// Returns `Ok(None)` when zero candidates match, `Ok(Some(fid))` when unique,
+    /// and `Err(OAuthError::AuthRequired)` when multiple ambiguous families match.
+    pub async fn find_unique_family_excluding(
+        &self,
+        issuer: &str,
+        resource: &str,
+        identity_digest: &str,
+        excluded_family_ids: &BTreeSet<String>,
+    ) -> Result<Option<String>, OAuthError> {
+        let records = self.list_records().await?;
+        let matches: Vec<OAuthFamilyRecord> = records
+            .into_iter()
+            .filter(|r| {
+                !excluded_family_ids.contains(&r.family_id)
+                    && r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
+                    && r.resource.trim_end_matches('/') == resource.trim_end_matches('/')
+                    && r.identity_digest == identity_digest
+            })
+            .collect();
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches[0].family_id.clone())),
+            n => Err(OAuthError::AuthRequired(format!(
+                "ambiguous OAuth binding ({n} families matched {issuer}/{resource}); specify explicit client_id"
+            ))),
+        }
+    }
+
     /// Finds the unique stored family matching `(issuer, resource, identity_digest)`.
     /// Fails closed if zero OR multiple ambiguous records match (prevents cross-account reuse!).
     pub async fn find_unique_family_for_binding(
@@ -619,24 +651,9 @@ impl OAuthFamilyManager {
         resource: &str,
         identity_digest: &str,
     ) -> Result<String, OAuthError> {
-        let records = self.list_records().await?;
-        let matches: Vec<OAuthFamilyRecord> = records
-            .into_iter()
-            .filter(|r| {
-                r.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
-                    && r.resource.trim_end_matches('/') == resource.trim_end_matches('/')
-                    && r.identity_digest == identity_digest
-            })
-            .collect();
-        match matches.len() {
-            1 => Ok(matches[0].family_id.clone()),
-            0 => Err(OAuthError::AuthRequired(format!(
-                "{issuer} ({resource})"
-            ))),
-            n => Err(OAuthError::AuthRequired(format!(
-                "ambiguous OAuth binding ({n} families matched {issuer}/{resource}); specify explicit client_id"
-            ))),
-        }
+        self.find_unique_family_excluding(issuer, resource, identity_digest, &BTreeSet::new())
+            .await?
+            .ok_or_else(|| OAuthError::AuthRequired(format!("{issuer} ({resource})")))
     }
 
     /// Returns a fresh access token + all active/rotated secret strings that MUST be
@@ -746,6 +763,23 @@ impl OAuthFamilyManager {
         Ok((SecretString::new(tok.access_token), secrets_to_scrub))
     }
 
+    async fn best_effort_revoke(&self, r: &OAuthFamilyRecord) {
+        if let Some(rev_ep) = &r.revocation_endpoint
+            && parse_canonical_origin(rev_ep).is_ok()
+        {
+            let token_to_revoke = r.refresh_token.as_deref().unwrap_or(&r.access_token);
+            let _ = self
+                .http
+                .post(rev_ep)
+                .form(&[
+                    ("token", token_to_revoke),
+                    ("client_id", r.client_id.as_str()),
+                ])
+                .send()
+                .await;
+        }
+    }
+
     /// Revokes (best-effort RFC 7009) and durably deletes an exact refresh-token family record.
     pub async fn revoke_and_delete(&self, family_id: &str) -> Result<bool, OAuthError> {
         let fam_lock = self.lock_for_family(family_id).await;
@@ -763,25 +797,120 @@ impl OAuthFamilyManager {
         };
 
         if let Some(r) = rec {
-            if let Some(rev_ep) = &r.revocation_endpoint
-                && parse_canonical_origin(rev_ep).is_ok()
-            {
-                let token_to_revoke = r.refresh_token.as_deref().unwrap_or(&r.access_token);
-                let _ = self
-                    .http
-                    .post(rev_ep)
-                    .form(&[
-                        ("token", token_to_revoke),
-                        ("client_id", r.client_id.as_str()),
-                    ])
-                    .send()
-                    .await;
-            }
+            self.best_effort_revoke(&r).await;
             Ok(true)
         } else {
             Ok(false)
         }
     }
+
+    /// Atomically revokes and deletes `expected.family_id` ONLY if the stored record under lock
+    /// still matches `expected` (`generation`, `access_token`, `refresh_token`, `updated_at`),
+    /// so rolling back a failed `add` never deletes a concurrent winner's token.
+    pub async fn revoke_and_delete_if_matches(
+        &self,
+        expected: &OAuthFamilyRecord,
+    ) -> Result<bool, OAuthError> {
+        let fam_lock = self.lock_for_family(&expected.family_id).await;
+        let _guard = fam_lock.lock().await;
+
+        let rec = {
+            let _fg = self.file_lock.lock().await;
+            let _flock = lock_oauth_store_file(&self.store_path)?;
+            let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+            let matches = store.families.get(&expected.family_id).is_some_and(|cur| {
+                cur.generation == expected.generation
+                    && cur.access_token == expected.access_token
+                    && cur.refresh_token == expected.refresh_token
+                    && cur.updated_at == expected.updated_at
+            });
+            if matches {
+                let removed = store.families.remove(&expected.family_id);
+                if removed.is_some() {
+                    store.save_0600(&self.store_path)?;
+                }
+                removed
+            } else {
+                None
+            }
+        };
+
+        if let Some(r) = rec {
+            self.best_effort_revoke(&r).await;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+/// Computes the exact `family_id`s explicitly pinned via static `client_id` or `cimd_url`
+/// by every OTHER configured OAuth2 server (`other_id != exclude_server`).
+/// Used by both daemon lookup and CLI revocation so unpinned DCR servers never borrow
+/// or delete a sibling server's pinned OAuth family.
+pub fn collect_other_pinned_oauth_families(
+    exclude_server: &str,
+    machine: &MachineConfig,
+    catalog: &CatalogConfig,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (other_id, other_spec) in &catalog.servers {
+        if other_id == exclude_server {
+            continue;
+        }
+        let AuthSpec::Oauth2 {
+            client_id,
+            cimd_url,
+            ..
+        } = &other_spec.auth
+        else {
+            continue;
+        };
+        if client_id.is_some() && cimd_url.is_some() {
+            continue;
+        }
+        let Some(other_binding) = machine.bindings.get(other_id) else {
+            continue;
+        };
+        let (Some(other_issuer), Some(other_identity)) = (
+            other_binding.issuer.as_deref(),
+            other_binding.expected_identity.as_ref(),
+        ) else {
+            continue;
+        };
+        let other_url = match &other_spec.transport {
+            TransportSpec::Http { url, .. } => Some(url.as_str()),
+            TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
+        };
+        let Some(other_resource) = other_binding
+            .resource
+            .as_deref()
+            .or(other_url)
+            .or(other_binding.canonical_origin.as_deref())
+        else {
+            continue;
+        };
+        if let Some(raw_cid) = client_id.as_deref()
+            && let Ok(cid) = validate_oauth_client_id(raw_cid)
+        {
+            out.insert(compute_family_id(
+                other_issuer,
+                other_resource,
+                &cid,
+                Some(other_identity),
+            ));
+        } else if let Some(raw_cimd) = cimd_url.as_deref()
+            && let Ok(cimd) = validate_cimd_url(raw_cimd)
+        {
+            out.insert(compute_family_id(
+                other_issuer,
+                other_resource,
+                &cimd,
+                Some(other_identity),
+            ));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1482,28 +1611,42 @@ pub async fn resolve_client_id(
         }
         let val: Value = serde_json::from_str(&body)
             .map_err(|e| OAuthError::RegistrationFailed(e.to_string()))?;
-        if let Some(method) = val.get("token_endpoint_auth_method").and_then(Value::as_str)
-            && method != "none"
-        {
-            return Err(OAuthError::RegistrationFailed(format!(
-                "DCR server assigned unsupported token_endpoint_auth_method '{method}' (expected 'none')"
-            )));
+        match val.get("token_endpoint_auth_method") {
+            Some(Value::String(method)) if method == "none" => {}
+            Some(Value::String(method)) => {
+                return Err(OAuthError::RegistrationFailed(format!(
+                    "DCR server assigned unsupported token_endpoint_auth_method '{method}' (expected 'none')"
+                )));
+            }
+            Some(_) => {
+                return Err(OAuthError::RegistrationFailed(
+                    "DCR server returned non-string token_endpoint_auth_method (expected 'none')"
+                        .into(),
+                ));
+            }
+            None => {
+                return Err(OAuthError::RegistrationFailed(
+                    "DCR server response omitted token_endpoint_auth_method (RFC 7591 defaults to client_secret_basic; expected 'none')"
+                        .into(),
+                ));
+            }
         }
-        if val
-            .get("client_secret")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-        {
+        if val.get("client_secret").is_some() {
             return Err(OAuthError::RegistrationFailed(
-                "DCR server returned confidential client_secret for a public PKCE client".into(),
+                "DCR server returned client_secret field for a public PKCE client".into(),
             ));
         }
-        if let Some(arr) = val.get("grant_types").and_then(Value::as_array)
-            && !arr.iter().any(|v| v.as_str() == Some("authorization_code"))
-        {
-            return Err(OAuthError::RegistrationFailed(
-                "DCR server response omitted 'authorization_code' from grant_types".into(),
-            ));
+        if let Some(gt_val) = val.get("grant_types") {
+            let Some(arr) = gt_val.as_array() else {
+                return Err(OAuthError::RegistrationFailed(
+                    "DCR server returned non-array grant_types".into(),
+                ));
+            };
+            if !arr.iter().any(|v| v.as_str() == Some("authorization_code")) {
+                return Err(OAuthError::RegistrationFailed(
+                    "DCR server response omitted 'authorization_code' from grant_types".into(),
+                ));
+            }
         }
         let raw_cid = val.get("client_id").and_then(|v| v.as_str()).ok_or_else(|| {
             OAuthError::RegistrationFailed("DCR response missing 'client_id' field".into())
@@ -2506,7 +2649,7 @@ mod tests {
         let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
         let recorded_srv = recorded.clone();
         let srv = tokio::spawn(async move {
-            for idx in 0..5 {
+            for idx in 0..9 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -2519,11 +2662,15 @@ mod tests {
                     recorded_srv.lock().await.push(val);
                 }
                 let body = match idx {
-                    0 => r#"{"client_id":"dcr-auth-only"}"#.to_string(),
-                    1 => r#"{"client_id":"dcr-both"}"#.to_string(),
-                    2 => r#"{"client_id":"dcr-omitted-gt"}"#.to_string(),
+                    0 => r#"{"client_id":"dcr-auth-only","token_endpoint_auth_method":"none"}"#.to_string(),
+                    1 => r#"{"client_id":"dcr-both","token_endpoint_auth_method":"none"}"#.to_string(),
+                    2 => r#"{"client_id":"dcr-omitted-gt","token_endpoint_auth_method":"none"}"#.to_string(),
                     3 => r#"{"client_id":"dcr-bad-auth","token_endpoint_auth_method":"client_secret_basic"}"#.to_string(),
-                    _ => r#"{"client_id":"dcr-has-secret","client_secret":"top-secret"}"#.to_string(),
+                    4 => r#"{"client_id":"dcr-missing-auth"}"#.to_string(),
+                    5 => r#"{"client_id":"dcr-num-auth","token_endpoint_auth_method":123}"#.to_string(),
+                    6 => r#"{"client_id":"dcr-has-secret","token_endpoint_auth_method":"none","client_secret":"top-secret"}"#.to_string(),
+                    7 => r#"{"client_id":"dcr-empty-secret","token_endpoint_auth_method":"none","client_secret":""}"#.to_string(),
+                    _ => r#"{"client_id":"dcr-num-secret","token_endpoint_auth_method":"none","client_secret":123}"#.to_string(),
                 };
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2576,35 +2723,25 @@ mod tests {
         .unwrap();
         assert_eq!(cid3, "dcr-omitted-gt");
 
-        // Response substituting confidential auth method or client_secret MUST fail closed!
-        assert!(matches!(
-            resolve_client_id(
-                &http,
-                &meta_both,
-                None,
-                None,
-                None,
-                "http://127.0.0.1:1234/callback",
-            )
-            .await,
-            Err(OAuthError::RegistrationFailed(_))
-        ));
-        assert!(matches!(
-            resolve_client_id(
-                &http,
-                &meta_both,
-                None,
-                None,
-                None,
-                "http://127.0.0.1:1234/callback",
-            )
-            .await,
-            Err(OAuthError::RegistrationFailed(_))
-        ));
+        // Responses with confidential/missing/non-string auth method or any client_secret field MUST fail closed!
+        for _ in 3..9 {
+            assert!(matches!(
+                resolve_client_id(
+                    &http,
+                    &meta_both,
+                    None,
+                    None,
+                    None,
+                    "http://127.0.0.1:1234/callback",
+                )
+                .await,
+                Err(OAuthError::RegistrationFailed(_))
+            ));
+        }
         srv.await.unwrap();
 
         let payloads = recorded.lock().await;
-        assert_eq!(payloads.len(), 5);
+        assert_eq!(payloads.len(), 9);
         assert_eq!(payloads[0]["grant_types"], json!(["authorization_code"]));
         assert_eq!(
             payloads[1]["grant_types"],

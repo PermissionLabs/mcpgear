@@ -519,7 +519,9 @@ pub fn resolve_effective_servers(
             providers.remove(&AgentKind::Windsurf);
         }
 
-        let status = if !enabled {
+        let status = if let Err(reason) = validate_oauth_auth_spec(&spec.auth) {
+            ServerPolicyStatus::BindingInvalid { reason }
+        } else if !enabled {
             ServerPolicyStatus::Disabled
         } else if let Some(binding) = machine.bindings.get(id) {
             if binding.credential_class > credential_class {
@@ -701,6 +703,9 @@ pub fn validate_cimd_url(raw: &str) -> Result<String, String> {
         return Err("CIMD URL must contain a non-empty HTTPS path".into());
     };
     let raw_authority = &after_scheme[..slash_idx];
+    if raw_authority.is_empty() || raw_authority.ends_with(':') {
+        return Err("CIMD URL must contain a non-empty authority".into());
+    }
     if raw_authority.contains('@') {
         return Err("CIMD URL must not contain userinfo".into());
     }
@@ -719,6 +724,9 @@ pub fn validate_cimd_url(raw: &str) -> Result<String, String> {
     }
     if parsed.path().len() <= 1 || parsed.path() == "/" {
         return Err("CIMD URL must contain a non-empty path".into());
+    }
+    if parsed.path() != raw_path {
+        return Err("CIMD URL path must not require normalization".into());
     }
 
     Ok(raw.to_string())
@@ -760,12 +768,43 @@ const RESERVED_HTTP_HEADERS: &[&str] = &[
     "mcp-protocol-version",
 ];
 
+/// Validates catalog-level OAuth2 client fields (`client_id`, `cimd_url`, `quirk_profile`),
+/// independently of server activation status or transport kind.
+pub fn validate_oauth_auth_spec(auth: &AuthSpec) -> Result<(), String> {
+    if let AuthSpec::Oauth2 {
+        client_id,
+        cimd_url,
+        quirk_profile,
+        ..
+    } = auth
+    {
+        if client_id.is_some() && cimd_url.is_some() {
+            return Err("OAuth2 auth cannot specify both client_id and cimd_url".into());
+        }
+        if let Some(cid) = client_id {
+            validate_oauth_client_id(cid)?;
+        }
+        if let Some(cimd) = cimd_url {
+            validate_cimd_url(cimd)?;
+        }
+        if let Some(qp) = quirk_profile
+            && !is_safe_server_id(qp)
+        {
+            return Err(format!("invalid OAuth2 quirk_profile '{qp}'"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_binding(
     server_id: &str,
     machine: &MachineConfig,
     spec: &ServerSpec,
     binding: &ServerBinding,
 ) -> ServerPolicyStatus {
+    if let Err(reason) = validate_oauth_auth_spec(&spec.auth) {
+        return ServerPolicyStatus::BindingInvalid { reason };
+    }
     // 1. Validate every secret_ref is pinned in allowed_secret_refs & machine allowlists
     for sref in collect_all_secret_refs(spec) {
         if !binding.allowed_secret_refs.contains(sref) {
@@ -850,35 +889,7 @@ fn validate_binding(
                     ),
                 };
             }
-            if let AuthSpec::Oauth2 {
-                client_id,
-                cimd_url,
-                quirk_profile,
-                ..
-            } = &spec.auth
-            {
-                if client_id.is_some() && cimd_url.is_some() {
-                    return ServerPolicyStatus::BindingInvalid {
-                        reason: "OAuth2 auth cannot specify both client_id and cimd_url".into(),
-                    };
-                }
-                if let Some(cid) = client_id
-                    && let Err(reason) = validate_oauth_client_id(cid)
-                {
-                    return ServerPolicyStatus::BindingInvalid { reason };
-                }
-                if let Some(cimd) = cimd_url
-                    && let Err(reason) = validate_cimd_url(cimd)
-                {
-                    return ServerPolicyStatus::BindingInvalid { reason };
-                }
-                if let Some(qp) = quirk_profile
-                    && !is_safe_server_id(qp)
-                {
-                    return ServerPolicyStatus::BindingInvalid {
-                        reason: format!("invalid OAuth2 quirk_profile '{qp}'"),
-                    };
-                }
+            if matches!(spec.auth, AuthSpec::Oauth2 { .. }) {
                 let has_identity = binding.expected_identity.as_ref().is_some_and(|id| {
                     id.account_id.as_deref().is_some_and(|s| !s.is_empty())
                         || id.tenant_id.as_deref().is_some_and(|s| !s.is_empty())
@@ -1395,6 +1406,9 @@ mod tests {
             "https://example.com/%2e/client.json",
             "https://example.com//client.json",
             "https://example.com/a\\b/client.json",
+            "https:///example.com/client.json",
+            "https:////example.com/client.json",
+            "https://example.com:/client.json",
         ] {
             assert!(
                 validate_cimd_url(bad).is_err(),
@@ -1513,5 +1527,114 @@ mod tests {
             quirk_profile: Some("expo".into()),
         });
         assert_eq!(valid["srv"].status, ServerPolicyStatus::Allowed);
+
+        // Disabled HTTP server with conflicting client_id + cimd_url MUST still fail validate!
+        let mut disabled_servers = BTreeMap::new();
+        disabled_servers.insert(
+            "srv".into(),
+            ServerSpec {
+                description: "Disabled OAuth test".into(),
+                transport: TransportSpec::Http {
+                    url: "https://mcp.example.com/mcp".into(),
+                    header_refs: BTreeMap::new(),
+                },
+                auth: AuthSpec::Oauth2 {
+                    scopes: vec![],
+                    client_id: Some("cid-1".into()),
+                    cimd_url: Some("https://client.example.com/meta.json".into()),
+                    quirk_profile: None,
+                },
+                credential_class: Some(CredentialClass::Dev),
+                expose: Some(ExposeMode::Native),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
+                idle_timeout_secs: None,
+            },
+        );
+        let disabled_catalog = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers: disabled_servers,
+        };
+        let mut disable_ov = LocalOverride::default();
+        disable_ov.disabled.insert("srv".into());
+        let disabled_resolved = resolve_effective_servers(
+            &machine,
+            &disabled_catalog,
+            &BTreeMap::new(),
+            &MachineGitOverlay::default(),
+            &disable_ov,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            disabled_resolved["srv"].status,
+            ServerPolicyStatus::BindingInvalid { .. }
+        ));
+
+        // Hand-edited Stdio server with conflicting OAuth2 fields MUST also fail validate!
+        let mut stdio_machine = sample_machine();
+        stdio_machine.bindings.insert(
+            "srv".into(),
+            ServerBinding {
+                credential_class: CredentialClass::Dev,
+                canonical_origin: None,
+                resource: None,
+                issuer: None,
+                expected_identity: None,
+                allowed_secret_refs: BTreeSet::new(),
+                allowed_env_refs: BTreeMap::new(),
+                command: Some("/usr/bin/env".into()),
+                argv: Some(vec![]),
+                command_sha256: None,
+                remote_server: None,
+            },
+        );
+        let mut stdio_servers = BTreeMap::new();
+        stdio_servers.insert(
+            "srv".into(),
+            ServerSpec {
+                description: "Stdio OAuth test".into(),
+                transport: TransportSpec::Stdio {
+                    command: "/usr/bin/env".into(),
+                    args: vec![],
+                    env_refs: BTreeMap::new(),
+                    lifecycle: StdioLifecycle::Stateless,
+                },
+                auth: AuthSpec::Oauth2 {
+                    scopes: vec![],
+                    client_id: Some("cid-1".into()),
+                    cimd_url: Some("https://client.example.com/meta.json".into()),
+                    quirk_profile: None,
+                },
+                credential_class: Some(CredentialClass::Dev),
+                expose: Some(ExposeMode::Native),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
+                idle_timeout_secs: None,
+            },
+        );
+        let stdio_catalog = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers: stdio_servers,
+        };
+        let stdio_resolved = resolve_effective_servers(
+            &stdio_machine,
+            &stdio_catalog,
+            &BTreeMap::new(),
+            &MachineGitOverlay::default(),
+            &LocalOverride::default(),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            stdio_resolved["srv"].status,
+            ServerPolicyStatus::BindingInvalid { .. }
+        ));
     }
 }

@@ -11,7 +11,8 @@ use base64::Engine;
 use chrono::Utc;
 use mcpgear_auth::{
     HumanPresenceGate, OAuthError, OAuthFamilyManager, PresenceOutcome, PresencePrompt,
-    compute_family_id, compute_identity_digest, resolve_secret_ref_unregistered,
+    collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
+    resolve_secret_ref_unregistered,
 };
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
 use mcpgear_core::config::*;
@@ -225,10 +226,15 @@ impl DaemonState {
                         validate_cimd_url(raw_cimd).map_err(SecretResolveError::StoreLocked)?;
                     compute_family_id(issuer, resource, &cimd, Some(expected_identity))
                 } else {
+                    let excluded =
+                        collect_other_pinned_oauth_families(&srv.id, &self.machine, &self.catalog);
                     self.oauth
-                        .find_unique_family_for_binding(issuer, resource, &identity_digest)
+                        .find_unique_family_excluding(issuer, resource, &identity_digest, &excluded)
                         .await
                         .map_err(SecretResolveError::from_oauth)?
+                        .ok_or_else(|| {
+                            SecretResolveError::AuthRequired(format!("{issuer} ({resource})"))
+                        })?
                 };
                 let (access_token, all_secrets) = self
                     .oauth

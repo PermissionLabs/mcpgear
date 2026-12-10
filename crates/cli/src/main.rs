@@ -15,9 +15,10 @@ use mcpgear_agent_adapters::import::{
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
     GateAvailability, HumanPresenceGate, OAuthError, OAuthFamilyManager, OAuthQuirkRegistry,
-    PresenceOutcome, PresencePrompt, build_oauth_http_client, compute_family_id,
-    compute_identity_digest, is_valid_oauth_scope_token, probe_oauth_discovery, run_oauth_login,
-    sanitize_account_label, sanitize_remote_display,
+    PresenceOutcome, PresencePrompt, build_oauth_http_client,
+    collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
+    is_valid_oauth_scope_token, probe_oauth_discovery, run_oauth_login, sanitize_account_label,
+    sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -2799,7 +2800,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
         }
         AuthAction::Revoke { server } => {
             let revoked =
-                revoke_server_oauth_tokens(&oauth_mgr, &server, &machine, Some(&catalog)).await?;
+                revoke_server_oauth_tokens(&oauth_mgr, &server, &machine, &catalog).await?;
             println!(
                 "{}",
                 if revoked {
@@ -3527,8 +3528,19 @@ async fn revoke_server_oauth_tokens(
     oauth_mgr: &OAuthFamilyManager,
     server: &str,
     machine: &MachineConfig,
-    catalog: Option<&CatalogConfig>,
+    catalog: &CatalogConfig,
 ) -> Result<bool> {
+    let Some(spec) = catalog.servers.get(server) else {
+        bail!("server '{server}' not found in mcpgear.yaml; refusing ambiguous OAuth revocation");
+    };
+    let AuthSpec::Oauth2 {
+        client_id,
+        cimd_url,
+        ..
+    } = &spec.auth
+    else {
+        bail!("server '{server}' does not use oauth2 auth in mcpgear.yaml");
+    };
     let Some(binding) = machine.bindings.get(server) else {
         bail!("no binding for '{server}'");
     };
@@ -3542,12 +3554,10 @@ async fn revoke_server_oauth_tokens(
         .ok_or_else(|| anyhow::anyhow!("binding missing expected_identity"))?;
     let identity_digest = compute_identity_digest(expected_identity)?;
     // Use the EXACT same resource fallback as `auth login`: binding.resource -> HTTP url -> canonical_origin!
-    let url_fallback = catalog
-        .and_then(|cat| cat.servers.get(server))
-        .and_then(|spec| match &spec.transport {
-            TransportSpec::Http { url, .. } => Some(url.as_str()),
-            TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
-        });
+    let url_fallback = match &spec.transport {
+        TransportSpec::Http { url, .. } => Some(url.as_str()),
+        TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => None,
+    };
     let resource = binding
         .resource
         .as_deref()
@@ -3555,39 +3565,28 @@ async fn revoke_server_oauth_tokens(
         .or(binding.canonical_origin.as_deref())
         .ok_or_else(|| anyhow::anyhow!("binding missing resource/url/canonical_origin"))?;
 
-    if let Some(cat) = catalog
-        && let Some(spec) = cat.servers.get(server)
-        && let AuthSpec::Oauth2 {
-            client_id,
-            cimd_url,
-            ..
-        } = &spec.auth
-    {
-        if client_id.is_some() && cimd_url.is_some() {
-            bail!("OAuth2 auth for '{server}' cannot specify both client_id and cimd_url");
-        }
-        if let Some(raw_cid) = client_id.as_deref() {
-            let cid = validate_oauth_client_id(raw_cid).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let fid = compute_family_id(issuer, resource, &cid, Some(expected_identity));
-            return Ok(oauth_mgr.revoke_and_delete(&fid).await?);
-        }
-        if let Some(raw_cimd) = cimd_url.as_deref() {
-            let cimd = validate_cimd_url(raw_cimd).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let fid = compute_family_id(issuer, resource, &cimd, Some(expected_identity));
-            return Ok(oauth_mgr.revoke_and_delete(&fid).await?);
-        }
+    if client_id.is_some() && cimd_url.is_some() {
+        bail!("OAuth2 auth for '{server}' cannot specify both client_id and cimd_url");
+    }
+    if let Some(raw_cid) = client_id.as_deref() {
+        let cid = validate_oauth_client_id(raw_cid).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let fid = compute_family_id(issuer, resource, &cid, Some(expected_identity));
+        return Ok(oauth_mgr.revoke_and_delete(&fid).await?);
+    }
+    if let Some(raw_cimd) = cimd_url.as_deref() {
+        let cimd = validate_cimd_url(raw_cimd).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let fid = compute_family_id(issuer, resource, &cimd, Some(expected_identity));
+        return Ok(oauth_mgr.revoke_and_delete(&fid).await?);
     }
 
-    let mut revoked = false;
-    for rec in oauth_mgr.list_records().await? {
-        if rec.issuer.trim_end_matches('/') == issuer.trim_end_matches('/')
-            && rec.resource.trim_end_matches('/') == resource.trim_end_matches('/')
-            && rec.identity_digest == identity_digest
-        {
-            revoked |= oauth_mgr.revoke_and_delete(&rec.family_id).await?;
-        }
+    let excluded = collect_other_pinned_oauth_families(server, machine, catalog);
+    match oauth_mgr
+        .find_unique_family_excluding(issuer, resource, &identity_digest, &excluded)
+        .await?
+    {
+        Some(fid) => Ok(oauth_mgr.revoke_and_delete(&fid).await?),
+        None => Ok(false),
     }
-    Ok(revoked)
 }
 
 async fn finalize_add_after_oauth_login(
@@ -3602,7 +3601,7 @@ async fn finalize_add_after_oauth_login(
         Ok((_, skipped, false)) => {
             let cleaned_token = if rec.generation == 1 {
                 oauth_mgr
-                    .revoke_and_delete(&rec.family_id)
+                    .revoke_and_delete_if_matches(rec)
                     .await
                     .unwrap_or(false)
             } else {
@@ -3619,7 +3618,7 @@ async fn finalize_add_after_oauth_login(
         Err(write_err) => {
             let cleaned_token = if rec.generation == 1 {
                 oauth_mgr
-                    .revoke_and_delete(&rec.family_id)
+                    .revoke_and_delete_if_matches(rec)
                     .await
                     .unwrap_or(false)
             } else {
@@ -4220,16 +4219,25 @@ async fn cmd_remove(
     }
 
     let mut revoked = false;
-    if !dry_run
-        && revoke
-        && let Some(binding) = machine.bindings.get(server)
-        && binding.issuer.is_some()
-        && binding.expected_identity.is_some()
-    {
+    if !dry_run && revoke {
         let catalog = paths.load_catalog()?;
-        let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
-        revoked =
-            revoke_server_oauth_tokens(&oauth_mgr, server, &machine, Some(&catalog)).await?;
+        let has_oauth_binding = machine
+            .bindings
+            .get(server)
+            .is_some_and(|b| b.issuer.is_some() && b.expected_identity.is_some());
+        match catalog.servers.get(server) {
+            Some(spec) if matches!(spec.auth, AuthSpec::Oauth2 { .. }) && has_oauth_binding => {
+                let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+                revoked = revoke_server_oauth_tokens(&oauth_mgr, server, &machine, &catalog).await?;
+            }
+            Some(_) => {}
+            None if has_oauth_binding => {
+                bail!(
+                    "cannot safely revoke OAuth tokens for '{server}' because its catalog entry is missing from mcpgear.yaml; re-run without --revoke or inspect `mcpgear auth status`"
+                );
+            }
+            None => {}
+        }
     }
 
     let report = remove_server_from_configs(
@@ -4652,5 +4660,339 @@ mod tests {
             TransportSpec::Http { url, .. } if url == "https://other.example.com/mcp"
         ));
         assert!(oauth_mgr.get_record("fam-fresh-expo").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn finalize_add_after_oauth_login_preserves_concurrent_winner_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let machine_toml_path = tmp.path().join("machine.toml");
+        let catalog_yaml_path = tmp.path().join("mcpgear.yaml");
+        let oauth_store_path = tmp.path().join("oauth-tokens.json");
+        let init_machine = "schema_version = 1\nmachine_id = \"mac\"\ntrust_tier = \"personal\"\nmax_credential_classes = [\"public\", \"dev\", \"personal\"]\n";
+        let empty_cat = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers: BTreeMap::new(),
+        };
+        std::fs::write(&machine_toml_path, init_machine).unwrap();
+        std::fs::write(
+            &catalog_yaml_path,
+            serde_yaml::to_string(&empty_cat).unwrap(),
+        )
+        .unwrap();
+
+        let machine: MachineConfig =
+            toml::from_str(&std::fs::read_to_string(&machine_toml_path).unwrap()).unwrap();
+        let plan_a = plan_add_server(
+            &AddServerInput {
+                id: "expo".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://mcp.expo.dev/mcp".into(),
+                },
+                credential_class: CredentialClass::Personal,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://mcp.expo.dev".into(),
+                    resource: Some("https://mcp.expo.dev/mcp".into()),
+                    scopes: vec!["mcp:access".into()],
+                    expected_identity: ExpectedIdentity {
+                        opaque_grant_server: Some("expo".into()),
+                        ..ExpectedIdentity::default()
+                    },
+                    client_id: None,
+                    cimd_url: Some("https://mcpgear.dev/oauth/client.json".into()),
+                    quirk_profile: Some("expo".into()),
+                },
+            },
+            &empty_cat,
+            &machine,
+        )
+        .unwrap();
+
+        let plan_b = plan_a.clone();
+        let (_, _, wrote_b) = apply_import_plans(
+            &[plan_b],
+            &machine_toml_path,
+            &catalog_yaml_path,
+            false,
+        )
+        .unwrap();
+        assert!(wrote_b);
+
+        let oauth_mgr = OAuthFamilyManager::new(oauth_store_path).unwrap();
+        let rec_a: mcpgear_auth::OAuthFamilyRecord = serde_json::from_value(json!({
+            "family_id": "fam-expo-shared",
+            "generation": 0,
+            "issuer": "https://mcp.expo.dev",
+            "resource": "https://mcp.expo.dev/mcp",
+            "canonical_origin": "https://mcp.expo.dev",
+            "identity_digest": "id-expo",
+            "client_id": "https://mcpgear.dev/oauth/client.json",
+            "token_endpoint": "https://mcp.expo.dev/oauth/token",
+            "access_token": "loser-access-tok",
+            "scopes": ["mcp:access"],
+            "verified_subject": "opaque:expo",
+            "updated_at": "2026-12-10T00:00:00Z"
+        }))
+        .unwrap();
+        let rec_a = oauth_mgr.commit_record(rec_a, None).await.unwrap();
+        assert_eq!(rec_a.generation, 1);
+
+        // Concurrent winner B commits generation 2 on the exact same family_id.
+        let mut rec_b = rec_a.clone();
+        rec_b.access_token = "winner-access-tok".into();
+        let rec_b = oauth_mgr.commit_record(rec_b, Some(1)).await.unwrap();
+        assert_eq!(rec_b.generation, 2);
+
+        let err = finalize_add_after_oauth_login(
+            &[plan_a],
+            &machine_toml_path,
+            &catalog_yaml_path,
+            &oauth_mgr,
+            &rec_a,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("fresh_token_cleaned=false"),
+            "expected concurrent winner token not to be cleaned, got: {err}"
+        );
+
+        let kept = oauth_mgr
+            .get_record("fam-expo-shared")
+            .await
+            .unwrap()
+            .expect("winner generation=2 record must remain in store");
+        assert_eq!(kept.generation, 2);
+        assert_eq!(kept.access_token, "winner-access-tok");
+    }
+
+    #[tokio::test]
+    async fn revoke_server_oauth_tokens_isolates_pinned_siblings_and_fails_closed_on_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let oauth_mgr = OAuthFamilyManager::new(tmp.path().join("oauth-tokens.json")).unwrap();
+        let issuer = "https://mcp.expo.dev";
+        let resource = "https://mcp.expo.dev/mcp";
+        let shared_identity = ExpectedIdentity {
+            email_domain: Some("permissionlabs.dev".into()),
+            ..ExpectedIdentity::default()
+        };
+        let identity_digest = compute_identity_digest(&shared_identity).unwrap();
+
+        let mut bindings = BTreeMap::new();
+        for name in ["srv-dcr", "srv-cimd"] {
+            bindings.insert(
+                name.into(),
+                ServerBinding {
+                    credential_class: CredentialClass::Personal,
+                    canonical_origin: Some("https://mcp.expo.dev".into()),
+                    resource: Some(resource.into()),
+                    issuer: Some(issuer.into()),
+                    expected_identity: Some(shared_identity.clone()),
+                    allowed_secret_refs: BTreeSet::new(),
+                    allowed_env_refs: BTreeMap::new(),
+                    command: None,
+                    argv: None,
+                    command_sha256: None,
+                    remote_server: None,
+                },
+            );
+        }
+        bindings.insert(
+            "srv-stdio".into(),
+            ServerBinding {
+                credential_class: CredentialClass::Dev,
+                canonical_origin: None,
+                resource: None,
+                issuer: Some(issuer.into()),
+                expected_identity: Some(shared_identity.clone()),
+                allowed_secret_refs: BTreeSet::new(),
+                allowed_env_refs: BTreeMap::new(),
+                command: Some("/bin/echo".into()),
+                argv: Some(vec![]),
+                command_sha256: None,
+                remote_server: None,
+            },
+        );
+        let machine = MachineConfig {
+            schema_version: 1,
+            machine_id: "mac".into(),
+            trust_tier: TrustTier::Personal,
+            headless: false,
+            lock_write: false,
+            max_credential_classes: [
+                CredentialClass::Public,
+                CredentialClass::Dev,
+                CredentialClass::Personal,
+            ]
+            .into_iter()
+            .collect(),
+            approver_keys: Vec::new(),
+            env_allowlist: EnvAllowlist::default(),
+            secret_brokers: BTreeMap::new(),
+            adapters: AdapterMachineConfigs::default(),
+            gateway: None,
+            bindings,
+        };
+
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "srv-dcr".into(),
+            ServerSpec {
+                description: "Unpinned DCR".into(),
+                transport: TransportSpec::Http {
+                    url: resource.into(),
+                    header_refs: BTreeMap::new(),
+                },
+                auth: AuthSpec::Oauth2 {
+                    scopes: vec!["mcp:access".into()],
+                    client_id: None,
+                    cimd_url: None,
+                    quirk_profile: None,
+                },
+                credential_class: Some(CredentialClass::Personal),
+                expose: Some(ExposeMode::Native),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
+                idle_timeout_secs: None,
+            },
+        );
+        servers.insert(
+            "srv-cimd".into(),
+            ServerSpec {
+                description: "Pinned CIMD".into(),
+                transport: TransportSpec::Http {
+                    url: resource.into(),
+                    header_refs: BTreeMap::new(),
+                },
+                auth: AuthSpec::Oauth2 {
+                    scopes: vec!["mcp:access".into()],
+                    client_id: None,
+                    cimd_url: Some("https://mcpgear.dev/oauth/client.json".into()),
+                    quirk_profile: None,
+                },
+                credential_class: Some(CredentialClass::Personal),
+                expose: Some(ExposeMode::Native),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
+                idle_timeout_secs: None,
+            },
+        );
+        servers.insert(
+            "srv-stdio".into(),
+            ServerSpec {
+                description: "Non-OAuth stdio".into(),
+                transport: TransportSpec::Stdio {
+                    command: "/bin/echo".into(),
+                    args: vec![],
+                    env_refs: BTreeMap::new(),
+                    lifecycle: StdioLifecycle::Stateless,
+                },
+                auth: AuthSpec::None,
+                credential_class: Some(CredentialClass::Dev),
+                expose: Some(ExposeMode::Native),
+                proxy: None,
+                providers: ProviderFilter::default(),
+                tools: ToolPolicySpec::default(),
+                catalog_integrity: None,
+                idle_timeout_secs: None,
+            },
+        );
+        let catalog = CatalogConfig {
+            api_version: "mcpgear/v1alpha1".into(),
+            defaults: CatalogDefaults::default(),
+            servers,
+        };
+
+        let cimd_cid = "https://mcpgear.dev/oauth/client.json";
+        let fid_cimd = compute_family_id(issuer, resource, cimd_cid, Some(&shared_identity));
+        let make_rec = |fid: String, cid: &str, tok: &str| {
+            serde_json::from_value::<mcpgear_auth::OAuthFamilyRecord>(json!({
+                "family_id": fid,
+                "generation": 0,
+                "issuer": issuer,
+                "resource": resource,
+                "canonical_origin": "https://mcp.expo.dev",
+                "identity_digest": identity_digest,
+                "client_id": cid,
+                "token_endpoint": "https://mcp.expo.dev/oauth/token",
+                "access_token": tok,
+                "expires_at": "2099-01-01T00:00:00Z",
+                "scopes": ["mcp:access"],
+                "verified_subject": "alice@permissionlabs.dev",
+                "updated_at": "2026-12-10T00:00:00Z"
+            }))
+            .unwrap()
+        };
+        oauth_mgr
+            .commit_record(make_rec(fid_cimd.clone(), cimd_cid, "cimd-tok"), None)
+            .await
+            .unwrap();
+
+        // 1a. When only pinned sibling `srv-cimd` has a token, revoking unpinned `srv-dcr` MUST NOT touch it.
+        let revoked_none = revoke_server_oauth_tokens(&oauth_mgr, "srv-dcr", &machine, &catalog)
+            .await
+            .unwrap();
+        assert!(!revoked_none);
+        assert!(oauth_mgr.get_record(&fid_cimd).await.unwrap().is_some());
+
+        // 1b. When `srv-dcr` also has its own DCR family, revoking `srv-dcr` deletes ONLY its own family.
+        let fid_dcr_a = compute_family_id(issuer, resource, "dcr-client-a", Some(&shared_identity));
+        oauth_mgr
+            .commit_record(
+                make_rec(fid_dcr_a.clone(), "dcr-client-a", "dcr-tok-a"),
+                None,
+            )
+            .await
+            .unwrap();
+        let revoked_dcr = revoke_server_oauth_tokens(&oauth_mgr, "srv-dcr", &machine, &catalog)
+            .await
+            .unwrap();
+        assert!(revoked_dcr);
+        assert!(oauth_mgr.get_record(&fid_dcr_a).await.unwrap().is_none());
+        assert!(oauth_mgr.get_record(&fid_cimd).await.unwrap().is_some());
+
+        // 2. Ambiguous unpinned DCR families MUST fail closed and preserve BOTH families!
+        let fid_dcr_b = compute_family_id(issuer, resource, "dcr-client-b", Some(&shared_identity));
+        oauth_mgr
+            .commit_record(
+                make_rec(fid_dcr_a.clone(), "dcr-client-a", "dcr-tok-a"),
+                None,
+            )
+            .await
+            .unwrap();
+        oauth_mgr
+            .commit_record(
+                make_rec(fid_dcr_b.clone(), "dcr-client-b", "dcr-tok-b"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            revoke_server_oauth_tokens(&oauth_mgr, "srv-dcr", &machine, &catalog)
+                .await
+                .is_err()
+        );
+        assert!(oauth_mgr.get_record(&fid_dcr_a).await.unwrap().is_some());
+        assert!(oauth_mgr.get_record(&fid_dcr_b).await.unwrap().is_some());
+        assert!(oauth_mgr.get_record(&fid_cimd).await.unwrap().is_some());
+
+        // 3. Non-OAuth or missing catalog entry MUST fail closed and leave tokens untouched.
+        assert!(
+            revoke_server_oauth_tokens(&oauth_mgr, "srv-stdio", &machine, &catalog)
+                .await
+                .is_err()
+        );
+        assert!(
+            revoke_server_oauth_tokens(&oauth_mgr, "missing-srv", &machine, &catalog)
+                .await
+                .is_err()
+        );
+        assert!(oauth_mgr.get_record(&fid_cimd).await.unwrap().is_some());
     }
 }
