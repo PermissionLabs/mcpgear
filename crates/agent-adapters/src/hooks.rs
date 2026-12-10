@@ -18,8 +18,8 @@ set -eu
 PAYLOAD=$(cat)
 
 # Block human-gated subcommands regardless of flag order or simple quoting
-if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret)["'\'']?([[:space:]]|$)'; then
-  if ! printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+auth[[:space:]]+status([[:space:]]|$)'; then
+if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret|import)["'\'']?([[:space:]]|$)'; then
+  if ! printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+(auth[[:space:]]+status|import[^|;&\n]*--dry-run)([[:space:]]|$)'; then
     printf '{"decision":"block","reason":"mcpgear guardrail: human-gated security commands must be run by the human operator, never by an agent."}\n'
     exit 2
   fi
@@ -79,6 +79,7 @@ pub fn export_permissions_for_agent(
         "Bash(mcpgear lock:*)".to_string(),
         "Bash(mcpgear trust:*)".to_string(),
         "Bash(mcpgear on:*)".to_string(),
+        "Bash(mcpgear import:*)".to_string(),
         "Bash(mcpgear auth login:*)".to_string(),
         "Bash(mcpgear auth revoke:*)".to_string(),
         "Bash(mcpgear secret:*)".to_string(),
@@ -142,22 +143,28 @@ pub fn export_permissions_for_agent(
     }
 }
 
-/// Renders a macOS `launchd` LaunchAgent plist that launches `mcpgeard` cleanly without
-/// pre-binding conflicting Unix socket paths.
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Renders a macOS `launchd` LaunchAgent plist that keeps `mcpgeard` running reliably in
+/// the background (without `--idle-exit-secs`, because macOS LaunchAgents without
+/// `launch_activate_socket` will not respawn after a clean idle exit).
 pub fn render_launchd_plist(
     mcpgear_bin: &Path,
     paths: &McpgearPaths,
-    idle_exit_secs: u64,
+    _idle_exit_secs: u64,
 ) -> String {
-    let mut args = format!(
-        "    <string>{}</string>\n    <string>daemon</string>\n    <string>start</string>",
-        mcpgear_bin.display()
-    );
-    if idle_exit_secs > 0 {
-        args.push_str(&format!(
-            "\n    <string>--idle-exit-secs</string>\n    <string>{idle_exit_secs}</string>"
-        ));
-    }
+    let bin = xml_escape(&mcpgear_bin.display().to_string());
+    let config_dir = xml_escape(&paths.config_dir.display().to_string());
+    let state_dir = xml_escape(&paths.state_dir.display().to_string());
+    let home_dir = xml_escape(&paths.materialized_dir.display().to_string());
+    let run_dir = xml_escape(&paths.run_dir.display().to_string());
+    let log_path = xml_escape(&paths.state_dir.join("mcpgeard.log").display().to_string());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -167,13 +174,25 @@ pub fn render_launchd_plist(
   <string>dev.mcpgear.daemon</string>
   <key>ProgramArguments</key>
   <array>
-{args}
+    <string>{bin}</string>
+    <string>daemon</string>
+    <string>start</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>MCPGEAR_CONFIG_DIR</key>
+    <string>{config_dir}</string>
+    <key>MCPGEAR_STATE_DIR</key>
+    <string>{state_dir}</string>
+    <key>MCPGEAR_HOME</key>
+    <string>{home_dir}</string>
     <key>MCPGEAR_RUN_DIR</key>
     <string>{run_dir}</string>
   </dict>
+  <key>StandardOutPath</key>
+  <string>{log_path}</string>
+  <key>StandardErrorPath</key>
+  <string>{log_path}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -185,8 +204,7 @@ pub fn render_launchd_plist(
   <string>Background</string>
 </dict>
 </plist>
-"#,
-        run_dir = paths.run_dir.display(),
+"#
     )
 }
 

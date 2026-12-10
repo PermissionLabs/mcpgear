@@ -7,6 +7,7 @@ pub mod codegen;
 pub mod codex;
 pub mod extra_adapters;
 pub mod hooks;
+pub mod import;
 pub mod skills;
 
 use mcpgear_core::config::{AgentKind, MachineConfig};

@@ -1,4 +1,4 @@
-> **Status:** `mcpgear` **v0.1 MVP** is implemented as a 6-crate Rust workspace (build from source with `cargo build --release`; signed prebuilt binaries and Homebrew tap are planned for the first tagged release).
+> **Status:** `mcpgear` **v0.3** is implemented as a 6-crate Rust workspace (default build + optional `--features tailnet-gateway`). Build from source with `cargo build --release` or run the zero-pollution Day-0 sandbox via `./scripts/day0-smoke.sh`.
 
 ```text
   ███╗   ███╗ ██████╗██████╗  ██████╗ ███████╗ █████╗ ██████╗ 
@@ -9,16 +9,16 @@
   ╚═╝     ╚═╝ ╚═════╝╚═╝      ╚═════╝ ╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝
 ```
 
-**Ultra-lightweight Rust switchgear for MCP — unify Claude Code, Codex CLI, and Antigravity across every machine.**
+**Ultra-lightweight Rust switchgear for MCP — unify Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, and Windsurf across every machine.**
 
-[![Status](https://img.shields.io/badge/status-v0.1%20MVP-7c3aed?style=flat-square)](#roadmap)
-[![Language](https://img.shields.io/badge/built%20with-Rust-f97316?style=flat-square)](#roadmap)
+[![Status](https://img.shields.io/badge/status-v0.3-7c3aed?style=flat-square)](#cli-reference)
+[![Language](https://img.shields.io/badge/built%20with-Rust-f97316?style=flat-square)](#installation)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2563eb?style=flat-square)](#license)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-475569?style=flat-square)](#installation)
 [![Protocol](https://img.shields.io/badge/protocol-MCP%20%2B%20OAuth%202.1-10b981?style=flat-square)](https://modelcontextprotocol.io)
 [![Exposure](https://img.shields.io/badge/mode--b-FUSE--free%20CLI%20%2B%20SKILL.md-0ea5e9?style=flat-square)](#hybrid-exposure-native-mcp-vs-foldercli--skillmd)
 
-[Architecture Spec](docs/ARCHITECTURE.md) · [Agent Contract](AGENTS.md) · [Quick Start (v0.1 Target)](#quick-start-v01-target) · [Multi-Device Security](#multi-device-trust-boundaries) · [Comparison](#how-mcpgear-compares) · [Roadmap](#roadmap)
+[Architecture Spec](docs/ARCHITECTURE.md) · [Agent Contract](AGENTS.md) · [Quick Start](#quick-start) · [Zero-Pollution Day-0 Test](#zero-pollution-day-0-sandbox) · [Multi-Device Security](#multi-device-trust-boundaries) · [CLI Reference](#cli-reference)
 
 ---
 
@@ -101,9 +101,9 @@ cp target/release/mcpgear ~/.local/bin/mcpgear
 mcpgear --version
 ```
 
-### Planned Release Channels
+### Release Channels
 
-> Tagged releases under **PermissionLabs** (`PermissionLabs/mcpgear`) will distribute **signed, checksum-verified binaries** (GitHub Releases with SHA-256 checksums and attestations/cosign) and a Homebrew tap—never unverified `curl | sh` scripts for a credential-handling daemon.
+> Tagged `v*` releases under **PermissionLabs** (`PermissionLabs/mcpgear`) publish **SHA-256 checksum-verified prebuilt binaries** (macOS ARM64/x86_64 & Linux x86_64) via GitHub Releases (cosign attestations and a Homebrew tap are planned)—never unverified `curl | sh` scripts for a credential-handling daemon.
 
 ```bash
 # Planned: Homebrew (macOS & Linux)
@@ -115,14 +115,23 @@ cargo install mcpgear --locked
 
 ---
 
-## Quick Start (v0.1 Target)
-
-The v0.1 MVP uses pinned stdio servers, allowlisted local secret brokers (`exec://<alias>/<key>`, macOS `keychain://`, allowlisted `env://`), mandatory local bindings, and allowlist-only Mode B—with no OAuth dependency required to start:
+## Quick Start
 
 ### 1. Initialize your machine trust root & Git config repo
 
 ```bash
 mcpgear init --machine macbook --trust-tier personal
+```
+
+Optional: safely migrate existing MCP servers from Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, or Windsurf (**strips env/header values and skips credential-bearing CLI args/URLs**):
+
+```bash
+mcpgear import --from claude --dry-run
+mcpgear import --from claude
+# Then hand over ownership of imported servers from the source editor and restart daemon:
+mcpgear validate && mcpgear daemon stop
+mcpgear adopt <server-id> --agent claude
+mcpgear sync --force <server-id>
 ```
 
 ### 2. Define broker aliases & mandatory bindings in `~/.local/state/mcpgear/machine.toml`
@@ -189,16 +198,18 @@ servers:
       allow: ["list_issues", "get_issue", "get_trace"]
 ```
 
-### 4. Start the daemon, preview diffs, and sync all providers
+### 4. Preview diffs, sync all providers, and let `mcpgeard` auto-start on demand
 
 ```bash
-mcpgear daemon start
+mcpgear validate                    # Verify trust root, bindings, and catalog schema
 mcpgear sync --dry-run              # Inspect redacted 3-way merge diffs first
 mcpgear sync                        # Apply native configs + materialize Mode B skills
-mcpgear doctor                      # Check daemon context, shadow configs & sandbox socket path
+mcpgear doctor                      # Check daemon status, shadow configs & sandbox socket path
 ```
 
-### 5. Preview: One-Shot OAuth 2.1 & Headless Relay *(Planned v0.2)*
+> `mcpgear call`, `mcpgear proxy`, `mcpgear brief`, `mcpgear resources`, `mcpgear read`, and `mcpgear diff` automatically start a detached `mcpgeard` background daemon when `data.sock` is not running (set `MCPGEAR_NO_AUTOSTART=1` to disable). For boot-time startup, generate a service template via `mcpgear daemon service-unit --platform launchd|systemd`.
+
+### 5. One-Shot OAuth 2.1 & Headless Relay
 
 ```bash
 # Authenticate pending OAuth MCPs (with OS human-presence check & expected_identity verification)
@@ -206,6 +217,16 @@ mcpgear auth login --all
 
 # On headless mini-1 (PKCE code_verifier stays strictly on mini-1)
 mcpgear auth login linear --headless
+```
+
+### Zero-Pollution Day-0 Sandbox
+
+Want to test fresh-user onboarding (`init → import → sync → auto-start → call → proxy → codegen → rollback`) without touching your real `~/.claude.json`, `~/.codex/config.toml`, or `~/.local/state/mcpgear`?
+
+```bash
+./scripts/day0-smoke.sh
+# Or run the automated compiled-binary Day-0 integration suite:
+cargo test -p mcpgear --test onboarding_e2e
 ```
 
 ---
@@ -249,16 +270,16 @@ lock_write = false
 
 - Servers tagged `credential_class: personal` or `prod` are **blocked at compile time and runtime** on `mini-1` / `mini-2`.
 - Git overlays can only *raise* a server's `credential_class` or *narrow* approved bindings and tool allowlists—never weaken `machine.toml`.
-- **Planned v0.2:** OAuth logins verify `expected_identity` after token exchange (revoking/discarding mismatched tokens), and headless hosts accept only SSH-signed `locks/*.json` entries.
-- **Planned v0.3:** Feature-gated **Tailnet Dev Gateway** (`WhoIs`-authenticated peers, hub ceiling `<= dev`, non-Git per-peer/per-tool read-only-by-default exports) for multi-host T3/community setups.
+- **OAuth identity pinning & signed locks (`v0.2`):** OAuth logins verify `expected_identity` after token exchange (revoking/discarding mismatched tokens), and headless hosts accept only SSH-signed `locks/*.json` entries.
+- **Tailnet Dev Gateway (`v0.3`, `--features tailnet-gateway`):** `WhoIs`-authenticated peers, hub ceiling `<= dev`, non-Git per-peer/per-tool read-only-by-default exports for multi-host dev setups.
 
 ---
 
 ## How MCPGear Compares
 
-| Tool | Primary Focus | Multi-Provider Sync (Claude/Codex/Antigravity) | Per-Host Security Ceiling | Mode B (FUSE-Free CLI + `SKILL.md`) |
+| Tool | Primary Focus | Multi-Provider Sync (Claude/Codex/Antigravity/Cursor/Gemini/OpenCode/Windsurf) | Per-Host Security Ceiling | Mode B (FUSE-Free CLI + `SKILL.md`) |
 |---|---|---|---|---|
-| **MCPGear** *(planned)* | Ultra-lightweight Rust harness, auth daemon & circuit breaker | Yes (modular adapters, 3-way semantic merge) | Yes (non-Git `machine.toml`, mandatory bindings, scrubber; v0.2 identity check & signed locks) | Yes (POSIX CLI + flat `SKILL.md` + `brief`; v0.2 confirm/hooks) |
+| **MCPGear** | Ultra-lightweight Rust harness, auth daemon & circuit breaker | Yes (modular adapters, 3-way semantic merge, `import`) | Yes (non-Git `machine.toml`, mandatory bindings, identity check, signed locks, scrubber) | Yes (POSIX CLI + flat `SKILL.md` + `brief` + `codegen` + confirm/hooks) |
 | **`openai/mcpfs`** | Experimental Linux FUSE/virtio-fs MCP mount | No | No | Linux FUSE only (requires kernel FUSE) |
 | **Docker MCP Gateway / MetaMCP / 1MCP** | Containerized or central MCP aggregator | Manual client wiring | Central proxy model | No |
 | **Config-sync tools (`bridle`, `mcp-dock`)** | Client config synchronization | Partial | No unified auth/policy daemon | No |
@@ -266,29 +287,29 @@ lock_write = false
 
 ---
 
-## CLI Reference (Target)
+## CLI Reference
 
-| Command | Target | Description |
+| Command | Version | Description |
 |---|---|---|
 | `mcpgear init` | v0.1 | Create machine-local `machine.toml` trust root and `~/.config/mcpgear` |
-| `mcpgear validate` | v0.1 | Validate catalog, mandatory bindings, and short-secret scrubber warnings |
-| `mcpgear daemon start \| install` | v0.1 / v0.2 | Run `mcpgeard` (v0.2 adds `launchd` / `systemd --user` socket activation) |
-| `mcpgear proxy <server>` | v0.1 | Native stdio bridge invoked by Claude/Codex/Antigravity over `data.sock` |
+| `mcpgear import --from <agent> [--path <file>] [--credential-class ...] [--dry-run] [--json]` | v0.3 | Migrate existing MCP servers from Claude/Codex/Antigravity/etc. (strips env/header secrets & skips secret-bearing args/URLs) |
+| `mcpgear validate [--json]` | v0.1 | Validate trust root, mandatory bindings, gateway config, and catalog schema |
+| `mcpgear daemon start \| stop \| service-unit` | v0.1 / v0.3 | Run or stop `mcpgeard`, or print macOS `launchd` / Linux `systemd --user` unit templates |
+| `mcpgear proxy <server>` | v0.1 | Native stdio bridge invoked by coding agents over `data.sock` (auto-starts daemon if needed) |
 | `mcpgear sync [--dry-run] [--force <id>]` | v0.1 | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
-| `mcpgear adopt <id>` | v0.1 | Explicitly transfer an unmanaged provider entry into `mcpgear` ownership |
-| `mcpgear status [--json]` | v0.1 | Show exposure mode, policy status, auth/store state, and cached health |
+| `mcpgear adopt <id> --agent <agent>` | v0.1 | Explicitly transfer an unmanaged provider entry into `mcpgear` ownership |
+| `mcpgear status [--json]` | v0.1 | Show exposure mode, policy status, and daemon health |
 | `mcpgear brief [--for <agent>] [--server <id>] [--json \| --markdown]` | v0.1 | Emit sanitized, bounded healthy-MCP summary & child-agent handoff hints |
-| `mcpgear on <id>` / `off <id>` | v0.1 | Local toggle via `local.override.yaml` (`on` for non-public servers requires v0.2 human presence) |
-| `mcpgear call <server> <tool> [--json \| --stdin]` | v0.1 | Invoke a Mode B tool (`--fields`, `--max-bytes`, `--compact`; v0.2 adds `--envelope`/`--raw`/flags) |
-| `mcpgear rollback` / `uninstall` | v0.1 | Cleanly remove `mcpgear`-owned entries (v0.2 adds inverse 3-way rollback), or full uninstall |
-| `mcpgear doctor [--json]` | v0.1 | Verify daemon-context secret store, `.mcp.json` shadowing, and sandbox `allowUnixSockets` path |
-| `mcpgear auth login <id \| --all> [--headless]` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification |
-| `mcpgear secret set <key>` | v0.2 | Provision a secret into the prefixed Keychain store (human-presence gated) |
-| `mcpgear diff [id]` / `lock --approve <id>` | v0.2 | Inspect upstream catalog changes and SSH-sign `locks/<id>.json` |
-| `mcpgear approve <ticket>` | v0.2 | Trigger OS human-presence dialog for a `confirm`-tier tool ticket |
-| `mcpgear permissions export` | v0.2 | Emit Claude Code `PreToolUse` / Codex `hooks.json` rules for `mcpgear call` |
-| `mcpgear trust <repo>` | v0.2 | Pin content hash for a server-defining `.mcpgear.yaml` (human-presence gated) |
-| `mcpgear resources <id>` / `read <id> <uri>` | v0.2 | List and read MCP resources through `mcpgeard` |
+| `mcpgear on <id>` / `off <id>` | v0.1 / v0.2 | Local toggle via `local.override.yaml` (`on` for non-public servers requires OS human presence) |
+| `mcpgear call <server> <tool> [--json \| --stdin \| --arg k=v]` | v0.1 / v0.2 | Invoke a Mode B tool (`--fields`, `--max-bytes`, `--compact`, `--envelope`, `--raw`, `--ticket`) |
+| `mcpgear rollback` / `uninstall` | v0.1 / v0.2 | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
+| `mcpgear doctor [--json]` | v0.1 | Verify daemon health, trust root, `.mcp.json` shadowing, foreign skills, and sandbox socket path |
+| `mcpgear auth login <id \| --all> [--headless]` / `status` / `revoke` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification + RFC 7009 revocation |
+| `mcpgear diff <id>` / `lock --approve <id> --key <ssh_key>` | v0.2 | Inspect upstream catalog drift and SSH-sign `locks/<id>.json` |
+| `mcpgear approve <ticket>` | v0.2 | Trigger OS human-presence dialog for a `confirm`-tier tool ticket (`control.sock`) |
+| `mcpgear permissions export --for <agent>` | v0.2 | Emit Claude Code `PreToolUse` / Codex `hooks.json` advisory guardrails |
+| `mcpgear profile use\|clear` / `trust <repo>` | v0.2 | Narrow local active profiles or pin trusted workspace repositories (human-gated) |
+| `mcpgear resources <id>` / `read <id> <uri>` | v0.2 | List and read MCP resources through `mcpgeard` (binary blobs spilled to `0600` files) |
 | `mcpgear codegen [--lang py\|ts\|all] [--server <id>]` | v0.3 | Generate thin zero-dependency Python/TypeScript Mode B wrappers (`--stdin --envelope`) |
 
 ### Opt-In Additional Agent Adapters (`v0.3`)

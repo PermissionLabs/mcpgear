@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: ${{ matrix.os }} (default + tailnet-gateway)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check whitespace & formatting hygiene
+        run: git diff --check
+
+      - name: Run workspace tests (including Day-0 onboarding E2E)
+        run: cargo test --workspace
+
+      - name: Run Tailnet Dev Gateway feature tests
+        run: |
+          cargo test -p mcpgear-daemon --features tailnet-gateway
+          cargo test -p mcpgear --features tailnet-gateway
+
+      - name: Clippy (default & tailnet-gateway, -D warnings)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p mcpgear-daemon -p mcpgear --all-targets --features tailnet-gateway -- -D warnings
+
+      - name: Run Day-0 zero-pollution smoke script
+        run: |
+          chmod +x scripts/day0-smoke.sh
+          MCPGEAR_BIN=./target/debug/mcpgear ./scripts/day0-smoke.sh

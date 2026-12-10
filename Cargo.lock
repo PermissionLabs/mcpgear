@@ -731,6 +731,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "mcpgear-agent-adapters",
  "mcpgear-auth",
  "mcpgear-core",
@@ -738,6 +739,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "tokio",
  "toml",
 ]
@@ -750,9 +752,12 @@ dependencies = [
  "mcpgear-core",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "thiserror",
+ "toml",
  "toml_edit",
+ "url",
 ]
 
 [[package]]

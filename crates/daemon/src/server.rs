@@ -1040,7 +1040,24 @@ pub async fn run_daemon(
             (true, None, dl, cl)
         } else {
             // Hold exclusive startup lock through bind AND shutdown cleanup to prevent stale-socket races!
-            let lf = acquire_exclusive_lock(&lock_path)?;
+            let lf = match acquire_exclusive_lock(&lock_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    // If another healthy mcpgeard is already serving this socket, exit 0 cleanly
+                    // so launchd (`KeepAlive: SuccessfulExit = false`) does not crash-loop.
+                    if matches!(
+                        tokio::time::timeout(
+                            Duration::from_millis(300),
+                            crate::ipc::send_daemon_request(&sock_path, &DaemonRequest::Ping),
+                        )
+                        .await,
+                        Ok(Ok(DaemonResponse::Pong { .. }))
+                    ) {
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
+            };
             prepare_socket_path(&sock_path).await?;
             let dl = UnixListener::bind(&sock_path)?;
             #[cfg(unix)]
@@ -1300,6 +1317,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
                 }));
             }
             let data = json!({
+                "pid": std::process::id(),
                 "machine_id": state.machine.machine_id,
                 "trust_tier": state.machine.trust_tier,
                 "machine_toml_sha256": &state.machine_hash[..12],
@@ -1647,7 +1665,7 @@ async fn build_brief(
         "note": "Cached host-scoped observation; remote children must re-run `mcpgear brief` locally.",
         "guardrails": [
             "Exit codes 3/4/5/7 mean stop and report to the human user.",
-            "Never run mcpgear approve, trust, lock --approve, on (non-public), sync --force, or auth login.",
+            "Never run mcpgear approve, trust, lock --approve, on (non-public), import, sync --force, or auth login.",
             "Never edit machine.toml, locks/*.json, or provider MCP configs directly."
         ],
         "policy_blocked_count": blocked_count,
@@ -1657,7 +1675,7 @@ async fn build_brief(
     let content = if markdown {
         let mut md = format!(
             "<!-- mcpgear brief: host={} gen={} (cached; remote children re-run locally) -->\n\
-> Guardrails: exits 3/4/5/7 = stop & report. Never self-approve (`approve`/`trust`/`lock`/`on`/`sync --force`/`auth login`) or edit trust files.\n\n\
+> Guardrails: exits 3/4/5/7 = stop & report. Never self-approve (`approve`/`trust`/`lock`/`on`/`import`/`sync --force`/`auth login`) or edit trust files.\n\n\
 ```text\n",
             state.machine.machine_id, gen_hash
         );

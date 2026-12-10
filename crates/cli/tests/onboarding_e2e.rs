@@ -1,0 +1,343 @@
+//! Day-0 zero-pollution compiled-binary end-to-end onboarding test.
+//!
+//! Runs the real `mcpgear` CLI binary inside an isolated temporary `$HOME` (with `CODEX_HOME`
+//! isolated and `MCPGEAR_MACHINE_TOML`/`MCPGEAR_NO_AUTOSTART` cleared, never touching the
+//! developer's real configs or credentials!) to guarantee fresh-user onboarding stays
+//! reproducible even after dogfooding on a developer machine.
+
+use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn mcpgear_cmd(tmp_home: &Path, run_dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mcpgear"));
+    cmd.env("HOME", tmp_home)
+        .env("CODEX_HOME", tmp_home.join(".codex"))
+        .env("XDG_CONFIG_HOME", tmp_home.join(".config"))
+        .env("XDG_STATE_HOME", tmp_home.join(".local/state"))
+        .env("MCPGEAR_CONFIG_DIR", tmp_home.join(".config/mcpgear"))
+        .env("MCPGEAR_STATE_DIR", tmp_home.join(".local/state/mcpgear"))
+        .env("MCPGEAR_HOME", tmp_home.join(".mcpgear"))
+        .env("MCPGEAR_RUN_DIR", run_dir)
+        .env_remove("MCPGEAR_MACHINE_TOML")
+        .env_remove("MCPGEAR_NO_AUTOSTART");
+    cmd
+}
+
+/// RAII cleanup guard ensuring any auto-started test daemon is stopped even if an assertion panics.
+struct DaemonStopGuard {
+    home: PathBuf,
+    run_dir: PathBuf,
+}
+
+impl Drop for DaemonStopGuard {
+    fn drop(&mut self) {
+        let _ = mcpgear_cmd(&self.home, &self.run_dir)
+            .args(["daemon", "stop"])
+            .output();
+    }
+}
+
+#[test]
+fn day0_fresh_user_onboarding_autostart_proxy_import_codegen_and_clean_uninstall() {
+    // Skip cleanly if this host has a root-owned /etc/mcpgear/machine.toml (headless worker)
+    // that intentionally cannot be overridden by HOME/MCPGEAR_MACHINE_TOML.
+    if Path::new("/etc/mcpgear/machine.toml").exists() {
+        return;
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix("mg-day0-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let home = tmp.path();
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let _guard = DaemonStopGuard {
+        home: home.to_path_buf(),
+        run_dir: run_dir.clone(),
+    };
+
+    // Seed a pre-existing ~/.claude.json with:
+    // - an unmanaged user server carrying an env secret
+    // - a server with a secret in CLI args
+    // - a server with a secret in a URL query string
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{
+  "mcpServers": {
+    "user-unmanaged": {
+      "command": "/usr/bin/python3",
+      "args": ["-c", "print('ok')"],
+      "env": {
+        "MY_SECRET": "sk_live_day0_do_not_copy_999"
+      }
+    },
+    "secret-arg-srv": {
+      "command": "/usr/bin/python3",
+      "args": ["--api-key=sk_live_day0_arg_leak_888"]
+    },
+    "secret-query-srv": {
+      "url": "https://mcp.example.com/mcp?token=day0_query_leak_777"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    // 1. `mcpgear init` + `mcpgear validate`
+    let init = mcpgear_cmd(home, &run_dir)
+        .args(["init", "--machine", "day0-mac", "--trust-tier", "personal"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let val0 = mcpgear_cmd(home, &run_dir).arg("validate").output().unwrap();
+    assert!(
+        val0.status.success(),
+        "initial validate failed: {}",
+        String::from_utf8_lossy(&val0.stderr)
+    );
+
+    // 2. `mcpgear import --from claude --dry-run --json` strips env secrets and skips arg/query secrets!
+    let imp = mcpgear_cmd(home, &run_dir)
+        .args(["import", "--from", "claude", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        imp.status.success(),
+        "import dry-run failed: {}",
+        String::from_utf8_lossy(&imp.stderr)
+    );
+    let imp_stdout = String::from_utf8(imp.stdout).unwrap();
+    for secret in [
+        "sk_live_day0_do_not_copy_999",
+        "sk_live_day0_arg_leak_888",
+        "day0_query_leak_777",
+    ] {
+        assert!(!imp_stdout.contains(secret), "secret leaked in import dry-run: {secret}");
+    }
+    assert!(imp_stdout.contains("MY_SECRET"));
+    assert!(imp_stdout.contains("user-unmanaged"));
+
+    // 3. Configure a local mock stdio MCP server + binding (simulating a user's first server)
+    let mock_py = home.join("demo_mcp.py");
+    std::fs::write(
+        &mock_py,
+        r#"import sys, json
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if rid is None:
+        continue
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1.0"}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"hello","description":"Says hello","inputSchema":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}}]}}
+    elif m == "tools/call":
+        name = req["params"].get("arguments", {}).get("name", "world")
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"structuredContent":{"greeting":f"hi {name}"},"content":[{"type":"text","text":f"hi {name}"}],"isError":False}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+
+    let py_bin = if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let machine_toml_path = home.join(".local/state/mcpgear/machine.toml");
+    let mut mt = std::fs::read_to_string(&machine_toml_path).unwrap();
+    mt.push_str(&format!(
+        "\n[bindings.demo]\ncredential_class = \"public\"\ncommand = \"{py_bin}\"\nargv = [\"{}\"]\n",
+        mock_py.display()
+    ));
+    std::fs::write(&machine_toml_path, mt).unwrap();
+
+    let catalog_path = home.join(".config/mcpgear/mcpgear.yaml");
+    std::fs::write(
+        &catalog_path,
+        format!(
+            r#"apiVersion: mcpgear/v1alpha1
+defaults:
+  expose: both
+  proxy: uds
+  credential_class: public
+  catalog_integrity: warn
+  idle_timeout_secs: 300
+servers:
+  demo:
+    description: "Day-0 demo server"
+    transport:
+      type: stdio
+      command: "{py_bin}"
+      args: ["{}"]
+      lifecycle: stateless
+    auth:
+      type: none
+    credential_class: public
+    expose: both
+    tools:
+      allow: ["hello"]
+"#,
+            mock_py.display()
+        ),
+    )
+    .unwrap();
+
+    let val1 = mcpgear_cmd(home, &run_dir).arg("validate").output().unwrap();
+    assert!(
+        val1.status.success(),
+        "validate with server failed: {}",
+        String::from_utf8_lossy(&val1.stderr)
+    );
+
+    // 4. `mcpgear sync` writes Claude/Codex/Antigravity without touching `user-unmanaged`
+    let sync = mcpgear_cmd(home, &run_dir).arg("sync").output().unwrap();
+    assert!(
+        sync.status.success(),
+        "sync failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let claude_after_sync: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert!(claude_after_sync["mcpServers"]["user-unmanaged"].is_object());
+    assert!(claude_after_sync["mcpServers"]["demo"].is_object());
+
+    // 5. `mcpgear call` AUTO-STARTS mcpgeard without running `mcpgear daemon start`!
+    let mut call_child = mcpgear_cmd(home, &run_dir)
+        .args(["call", "demo", "hello", "--stdin", "--envelope"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    call_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"name":"day0"}"#)
+        .unwrap();
+    let call_out = call_child.wait_with_output().unwrap();
+    assert!(
+        call_out.status.success(),
+        "auto-started call failed: {}",
+        String::from_utf8_lossy(&call_out.stderr)
+    );
+    let call_env: Value = serde_json::from_slice(&call_out.stdout).unwrap();
+    assert_eq!(call_env["ok"], true);
+    assert_eq!(call_env["data"]["greeting"], "hi day0");
+
+    // Ensure clean status formatting (no raw Rust Debug `String("personal")`!)
+    let status_human = mcpgear_cmd(home, &run_dir).arg("status").output().unwrap();
+    let status_txt = String::from_utf8(status_human.stdout).unwrap();
+    assert!(status_txt.contains("machine: day0-mac (personal)"));
+    assert!(!status_txt.contains("String("));
+    assert!(status_txt.contains("status=allowed"));
+
+    // 6. `mcpgear call` missing required arg -> exit 2 + guaranteed not_executed
+    let mut bad_call = mcpgear_cmd(home, &run_dir)
+        .args(["call", "demo", "hello", "--stdin", "--envelope"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bad_call.stdin.as_mut().unwrap().write_all(b"{}").unwrap();
+    let bad_out = bad_call.wait_with_output().unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+    let bad_env: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(bad_env["execution_outcome"], "not_executed");
+
+    // 7. `mcpgear proxy demo` piped EOF test MUST drain ALL 3 JSON-RPC replies!
+    let mut proxy_child = mcpgear_cmd(home, &run_dir)
+        .args(["proxy", "demo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = proxy_child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"day0\",\"version\":\"1\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hello\",\"arguments\":{\"name\":\"native\"}}}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+    let proxy_out = proxy_child.wait_with_output().unwrap();
+    assert!(
+        proxy_out.status.success(),
+        "proxy failed: {}",
+        String::from_utf8_lossy(&proxy_out.stderr)
+    );
+    let proxy_txt = String::from_utf8(proxy_out.stdout).unwrap();
+    let proxy_lines: Vec<&str> = proxy_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        proxy_lines.len(),
+        3,
+        "expected 3 JSON-RPC replies before proxy exit, got: {proxy_txt}"
+    );
+    assert!(proxy_txt.contains("hi native"));
+
+    // 8. `mcpgear daemon service-unit --platform launchd` exports full paths & NO --idle-exit-secs
+    let plist = mcpgear_cmd(home, &run_dir)
+        .args(["daemon", "service-unit", "--platform", "launchd"])
+        .output()
+        .unwrap();
+    assert!(plist.status.success());
+    let plist_txt = String::from_utf8(plist.stdout).unwrap();
+    assert!(plist_txt.contains("MCPGEAR_CONFIG_DIR"));
+    assert!(plist_txt.contains("SuccessfulExit"));
+    assert!(!plist_txt.contains("--idle-exit-secs"));
+
+    // 9. `mcpgear codegen --lang all` + `mcpgear doctor`
+    let cg = mcpgear_cmd(home, &run_dir)
+        .args(["codegen", "--lang", "all"])
+        .output()
+        .unwrap();
+    assert!(cg.status.success());
+    assert!(home.join(".mcpgear/sdk/py/mcpgear_demo.py").exists());
+    assert!(home.join(".mcpgear/sdk/ts/demo.ts").exists());
+
+    let doc = mcpgear_cmd(home, &run_dir).arg("doctor").output().unwrap();
+    assert!(
+        doc.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc.stdout)
+    );
+
+    // 10. `mcpgear uninstall` cleanly removes managed entries, skills, AND stops running mcpgeard!
+    let uninst = mcpgear_cmd(home, &run_dir)
+        .arg("uninstall")
+        .output()
+        .unwrap();
+    assert!(uninst.status.success());
+    let claude_after_uninst: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert!(claude_after_uninst["mcpServers"]["user-unmanaged"].is_object());
+    assert!(claude_after_uninst["mcpServers"].get("demo").is_none());
+    assert!(!home.join(".claude/skills/mcpgear-demo").exists());
+
+    let doc_after = mcpgear_cmd(home, &run_dir)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let doc_val: Value = serde_json::from_slice(&doc_after.stdout).unwrap();
+    assert_eq!(doc_val["daemon_running"], false);
+}

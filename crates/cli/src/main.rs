@@ -7,6 +7,9 @@ use mcpgear_agent_adapters::hooks::{
     export_permissions_for_agent, render_launchd_plist, render_pretool_guard_script,
     render_systemd_units,
 };
+use mcpgear_agent_adapters::import::{
+    ImportSummary, apply_import_plans, compute_import_plan_digest, plan_import_from_file,
+};
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
     HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome, PresencePrompt,
@@ -112,6 +115,23 @@ impl From<CliCodegenLang> for CodegenLang {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCredentialClass {
+    Public,
+    Dev,
+    Personal,
+}
+
+impl From<CliCredentialClass> for CredentialClass {
+    fn from(v: CliCredentialClass) -> Self {
+        match v {
+            CliCredentialClass::Public => CredentialClass::Public,
+            CliCredentialClass::Dev => CredentialClass::Dev,
+            CliCredentialClass::Personal => CredentialClass::Personal,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Bootstrap machine-local machine.toml trust root and ~/.config/mcpgear catalog
@@ -122,6 +142,22 @@ enum Commands {
         trust_tier: CliTrustTier,
         #[arg(long)]
         force: bool,
+    },
+    /// Safely migrate existing MCP servers from Claude/Codex/Antigravity/etc. (skips secret-bearing args/URLs; strips env/header values)
+    Import {
+        #[arg(long = "from", value_enum)]
+        from_agent: CliAgent,
+        /// Optional explicit config file path (defaults to the agent's standard config path)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Credential class assigned to imported servers (defaults to mcpgear.yaml defaults.credential_class)
+        #[arg(long, value_enum)]
+        credential_class: Option<CliCredentialClass>,
+        /// Preview the import plan without modifying machine.toml or mcpgear.yaml
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Validate machine.toml trust root, mandatory bindings, and catalog schema
     Validate {
@@ -292,7 +328,7 @@ enum Commands {
 enum DaemonAction {
     /// Run mcpgeard in the foreground on data.sock and control.sock
     Start {
-        /// Self-exit after N idle seconds (for launchd / systemd socket activation)
+        /// Self-exit after N idle seconds (for systemd socket activation or auto-start)
         #[arg(long)]
         idle_exit_secs: Option<u64>,
         /// Skip root-ownership check on /etc/mcpgear/machine.toml (debug builds only)
@@ -300,7 +336,9 @@ enum DaemonAction {
         #[arg(long, hide = true)]
         allow_non_root_headless: bool,
     },
-    /// Print launchd or systemd --user socket-activation unit templates
+    /// Gracefully stop a running local mcpgeard daemon
+    Stop,
+    /// Print launchd or systemd --user service unit templates
     ServiceUnit {
         #[arg(long, default_value = "launchd")]
         platform: String,
@@ -373,6 +411,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             cmd_init(&paths, &machine, trust_tier.into(), force)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Import {
+            from_agent,
+            path,
+            credential_class,
+            dry_run,
+            json: as_json,
+        } => {
+            cmd_import(
+                &paths,
+                from_agent.into(),
+                path.as_deref(),
+                credential_class.map(Into::into),
+                dry_run,
+                as_json,
+            )
+            .await
+        }
         Commands::Validate { json: as_json } => cmd_validate(&paths, as_json),
         Commands::Daemon { action } => match action {
             DaemonAction::Start {
@@ -394,6 +449,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 run_daemon(dcfg, None)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            DaemonAction::Stop => {
+                if stop_daemon_if_running(&paths).await? {
+                    println!("Stopped mcpgeard.");
+                } else {
+                    println!("mcpgeard is not running.");
+                }
                 Ok(ExitCode::SUCCESS)
             }
             DaemonAction::ServiceUnit {
@@ -496,8 +559,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         },
         Commands::Profile { action } => cmd_profile(&paths, action).await,
         Commands::Trust { repo_path } => cmd_trust(&paths, &repo_path).await,
-        Commands::Rollback { dry_run } => cmd_rollback(&paths, dry_run, false),
-        Commands::Uninstall { dry_run } => cmd_rollback(&paths, dry_run, true),
+        Commands::Rollback { dry_run } => cmd_rollback(&paths, dry_run, false).await,
+        Commands::Uninstall { dry_run } => cmd_rollback(&paths, dry_run, true).await,
         Commands::Doctor { json: as_json } => cmd_doctor(&paths, as_json).await,
     }
 }
@@ -646,7 +709,172 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     })
 }
 
+async fn ping_daemon_bounded(sock: &Path) -> bool {
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            send_daemon_request(sock, &DaemonRequest::Ping),
+        )
+        .await,
+        Ok(Ok(DaemonResponse::Pong { .. }))
+    )
+}
+
+async fn stop_daemon_if_running(paths: &McpgearPaths) -> Result<bool> {
+    let sock = paths.data_socket();
+    let status_res = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        send_daemon_request(&sock, &DaemonRequest::Status),
+    )
+    .await;
+    let Ok(Ok(DaemonResponse::Status { data })) = status_res else {
+        return Ok(false);
+    };
+    let Some(pid) = data["pid"].as_u64().and_then(|p| i32::try_from(p).ok()) else {
+        return Ok(false);
+    };
+    if pid <= 1 {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if !ping_daemon_bounded(&sock).await {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn autostart_disabled_by_env() -> bool {
+    std::env::var("MCPGEAR_NO_AUTOSTART")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn open_private_daemon_log(log_path: &Path) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(log_path)
+        .with_context(|| format!("failed to open private daemon log {}", log_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        let my_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != my_uid {
+            bail!(
+                "refusing unsafe daemon log target {} (not a regular file owned by current UID)",
+                log_path.display()
+            );
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Ensures `mcpgeard` is running on `data.sock`, auto-starting a detached, clean-env background
+/// daemon with `--idle-exit-secs 300` when absent (unless `MCPGEAR_NO_AUTOSTART=1`).
+async fn ensure_daemon_running(paths: &McpgearPaths) -> Result<()> {
+    let sock = paths.data_socket();
+    if ping_daemon_bounded(&sock).await {
+        return Ok(());
+    }
+    if autostart_disabled_by_env() {
+        bail!(
+            "cannot reach mcpgeard at {} (auto-start disabled by MCPGEAR_NO_AUTOSTART)",
+            sock.display()
+        );
+    }
+    let exe = std::env::current_exe().context("failed to locate mcpgear executable")?;
+    std::fs::create_dir_all(&paths.state_dir)?;
+    let log_path = paths.state_dir.join("mcpgeard.log");
+    let log_file = open_private_daemon_log(&log_path)?;
+    let log_err = log_file.try_clone()?;
+
+    // Clean environment: NEVER inherit HTTP(S)_PROXY, DYLD_*, LD_PRELOAD, or caller-tainted vars!
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["daemon", "start", "--idle-exit-secs", "300"])
+        .current_dir("/")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err));
+
+    for var in [
+        "HOME",
+        "PATH",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "MCPGEAR_CONFIG_DIR",
+        "MCPGEAR_STATE_DIR",
+        "MCPGEAR_HOME",
+        "MCPGEAR_RUN_DIR",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    if !Path::new("/etc/mcpgear/machine.toml").exists()
+        && let Some(val) = std::env::var_os("MCPGEAR_MACHINE_TOML")
+    {
+        cmd.env("MCPGEAR_MACHINE_TOML", val);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().context("failed to auto-start mcpgeard")?;
+
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if ping_daemon_bounded(&sock).await {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            if ping_daemon_bounded(&sock).await {
+                return Ok(());
+            }
+            bail!(
+                "auto-started mcpgeard exited early ({status}) — check {}",
+                log_path.display()
+            );
+        }
+    }
+    bail!(
+        "auto-started mcpgeard did not become ready at {} within 3s (check {})",
+        sock.display(),
+        log_path.display()
+    );
+}
+
 async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<ExitCode> {
+    ensure_daemon_running(paths).await?;
     let sock = paths.data_socket();
     let mut stream = UnixStream::connect(&sock).await.with_context(|| {
         format!(
@@ -675,16 +903,24 @@ async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<ExitCode> {
 
     let to_daemon = async {
         let mut line = String::new();
-        loop {
+        let res = loop {
             line.clear();
-            let n = stdin_lines.read_line(&mut line).await?;
-            if n == 0 {
-                break;
+            match stdin_lines.read_line(&mut line).await {
+                Ok(0) => break Ok(()),
+                Ok(_) => {
+                    if let Err(e) = sock_write.write_all(line.as_bytes()).await {
+                        break Err(e);
+                    }
+                    if let Err(e) = sock_write.flush().await {
+                        break Err(e);
+                    }
+                }
+                Err(e) => break Err(e),
             }
-            sock_write.write_all(line.as_bytes()).await?;
-            sock_write.flush().await?;
-        }
-        Ok::<_, std::io::Error>(())
+        };
+        // ALWAYS half-close write side even after a stdin read error so mcpgeard can flush and exit!
+        let _ = sock_write.shutdown().await;
+        res
     };
 
     let from_daemon = async {
@@ -701,9 +937,17 @@ async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<ExitCode> {
         Ok::<_, std::io::Error>(())
     };
 
+    tokio::pin!(to_daemon);
+    tokio::pin!(from_daemon);
     tokio::select! {
-        _ = to_daemon => {}
-        _ = from_daemon => {}
+        res = &mut from_daemon => {
+            res?;
+        }
+        send_res = &mut to_daemon => {
+            let recv_res = from_daemon.await;
+            send_res?;
+            recv_res?;
+        }
     }
 
     Ok(ExitCode::SUCCESS)
@@ -906,6 +1150,21 @@ fn cmd_adopt(paths: &McpgearPaths, server: &str, agent: AgentKind) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+fn format_policy_status(val: &Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(obj) = val.as_object()
+        && let Some((k, v)) = obj.iter().next()
+    {
+        if let Some(reason) = v.get("reason").and_then(Value::as_str) {
+            return format!("{k} ({reason})");
+        }
+        return k.clone();
+    }
+    val.to_string()
+}
+
 async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let sock = paths.data_socket();
     if let Ok(DaemonResponse::Status { data }) =
@@ -915,10 +1174,10 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&data)?);
         } else {
             println!(
-                "mcpgeard: running ({})\nmachine: {} ({:?})",
+                "mcpgeard: running ({})\nmachine: {} ({})",
                 sock.display(),
                 data["machine_id"].as_str().unwrap_or("?"),
-                data["trust_tier"]
+                data["trust_tier"].as_str().unwrap_or("?")
             );
             if let Some(arr) = data["servers"].as_array() {
                 for s in arr {
@@ -927,7 +1186,7 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
                         s["id"].as_str().unwrap_or(""),
                         s["expose"].as_str().unwrap_or(""),
                         s["credential_class"].as_str().unwrap_or(""),
-                        s["policy_status"]
+                        format_policy_status(&s["policy_status"])
                     );
                 }
             }
@@ -975,6 +1234,7 @@ async fn cmd_brief(
     markdown: bool,
 ) -> Result<ExitCode> {
     let want_md = markdown || !as_json;
+    let _ = ensure_daemon_running(paths).await;
     let sock = paths.data_socket();
     match send_daemon_request(
         &sock,
@@ -1293,6 +1553,17 @@ async fn cmd_call(
         }
     };
 
+    if let Err(e) = ensure_daemon_running(paths).await {
+        return Ok(emit_call_error(
+            envelope,
+            6,
+            server,
+            tool,
+            ExecutionOutcome::NotExecuted,
+            format!("Cannot reach or auto-start mcpgeard: {e}"),
+            Some("Run `mcpgear doctor` or start the daemon manually with `mcpgear daemon start`.".into()),
+        ));
+    }
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string());
@@ -1514,6 +1785,7 @@ async fn cmd_call(
 }
 
 async fn cmd_resources(paths: &McpgearPaths, server: &str, as_json: bool) -> Result<ExitCode> {
+    let _ = ensure_daemon_running(paths).await;
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string());
@@ -1582,6 +1854,7 @@ async fn cmd_read(
             None,
         ));
     }
+    let _ = ensure_daemon_running(paths).await;
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string());
@@ -1869,6 +2142,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
 
 async fn cmd_diff(paths: &McpgearPaths, server: &str, as_json: bool) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
+    let _ = ensure_daemon_running(paths).await;
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.display().to_string());
@@ -2151,7 +2425,7 @@ async fn cmd_trust(paths: &McpgearPaths, repo_path: &Path) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) -> Result<ExitCode> {
+async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     let mut state = ManagedState::load(&paths.managed_state_path())?;
     let adapters = default_adapters();
@@ -2212,6 +2486,9 @@ fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) -> Res
 
     if !dry_run {
         state.save(&paths.managed_state_path())?;
+        if remove_skills && stop_daemon_if_running(paths).await? {
+            println!("Stopped running mcpgeard daemon.");
+        }
     }
     Ok(if has_conflicts {
         ExitCode::from(1)
@@ -2389,6 +2666,149 @@ fn load_workspace_overlay_strict(cwd: &Path) -> Result<Option<WorkspaceOverlay>>
         dir = curr.parent();
     }
     Ok(None)
+}
+
+async fn cmd_import(
+    paths: &McpgearPaths,
+    from_agent: AgentKind,
+    explicit_path: Option<&Path>,
+    explicit_class: Option<CredentialClass>,
+    dry_run: bool,
+    as_json: bool,
+) -> Result<ExitCode> {
+    let machine = paths.load_machine_config()?;
+    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    let catalog = paths.load_catalog()?;
+    // Never silently downgrade to `dev`: default to catalog's `defaults.credential_class` (`personal`)!
+    let default_class = explicit_class.unwrap_or(catalog.defaults.credential_class);
+
+    let source_path = if let Some(p) = explicit_path {
+        p.to_path_buf()
+    } else {
+        let adapters = default_adapters();
+        let adapter = adapters
+            .iter()
+            .find(|a| a.kind() == from_agent)
+            .context("unsupported source agent")?;
+        adapter
+            .configured_paths(&machine)
+            .into_iter()
+            .next()
+            .context("no default config path for source agent")?
+    };
+
+    if !source_path.exists() {
+        bail!("source config file not found: {}", source_path.display());
+    }
+
+    let plans =
+        plan_import_from_file(from_agent, &source_path, &catalog, &machine, default_class)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let eligible: Vec<_> = plans
+        .iter()
+        .filter(|p| p.skipped_reason.is_none() && !p.already_exists)
+        .collect();
+
+    if !dry_run && !eligible.is_empty() {
+        // Security invariant: show exact server IDs + pinned command/origin AND bind real SHA-256 plan digest!
+        let plan_summary = eligible
+            .iter()
+            .map(|p| {
+                let target = p
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.command.as_deref().or(b.canonical_origin.as_deref()))
+                    .unwrap_or("?");
+                format!("{} ({target})", p.id)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let plan_digest = compute_import_plan_digest(&plans);
+
+        let gate = HumanPresenceGate::from_machine(&machine);
+        let outcome = gate
+            .verify(&PresencePrompt {
+                operation: "import".into(),
+                server: from_agent.as_str().to_string(),
+                summary: format!("import into machine.toml & mcpgear.yaml: {plan_summary}"),
+                args_sha256: plan_digest,
+            })
+            .await;
+        if let PresenceOutcome::Denied { reason } = outcome {
+            eprintln!("OS human presence denied `mcpgear import`: {reason}");
+            return Ok(ExitCode::from(3));
+        }
+    }
+
+    let (imported, skipped, wrote) = apply_import_plans(
+        &plans,
+        &paths.machine_toml,
+        &paths.catalog_path(),
+        dry_run,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let summary = ImportSummary {
+        source_agent: from_agent,
+        source_path: source_path.clone(),
+        imported: imported.clone(),
+        skipped: skipped.clone(),
+        wrote,
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!(
+            "Import from {:?} ({}) — {} eligible, {} skipped (wrote={}):",
+            from_agent,
+            source_path.display(),
+            imported.len(),
+            skipped.len(),
+            wrote
+        );
+        for p in &imported {
+            let class = p
+                .binding
+                .as_ref()
+                .map(|b| format!("{:?}", b.credential_class))
+                .unwrap_or_else(|| "?".into());
+            println!("  + {} ({class})", p.id);
+            if !p.stripped_secret_keys.is_empty() {
+                println!(
+                    "      NOTE: stripped literal secret values for keys {:?} — wire them via exec:// or keychain:// in machine.toml & mcpgear.yaml",
+                    p.stripped_secret_keys
+                );
+            }
+            for n in &p.notices {
+                println!("      NOTICE: {n}");
+            }
+        }
+        for p in &skipped {
+            println!(
+                "  - {} (skipped: {})",
+                p.id,
+                p.skipped_reason.as_deref().unwrap_or("already exists")
+            );
+        }
+        if dry_run && !imported.is_empty() {
+            println!("Run again without --dry-run to apply.");
+        } else if wrote {
+            let ids: Vec<&str> = imported.iter().map(|p| p.id.as_str()).collect();
+            println!(
+                "Imported cleanly (env/header secrets stripped; review URL paths before committing mcpgear.yaml)."
+            );
+            println!("Next steps to hand over ownership from {:?}:", from_agent);
+            println!("  1. `mcpgear validate && mcpgear daemon stop` (reload bindings on next call)");
+            for id in &ids {
+                println!("  2. `mcpgear adopt {id} --agent {}`", from_agent.as_str());
+            }
+            println!("  3. `mcpgear sync --force {}`", ids.join(" --force "));
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn load_profiles_map(config_dir: &Path) -> BTreeMap<String, ProfileConfig> {
