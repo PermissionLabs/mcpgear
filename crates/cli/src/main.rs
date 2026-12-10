@@ -3792,6 +3792,32 @@ async fn commit_login_record_under_config_lock(
             "cannot save OAuth token for '{server}' because its configuration changed concurrently (token binding mismatch)"
         );
     }
+    if matches!(target, ServerOAuthTarget::UnpinnedUnique { .. }) {
+        let current_for_target = preview_server_oauth_target(oauth_mgr, &target)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "cannot save OAuth token for '{server}' because its stored token changed concurrently (re-run `mcpgear auth login {server}`)"
+                )
+            })?;
+        let unchanged = match (&current_for_target, expected_prev) {
+            (None, None) => true,
+            (Some(cur), Some(exp)) => {
+                cur.family_id == exp.family_id
+                    && cur.generation == exp.generation
+                    && cur.access_token == exp.access_token
+                    && cur.refresh_token == exp.refresh_token
+                    && cur.updated_at == exp.updated_at
+            }
+            _ => false,
+        };
+        if !unchanged {
+            drop(config_lock);
+            bail!(
+                "cannot save OAuth token for '{server}' because its stored token changed concurrently (re-run `mcpgear auth login {server}`)"
+            );
+        }
+    }
     let expected_for_family = expected_prev.filter(|p| p.family_id == record.family_id);
     let committed = oauth_mgr
         .commit_record_if_unchanged(record, expected_for_family)
@@ -5736,7 +5762,9 @@ mod tests {
         let readd_oauth = OAuthFamilyManager::new(paths.oauth_tokens_path()).unwrap();
         let readd_rec = make_rec("readd-tok");
         let done_reader = revoke_done.clone();
+        let (readd_entered_tx, readd_entered_rx) = tokio::sync::oneshot::channel::<()>();
         let add_handle = tokio::spawn(async move {
+            let _ = readd_entered_tx.send(());
             let outcome = finalize_add_after_oauth_login(
                 &[readd_plan],
                 &readd_machine_toml,
@@ -5749,6 +5777,7 @@ mod tests {
             (outcome, revoke_already_done)
         });
 
+        readd_entered_rx.await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         // Re-add MUST remain blocked while provider revocation gate is closed!
         assert!(!revoke_done.load(Ordering::SeqCst));
@@ -5927,8 +5956,13 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let lock_path = paths.machine_toml.with_extension("toml.lock");
+            if lock_path.exists() {
+                std::fs::remove_file(&lock_path).unwrap();
+            }
             let orig_etc_mode = std::fs::metadata(&etc_dir).unwrap().permissions();
             std::fs::set_permissions(&etc_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let lock_attempt = lock_config_files_if_writable(&paths.machine_toml);
             let login_ro = commit_login_record_under_config_lock(
                 &paths,
                 &oauth_mgr,
@@ -5940,7 +5974,13 @@ mod tests {
             .await;
             let revoke_ro = revoke_server_oauth_tokens_locked(&paths, &oauth_mgr, "expo", false)
                 .await;
+            let lock_exists_after = lock_path.exists();
             std::fs::set_permissions(&etc_dir, orig_etc_mode).unwrap();
+            assert!(
+                lock_attempt.unwrap().is_none(),
+                "read-only trust-root dir must trigger PermissionDenied fallback (Ok(None))"
+            );
+            assert!(!lock_exists_after);
             assert_eq!(login_ro.unwrap().generation, 1);
             assert!(revoke_ro.unwrap());
             assert!(oauth_mgr.list_records().await.unwrap().is_empty());
@@ -5994,5 +6034,121 @@ mod tests {
         let kept = oauth_mgr.get_record(&fid).await.unwrap().unwrap();
         assert_eq!(kept.generation, 1);
         assert_eq!(kept.access_token, "readd-winner-tok");
+
+        // 3. Unpinned DCR stale `auth login` finishing AFTER `remove` + `re-add` with a DIFFERENT
+        //    DCR client_id/family_id MUST fail instead of inserting a second ambiguous family.
+        let cur_cat = paths.load_catalog().unwrap();
+        let cur_machine = paths.load_machine_config().unwrap();
+        let dcr_oid = ExpectedIdentity {
+            opaque_grant_server: Some("dcr-srv".into()),
+            ..ExpectedIdentity::default()
+        };
+        let dcr_plan = plan_add_server(
+            &AddServerInput {
+                id: "dcr-srv".into(),
+                transport: AddTransportInput::Http {
+                    url: "https://mcp.example.com/mcp".into(),
+                },
+                credential_class: CredentialClass::Personal,
+                expose: ExposeMode::Native,
+                providers_include: Vec::new(),
+                auth: ImportAuthConfig::Oauth2 {
+                    issuer: "https://auth.example.com".into(),
+                    resource: Some("https://mcp.example.com/mcp".into()),
+                    scopes: vec!["read".into()],
+                    expected_identity: dcr_oid.clone(),
+                    client_id: None,
+                    cimd_url: None,
+                    quirk_profile: None,
+                },
+            },
+            &cur_cat,
+            &cur_machine,
+        )
+        .unwrap();
+        let (_, _, dcr_wrote) = apply_import_plans(
+            std::slice::from_ref(&dcr_plan),
+            &paths.machine_toml,
+            &paths.catalog_path(),
+            false,
+        )
+        .unwrap();
+        assert!(dcr_wrote);
+        let dcr_digest = compute_identity_digest(&dcr_oid).unwrap();
+        let make_dcr_rec = |client_id: &str, tok: &str, updated_at: &str| {
+            let f = compute_family_id(
+                "https://auth.example.com",
+                "https://mcp.example.com/mcp",
+                client_id,
+                Some(&dcr_oid),
+            );
+            (
+                f.clone(),
+                serde_json::from_value::<mcpgear_auth::OAuthFamilyRecord>(json!({
+                    "family_id": f,
+                    "generation": 0,
+                    "issuer": "https://auth.example.com",
+                    "resource": "https://mcp.example.com/mcp",
+                    "canonical_origin": "https://mcp.example.com",
+                    "identity_digest": dcr_digest,
+                    "client_id": client_id,
+                    "token_endpoint": "https://auth.example.com/oauth/token",
+                    "access_token": tok,
+                    "refresh_token": format!("rt-{tok}"),
+                    "scopes": ["read"],
+                    "verified_subject": "opaque:dcr-srv",
+                    "updated_at": updated_at
+                }))
+                .unwrap(),
+            )
+        };
+        let (_fid_old, rec_old) = make_dcr_rec("dcr-client-old", "dcr-pre-tok", "2026-12-10T00:00:00Z");
+        let pre_dcr = commit_login_record_under_config_lock(
+            &paths,
+            &oauth_mgr,
+            "dcr-srv",
+            rec_old,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (dcr_rem_rep, dcr_rem_rev) =
+            remove_server_and_revoke_oauth_locked(&paths, "dcr-srv", true, false)
+                .await
+                .unwrap();
+        assert!(dcr_rem_rep.wrote && dcr_rem_rev);
+
+        let (fid_winner, rec_winner) =
+            make_dcr_rec("dcr-client-winner", "dcr-winner-tok", "2026-12-10T00:01:00Z");
+        let dcr_readd = finalize_add_after_oauth_login(
+            std::slice::from_ref(&dcr_plan),
+            &paths.machine_toml,
+            &paths.catalog_path(),
+            &oauth_mgr,
+            rec_winner,
+        )
+        .await
+        .unwrap();
+        assert!(dcr_readd.wrote && dcr_readd.token_commit.is_ok());
+
+        let (fid_stale, rec_stale) =
+            make_dcr_rec("dcr-client-stale", "dcr-stale-tok", "2026-12-10T00:02:00Z");
+        let dcr_stale_err = commit_login_record_under_config_lock(
+            &paths,
+            &oauth_mgr,
+            "dcr-srv",
+            rec_stale,
+            Some(&pre_dcr),
+            false,
+        )
+        .await;
+        assert!(
+            dcr_stale_err.is_err(),
+            "stale unpinned DCR login MUST NOT insert a second family after re-add"
+        );
+        assert!(oauth_mgr.get_record(&fid_stale).await.unwrap().is_none());
+        let kept_dcr = oauth_mgr.get_record(&fid_winner).await.unwrap().unwrap();
+        assert_eq!(kept_dcr.access_token, "dcr-winner-tok");
     }
 }
