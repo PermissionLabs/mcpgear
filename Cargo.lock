@@ -727,7 +727,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mcpgear"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "mcpgear-agent-adapters"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "dirs",
  "mcpgear-core",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "mcpgear-auth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "mcpgear-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "mcpgear-daemon"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "mcpgear-transports"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "reqwest",
