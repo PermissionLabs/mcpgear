@@ -1,0 +1,95 @@
+# Releasing `mcpgear`
+
+This document describes the end-to-end release, Homebrew Tap, and crates.io publication workflow for `PermissionLabs/mcpgear`.
+
+## 1. Cut a GitHub Release (`vX.Y.Z`)
+
+1. Ensure `Cargo.toml` workspace version matches `X.Y.Z`, CI is green on `main`, and all release checks pass locally:
+   ```bash
+   cargo test --workspace --locked
+   cargo test --workspace --locked --features tailnet-gateway
+   cargo clippy --workspace --all-targets --features tailnet-gateway -- -D warnings
+   ./scripts/day0-smoke.sh
+   ```
+2. Create an annotated tag on `origin/main` and push it (triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml)):
+   ```bash
+   git tag -a vX.Y.Z -m "mcpgear vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+3. Wait for the `Release` GitHub Actions workflow to publish:
+   - `mcpgear-macos-arm64.tar.gz`
+   - `mcpgear-macos-x86_64.tar.gz`
+   - `mcpgear-linux-x86_64.tar.gz`
+   - `SHA256SUMS.txt`
+
+## 2. Update Homebrew Tap (`PermissionLabs/homebrew-tap`)
+
+After `SHA256SUMS.txt` is published on GitHub Releases:
+
+1. Download `SHA256SUMS.txt` and refresh `docs/homebrew/mcpgear.rb`:
+   ```bash
+   curl -fsSLO "https://github.com/PermissionLabs/mcpgear/releases/download/vX.Y.Z/SHA256SUMS.txt"
+   ./scripts/update-homebrew-formula.sh X.Y.Z SHA256SUMS.txt docs/homebrew/mcpgear.rb
+   ```
+2. Create (once) and push `Formula/mcpgear.rb` to `https://github.com/PermissionLabs/homebrew-tap`:
+   ```bash
+   git clone https://github.com/PermissionLabs/homebrew-tap.git
+   mkdir -p homebrew-tap/Formula
+   cp docs/homebrew/mcpgear.rb homebrew-tap/Formula/mcpgear.rb
+   git -C homebrew-tap add Formula/mcpgear.rb
+   git -C homebrew-tap commit -m "mcpgear X.Y.Z"
+   git -C homebrew-tap push origin main
+   ```
+3. Users can then install via:
+   ```bash
+   brew install permissionlabs/tap/mcpgear
+   ```
+
+## 3. Publish to crates.io (Topological Order)
+
+`mcpgear` is a 6-crate Cargo workspace (`Cargo.toml`). Internal dependencies use exact workspace `version = "X.Y.Z"` alongside `path = "../..."`, so crates MUST be published in topological dependency order (wait ~15–30 seconds after each tier so the crates.io sparse index updates).
+
+> **Note on local pre-flight packaging:**
+> Only leaf crates without internal workspace dependencies (`mcpgear-core`, `mcpgear-transports`) can complete full `cargo package --locked` before any version is published to crates.io. Downstream crates (`mcpgear-auth`, `mcpgear-agent-adapters`, `mcpgear-daemon`, `mcpgear`) resolve their `mcpgear-* = "X.Y.Z"` dependencies against the crates.io index during packaging, so pre-publication local checks use `--list` (and full `cargo publish` / `--dry-run` works once upstream tiers hit the index).
+
+### Pre-flight check
+
+```bash
+cargo package --locked -p mcpgear-core
+cargo package --locked -p mcpgear-transports
+cargo package --locked --list -p mcpgear-auth
+cargo package --locked --list -p mcpgear-agent-adapters
+cargo package --locked --list -p mcpgear-daemon
+cargo package --locked --list -p mcpgear
+```
+
+### Publish sequence (`cargo login` required once)
+
+```bash
+# Tier 1 — no internal workspace deps (can run in parallel, then wait for index)
+cargo publish --locked -p mcpgear-core
+cargo publish --locked -p mcpgear-transports
+sleep 20
+
+# Tier 2 — depend on mcpgear-core only
+cargo publish --locked -p mcpgear-auth
+cargo publish --locked -p mcpgear-agent-adapters
+sleep 20
+
+# Tier 3 — depends on core + auth + transports
+cargo publish --locked -p mcpgear-daemon
+sleep 20
+
+# Tier 4 — top-level CLI crate (`mcpgear`)
+cargo publish --locked -p mcpgear
+```
+
+Users can then install the binary crate directly via:
+
+```bash
+# Default build
+cargo install mcpgear --locked
+
+# Or with Tailnet Dev Gateway enabled
+cargo install mcpgear --locked --features tailnet-gateway
+```

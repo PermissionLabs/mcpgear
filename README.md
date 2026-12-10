@@ -103,14 +103,32 @@ mcpgear --version
 
 ### Release Channels
 
-> Tagged `v*` releases under **PermissionLabs** (`PermissionLabs/mcpgear`) publish **SHA-256 checksum-verified prebuilt binaries** (macOS ARM64/x86_64 & Linux x86_64) via GitHub Releases (cosign attestations and a Homebrew tap are planned)—never unverified `curl | sh` scripts for a credential-handling daemon.
+> Tagged `v*` releases under **PermissionLabs** (`PermissionLabs/mcpgear`) publish **SHA-256 checksum-verified prebuilt binaries** (macOS ARM64/x86_64 & Linux x86_64, built with `--features tailnet-gateway`) via [GitHub Releases](https://github.com/PermissionLabs/mcpgear/releases) — never unverified `curl | sh` scripts for a credential-handling daemon.
+
+#### Prebuilt Release Binary (Verified via `SHA256SUMS.txt` — `v0.3.0`)
 
 ```bash
-# Planned: Homebrew (macOS & Linux)
+# Pick your target: mcpgear-macos-arm64.tar.gz | mcpgear-macos-x86_64.tar.gz | mcpgear-linux-x86_64.tar.gz
+VER=v0.3.0
+ASSET=mcpgear-macos-arm64.tar.gz
+curl -fsSLO "https://github.com/PermissionLabs/mcpgear/releases/download/${VER}/${ASSET}"
+curl -fsSLO "https://github.com/PermissionLabs/mcpgear/releases/download/${VER}/SHA256SUMS.txt"
+grep "  ${ASSET}\$" SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf "${ASSET}"
+install -m 755 mcpgear ~/.local/bin/mcpgear
+mcpgear --version
+```
+
+#### Homebrew & Cargo
+
+Formula template ([`docs/homebrew/mcpgear.rb`](docs/homebrew/mcpgear.rb)) and crates.io workspace metadata are ready in-repo (see [`docs/RELEASING.md`](docs/RELEASING.md) for tap setup and topological `cargo publish` instructions):
+
+```bash
+# Homebrew Tap (once PermissionLabs/homebrew-tap is published)
 brew install permissionlabs/tap/mcpgear
 
-# Planned: Cargo (from pinned release tag)
-cargo install mcpgear --locked
+# Cargo (once published to crates.io, or install directly from tag)
+cargo install --git https://github.com/PermissionLabs/mcpgear --tag v0.3.0 --locked
 ```
 
 ---
@@ -382,12 +400,12 @@ Coding agents operating in environments with `mcpgear` should follow [`AGENTS.md
 
 - [x] **Design & Cross-Review (R1 + R2):** Architecture specification (`docs/ARCHITECTURE.md`, Draft r4) cross-reviewed twice by Codex & Claude
 - [x] **Phase 0:** Live provider fixture verification (Claude Code `2.1.337`, Codex CLI `0.172.0`, Antigravity) documented in [`docs/PHASE0_SPIKE.md`](docs/PHASE0_SPIKE.md)
-- [x] **Phase 1 (v0.1 MVP):** Non-Git `machine.toml` + mandatory bindings, 6-crate Rust workspace, semantic 3-way merge (`toml_edit` CST for Codex), `mcpgeard` per-client UDS proxy + cached-catalog circuit breaker (`mcpgear_health`) + Mode B stateless pool & idle reaper + `core::redact` egress Secret Scrubber, allowlist-only Mode B CLI + flat `SKILL.md` + `brief`
-- [ ] **Phase 2 (v0.2):** Unified OAuth 2.1 PKCE (`oauth-quirks.toml`, `--all`, identity verification, headless relay), SSH-signed `locks/*.json`, OS human-presence `confirm` tickets + `control.sock` + Claude/Codex hooks, inverse 3-way rollback, `launchd`/`systemd` socket activation
-- [ ] **Phase 3 (v0.3):** Feature-gated Option B Tailnet Dev Gateway (`WhoIs`, hub ceiling `<= dev`, per-peer/per-tool exports), optional `mcpgear codegen --lang py|ts`, `mcpgear.v1` UDS UI seam, additional provider adapters
+- [x] **Phase 1 (`v0.1`):** Non-Git `machine.toml` + mandatory bindings, 6-crate Rust workspace, semantic 3-way merge (`toml_edit` CST for Codex), `mcpgeard` per-client UDS proxy + cached-catalog circuit breaker (`mcpgear_health`) + Mode B stateless pool & idle reaper + `core::redact` egress Secret Scrubber, allowlist-only Mode B CLI + flat `SKILL.md` + `brief`
+- [x] **Phase 2 (`v0.2`):** Unified OAuth 2.1 PKCE (`oauth-quirks.toml`, `--all`, identity verification, headless relay), SSH-signed `locks/*.json`, OS human-presence `confirm` tickets + `control.sock` + Claude/Codex hooks, inverse 3-way rollback, `launchd`/`systemd` socket activation
+- [x] **Phase 3 (`v0.3.0`):** Feature-gated Option B Tailnet Dev Gateway (`WhoIs`, hub ceiling `<= dev`, per-peer/per-tool exports), optional `mcpgear codegen --lang py|ts`, one-step `mcpgear add`/`remove`/`import`, native macOS `LAContext` Touch ID FFI, additional provider adapters, idempotent `sync`
 
 ---
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0** (license files will be added when `PermissionLabs/mcpgear` is initialized).
+Dual-licensed under [**MIT**](LICENSE-MIT) or [**Apache-2.0**](LICENSE-APACHE).
