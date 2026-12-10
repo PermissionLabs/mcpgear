@@ -85,6 +85,10 @@ impl AgentAdapter for ClaudeAdapter {
             .unwrap_or_else(|| home.join(".claude").join("skills"))
     }
 
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        json_key_has_server_entry("mcpServers", target_path, server_id)
+    }
+
     fn sync_target(
         &self,
         target_path: &Path,
@@ -127,6 +131,36 @@ impl AgentAdapter for ClaudeAdapter {
             &BTreeSet::new(),
             dry_run,
         )
+    }
+}
+
+pub(crate) fn json_key_has_server_entry(
+    json_key: &str,
+    target_path: &Path,
+    server_id: &str,
+) -> Result<bool, AdapterError> {
+    if !target_path.exists() {
+        return Ok(false);
+    }
+    let bytes = std::fs::read(target_path).map_err(|source| AdapterError::Io {
+        path: target_path.to_path_buf(),
+        source,
+    })?;
+    let val: Value = serde_json::from_slice(&bytes).map_err(|source| AdapterError::Json {
+        path: target_path.to_path_buf(),
+        source,
+    })?;
+    let root_obj = val.as_object().ok_or_else(|| AdapterError::InvalidStructure {
+        path: target_path.to_path_buf(),
+        reason: "root JSON must be an object".into(),
+    })?;
+    match root_obj.get(json_key) {
+        None => Ok(false),
+        Some(Value::Object(m)) => Ok(m.contains_key(server_id)),
+        Some(_) => Err(AdapterError::InvalidStructure {
+            path: target_path.to_path_buf(),
+            reason: format!("'{json_key}' field must be a JSON object"),
+        }),
     }
 }
 

@@ -72,6 +72,10 @@ pub trait AgentAdapter {
     /// Directory where flat `mcpgear-<server>/SKILL.md` directories are copied.
     fn skills_dir(&self, machine: &MachineConfig) -> PathBuf;
 
+    /// Returns whether `server_id` already has a native entry in `target_path`
+    /// using this adapter's native config parser (`Ok(false)` when missing).
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError>;
+
     /// Syncs enabled Native servers into the given config file using semantic 3-way merge.
     fn sync_target(
         &self,
@@ -93,18 +97,32 @@ pub trait AgentAdapter {
     ) -> Result<TargetSyncReport, AdapterError>;
 }
 
-/// Expands a leading `~` or `~/` path prefix using the current user's home directory.
+/// Expands a leading standalone `~` path component using the current user's home directory.
+/// Repeated slashes (`~//config.json`) expand to `<home>/config.json`, while `~otheruser/...`
+/// and non-tilde paths are preserved untouched.
 pub fn expand_tilde(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if raw == "~" {
-        return dirs::home_dir().unwrap_or_else(|| path.to_path_buf());
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    let mut comps = path.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return path.to_path_buf();
+    };
+    if first != OsStr::new("~") {
+        return path.to_path_buf();
     }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(rest);
+    let Some(home) = dirs::home_dir() else {
+        return path.to_path_buf();
+    };
+    let mut out = home;
+    for comp in comps {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir | Component::ParentDir => out.push(comp.as_os_str()),
+            Component::RootDir | Component::Prefix(_) => {}
+        }
     }
-    path.to_path_buf()
+    out
 }
 
 pub fn default_adapters() -> Vec<Box<dyn AgentAdapter>> {
@@ -129,11 +147,22 @@ mod tests {
         assert_eq!(expand_tilde(abs), abs);
         let rel = Path::new("relative/path.json");
         assert_eq!(expand_tilde(rel), rel);
-        let tilde_sub = Path::new("~/.gemini/config/mcp_config.json");
-        let expanded = expand_tilde(tilde_sub);
+        let foreign_user = Path::new("~otheruser/.claude.json");
+        assert_eq!(expand_tilde(foreign_user), foreign_user);
         if let Some(home) = dirs::home_dir() {
-            assert_eq!(expanded, home.join(".gemini/config/mcp_config.json"));
             assert_eq!(expand_tilde(Path::new("~")), home);
+            assert_eq!(
+                expand_tilde(Path::new("~/.gemini/config/mcp_config.json")),
+                home.join(".gemini/config/mcp_config.json")
+            );
+            assert_eq!(
+                expand_tilde(Path::new("~//config.json")),
+                home.join("config.json")
+            );
+            assert_eq!(
+                expand_tilde(Path::new("~///a//b.json")),
+                home.join("a/b.json")
+            );
         }
     }
 }

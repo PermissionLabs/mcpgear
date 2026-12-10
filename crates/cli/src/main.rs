@@ -14,9 +14,10 @@ use mcpgear_agent_adapters::import::{
 };
 use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
 use mcpgear_auth::{
-    GateAvailability, HumanPresenceGate, OAuthFamilyManager, OAuthQuirkRegistry, PresenceOutcome,
-    PresencePrompt, build_oauth_http_client, compute_family_id, compute_identity_digest,
-    probe_oauth_discovery, run_oauth_login, sanitize_account_label, sanitize_remote_display,
+    GateAvailability, HumanPresenceGate, OAuthError, OAuthFamilyManager, OAuthQuirkRegistry,
+    PresenceOutcome, PresencePrompt, build_oauth_http_client, compute_family_id,
+    compute_identity_digest, is_valid_oauth_scope_token, probe_oauth_discovery, run_oauth_login,
+    sanitize_account_label, sanitize_remote_display,
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
@@ -843,12 +844,17 @@ async fn verify_human_presence(
     quiet: bool,
 ) -> PresenceOutcome {
     if !quiet && !gate.is_headless_denied() {
-        eprintln!("Waiting for OS human-presence approval (Touch ID / password)...");
+        let method = if cfg!(target_os = "macos") {
+            "macOS Touch ID / password"
+        } else {
+            "OS authorization prompt"
+        };
+        eprintln!("Waiting for OS human-presence approval ({method})...");
     }
     gate.verify(prompt).await
 }
 
-fn print_merge_conflict(agent: AgentKind, c: &MergeConflict) {
+fn print_merge_conflict(agent: AgentKind, c: &MergeConflict, is_rollback: bool) {
     let agent_flag = agent.as_str();
     match c {
         MergeConflict::UnmanagedCollision { id } => {
@@ -857,9 +863,15 @@ fn print_merge_conflict(agent: AgentKind, c: &MergeConflict) {
             );
         }
         MergeConflict::ThreeWayConflict { id } => {
-            eprintln!(
-                "  CONFLICT [{agent:?}] three-way config drift on '{id}' — run `mcpgear sync --dry-run --force {id}` to preview overwrite"
-            );
+            if is_rollback {
+                eprintln!(
+                    "  CONFLICT [{agent:?}] managed entry '{id}' was modified externally since last sync; inspect or remove it manually in the provider config"
+                );
+            } else {
+                eprintln!(
+                    "  CONFLICT [{agent:?}] three-way config drift on '{id}' — run `mcpgear sync --dry-run --force {id}` to preview overwrite"
+                );
+            }
         }
     }
 }
@@ -1448,7 +1460,7 @@ async fn cmd_sync(
                 }
             }
             for c in &rep.conflicts {
-                print_merge_conflict(rep.agent, c);
+                print_merge_conflict(rep.agent, c, false);
             }
         }
         println!(
@@ -1530,41 +1542,67 @@ fn cmd_adopt(paths: &McpgearPaths, server: &str, agent: CliAdoptAgent) -> Result
         }
     };
 
-    let mut newly_adopted = 0usize;
-    let mut touched_agents = Vec::new();
+    // Preflight all selected target configs with native parsers BEFORE mutating ManagedState
+    // so targets that do NOT have an unmanaged entry stay unowned (and ordinary `sync` installs them).
+    let mut targets_with_entry: Vec<(AgentKind, PathBuf)> = Vec::new();
+    let mut absent_targets: Vec<(AgentKind, PathBuf)> = Vec::new();
     for kind in &selected_agents {
         let adapter = adapters
             .iter()
             .find(|a| a.kind() == *kind)
             .expect("selected adapter");
-        let targets = adapter.target_paths(&machine);
-        if targets.is_empty() {
-            continue;
-        }
-        touched_agents.push(kind.as_str());
-        for target in targets {
-            let key = target.display().to_string();
-            let entry = state.targets.entry(key).or_default();
-            // Idempotent: preserve existing managed baseline if already owned!
-            if !entry.owned_entries.contains_key(server) {
-                // Record placeholder base without copying potential credentials into managed-state.json
-                entry
-                    .owned_entries
-                    .insert(server.to_string(), json!({"__adopted__": true}));
-                newly_adopted += 1;
+        for target in adapter.target_paths(&machine) {
+            if adapter.has_server_entry(&target, server)? {
+                targets_with_entry.push((*kind, target));
+            } else {
+                absent_targets.push((*kind, target));
             }
+        }
+    }
+
+    if targets_with_entry.is_empty() {
+        bail!(
+            "no existing entry for '{server}' found in selected provider config(s); run `mcpgear sync` to install cleanly instead of adopting"
+        );
+    }
+
+    let mut newly_adopted = 0usize;
+    let mut adopted_labels = Vec::new();
+    for (kind, target) in &targets_with_entry {
+        let key = target.display().to_string();
+        let entry = state.targets.entry(key).or_default();
+        if !adopted_labels.contains(&kind.as_str()) {
+            adopted_labels.push(kind.as_str());
+        }
+        // Idempotent: preserve existing managed baseline if already owned!
+        if !entry.owned_entries.contains_key(server) {
+            // Record placeholder base without copying potential credentials into managed-state.json
+            entry
+                .owned_entries
+                .insert(server.to_string(), json!({"__adopted__": true}));
+            newly_adopted += 1;
         }
     }
     state.save(&paths.managed_state_path())?;
     if newly_adopted == 0 {
         println!(
             "'{server}' is already owned by mcpgear for [{}] (no change).",
-            touched_agents.join(", ")
+            adopted_labels.join(", ")
         );
     } else {
         println!(
             "Adopted '{server}' across [{}] ({newly_adopted} target path(s)).",
-            touched_agents.join(", ")
+            adopted_labels.join(", ")
+        );
+    }
+    if !absent_targets.is_empty() {
+        let absent_desc: Vec<String> = absent_targets
+            .iter()
+            .map(|(k, p)| format!("{} ({})", k.as_str(), p.display()))
+            .collect();
+        println!(
+            "Skipped absent target(s) without an existing entry (left for normal `mcpgear sync` insert): {}",
+            absent_desc.join(", ")
         );
     }
     println!(
@@ -2464,8 +2502,8 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 let safe_url = is_safe_oauth_url_chars(&report.resource_url)
                     .then(|| shell_single_quote(&report.resource_url));
                 if let Some(u) = safe_url {
-                    println!("\nRecommended 1-line setup (auto-discovers OAuth 2.1):");
-                    println!("  mcpgear add <server-id> {u}");
+                    println!("\nRecommended 1-line setup (OAuth 2.1 explicit mode):");
+                    println!("  mcpgear add <server-id> {u} --auth oauth2");
                 }
                 println!("\nOr import an existing entry with pinned issuer:");
                 println!(
@@ -3061,7 +3099,7 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
                     rep.conflicts.len()
                 );
                 for c in &rep.conflicts {
-                    print_merge_conflict(rep.agent, c);
+                    print_merge_conflict(rep.agent, c, true);
                 }
             }
         }
@@ -3372,6 +3410,7 @@ fn format_server_plan_detail(p: &ImportedServerPlan) -> String {
             }
             format!(", oauth2({})", parts.join("; "))
         }
+        (Some(AuthSpec::None), _) => ", auth=none".to_string(),
         _ => String::new(),
     };
     format!(
@@ -3413,6 +3452,12 @@ async fn cmd_add(
     let machine = paths.load_machine_config()?;
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
     let catalog = paths.load_catalog()?;
+
+    if sanitized_label.is_some() && (no_login || machine.headless) {
+        bail!(
+            "--label requires immediate interactive login; omit --no-login (or pass `--label` later to `mcpgear auth login <server>`)"
+        );
+    }
     let credential_class = explicit_class.unwrap_or(catalog.defaults.credential_class);
 
     let is_http = target.len() == 1
@@ -3447,16 +3492,26 @@ async fn cmd_add(
                 .unwrap_or_default();
             let mut scope_notice = None;
             if out.is_empty() {
-                let discovered: Vec<&String> = if !prm_scopes.is_empty() {
-                    prm_scopes.iter().filter(|s| !s.is_empty()).collect()
+                let raw_discovered: &[String] = if !prm_scopes.is_empty() {
+                    prm_scopes
                 } else {
-                    as_supported.iter().filter(|s| !s.is_empty()).collect()
+                    as_supported
                 };
-                if discovered.len() == 1 {
-                    out.push(discovered[0].clone());
-                } else if discovered.len() > 1 {
+                let valid_discovered: Vec<&String> = raw_discovered
+                    .iter()
+                    .filter(|s| is_valid_oauth_scope_token(s))
+                    .collect();
+                if valid_discovered.len() == 1 {
+                    let chosen = valid_discovered[0].clone();
+                    out.push(chosen.clone());
                     scope_notice = Some(format!(
-                        "OAuth server advertises scopes {discovered:?}; pass --oauth-scope <scope> if required"
+                        "Auto-selected single advertised OAuth scope '{chosen}' (override with --oauth-scope)"
+                    ));
+                } else if valid_discovered.len() > 1 {
+                    let joined: Vec<&str> = valid_discovered.iter().map(|s| s.as_str()).collect();
+                    scope_notice = Some(format!(
+                        "OAuth server advertises scopes [{}]; pass --oauth-scope <scope> if required",
+                        joined.join(", ")
                     ));
                 }
             }
@@ -3572,29 +3627,41 @@ async fn cmd_add(
                                 notices,
                             )
                         }
-                        other => {
+                        Ok(report) => {
+                            let warn_suffix = if report.warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", report.warnings.join("; "))
+                            };
+                            bail!(
+                                "OAuth 2.1 metadata was partially detected (prm_found={}, http_401={}), but no valid authorization server issuer passed validation{warn_suffix}; pass --auth oauth2 --oauth-issuer <url> or explicitly pass --auth none",
+                                report.prm_found,
+                                report.http_401_observed
+                            );
+                        }
+                        Err(OAuthError::NoMetadataAdvertised) => {
                             if has_oauth_flags || sanitized_label.is_some() {
                                 bail!(
                                     "OAuth 2.1 auto-discovery found no authorization server for this URL, but OAuth flags were provided; pass --oauth-issuer explicitly or pass --auth none"
                                 );
                             }
-                            let reason = match other {
-                                Ok(_) => "no authorization server advertised".to_string(),
-                                Err(e) => e.to_string(),
-                            };
-                            if !as_json {
-                                eprintln!(
-                                    "Note: OAuth 2.1 auto-discovery found no authorization server ({reason}); defaulting to auth=none. Pass `--auth oauth2 --oauth-issuer <url>` if this server requires OAuth."
-                                );
-                            }
+                            eprintln!(
+                                "Note: OAuth 2.1 auto-discovery found no authorization server advertised; defaulting to auth=none. Pass `--auth oauth2 --oauth-issuer <url>` if this server requires OAuth."
+                            );
                             (
                                 AddTransportInput::Http { url },
                                 ImportAuthConfig::None,
                                 false,
-                                vec![format!(
-                                    "OAuth 2.1 auto-discovery fell back to auth=none ({reason})"
-                                )],
+                                vec![
+                                    "OAuth 2.1 auto-discovery fell back to auth=none (no OAuth metadata advertised)"
+                                        .into(),
+                                ],
                             )
+                        }
+                        Err(e) => {
+                            bail!(
+                                "OAuth 2.1 auto-discovery failed ({e}); refusing to fall back to auth=none automatically. Pass --auth none if unauthenticated, or --auth oauth2 --oauth-issuer <url>."
+                            );
                         }
                     }
                 }
@@ -3653,6 +3720,9 @@ async fn cmd_add(
             }
             println!("Planned server addition:");
             println!("  + {detail}");
+            for n in &plan.notices {
+                println!("  NOTICE: {n}");
+            }
             if !disabled_requested_providers.is_empty() {
                 println!(
                     "  WARNING: requested --provider(s) {:?} are currently disabled in machine.toml",
@@ -3742,7 +3812,7 @@ async fn cmd_add(
                 "auto_discovered_oauth": auto_discovered_oauth,
                 "login_completed": login_completed,
                 "verified_subject": login_subject,
-                "account_label": sanitized_label,
+                "account_label": if login_completed { sanitized_label } else { None },
                 "notices": plan.notices,
             }))?
         );

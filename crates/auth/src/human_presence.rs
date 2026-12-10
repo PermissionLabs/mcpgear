@@ -45,7 +45,7 @@ pub struct PresencePrompt {
 
 impl PresencePrompt {
     pub fn format_reason(&self) -> String {
-        let short_digest = &self.args_sha256[..16.min(self.args_sha256.len())];
+        let short_digest: String = self.args_sha256.chars().take(16).collect();
         format!(
             "mcpgear {}: server={} · {} [digest {}]",
             self.operation, self.server, self.summary, short_digest

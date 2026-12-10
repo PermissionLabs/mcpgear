@@ -75,6 +75,25 @@ impl AgentAdapter for CodexAdapter {
             .unwrap_or_else(|| home.join(".agents").join("skills"))
     }
 
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        if !target_path.exists() {
+            return Ok(false);
+        }
+        let bytes = std::fs::read(target_path).map_err(|source| AdapterError::Io {
+            path: target_path.to_path_buf(),
+            source,
+        })?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let doc: DocumentMut = text.parse().map_err(|source| AdapterError::Toml {
+            path: target_path.to_path_buf(),
+            source,
+        })?;
+        Ok(doc
+            .get("mcp_servers")
+            .and_then(Item::as_table_like)
+            .is_some_and(|tbl| tbl.contains_key(server_id)))
+    }
+
     fn sync_target(
         &self,
         target_path: &Path,

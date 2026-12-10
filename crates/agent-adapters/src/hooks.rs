@@ -30,7 +30,7 @@ is_single_command() {
 }
 
 # Block human-gated subcommands regardless of flag order or simple quoting
-if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret|import|add|remove)["'\'']?([[:space:]"'\''}]|$)'; then
+if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+["'\'']?(approve|trust|on|lock|auth|secret|import|add|remove|adopt)["'\'']?([[:space:]"'\''}]|$)'; then
   EXEMPT=0
   if is_single_command; then
     if printf '%s' "$PAYLOAD" | grep -Eq 'mcpgear[[:space:]]+auth[[:space:]]+(status|discover)([[:space:]"'\''}]|$)'; then
@@ -102,6 +102,7 @@ pub fn export_permissions_for_agent(
         "Bash(mcpgear import:*)".to_string(),
         "Bash(mcpgear add:*)".to_string(),
         "Bash(mcpgear remove:*)".to_string(),
+        "Bash(mcpgear adopt:*)".to_string(),
         "Bash(mcpgear auth login:*)".to_string(),
         "Bash(mcpgear auth revoke:*)".to_string(),
         "Bash(mcpgear secret:*)".to_string(),
@@ -396,6 +397,7 @@ mod tests {
                 r#"{"tool_input":{"command":"mcpgear add linear https://mcp.linear.app/mcp"}}"#,
                 r#"{"tool_input":{"command":"mcpgear remove linear"}}"#,
                 r#"{"tool_input":{"command":"mcpgear auth login linear"}}"#,
+                r#"{"tool_input":{"command":"mcpgear adopt linear --agent all"}}"#,
             ] {
                 assert_eq!(run_hook(blocked), 2, "expected hook to block: {blocked}");
             }

@@ -67,67 +67,174 @@ pub trait TailscalePeerAuthenticator: Send + Sync {
 /// Unix socket exists (macOS App Store / NetworkExtension builds do not expose `tailscaled.sock`).
 pub struct TailscaleLocalApiWhoIs {
     explicit_socket: Option<PathBuf>,
-    socket_path: Option<PathBuf>,
 }
 
-#[cfg(target_os = "macos")]
-const MACOS_TAILSCALE_BINS: &[&str] = &[
-    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    "/usr/local/bin/tailscale",
+const FIXED_LOCALAPI_SOCKETS: &[&str] = &[
+    "/var/run/tailscale/tailscaled.sock",
+    "/run/tailscale/tailscaled.sock",
+    "/var/run/tailscaled.socket",
 ];
 
+#[cfg(target_os = "macos")]
+const MACOS_TAILSCALE_BINS: &[&str] = &["/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+
+#[cfg(target_os = "macos")]
+const TAILSCALE_CODESIGN_REQUIREMENT: &str =
+    r#"anchor apple generic and certificate leaf[subject.OU] = "W5364U7YZB" and (identifier "io.tailscale.ipn.macsys" or identifier "io.tailscale.ipn.macos")"#;
+
+#[cfg(target_os = "macos")]
+fn has_no_extended_acl(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    unsafe extern "C" {
+        fn acl_get_file(path: *const libc::c_char, acl_type: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let acl = unsafe { acl_get_file(cpath.as_ptr(), ACL_TYPE_EXTENDED) };
+    if !acl.is_null() {
+        unsafe { acl_free(acl) };
+        return false;
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_trusted_ancestor_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != 0 || (meta.mode() & 0o002) != 0 {
+            return false;
+        }
+        // Standard macOS `/Applications` is `root:admin` mode 0775 (`gid == 80`).
+        let is_macos_apps = {
+            #[cfg(target_os = "macos")]
+            {
+                path == Path::new("/Applications") && meta.gid() == 80
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        };
+        if !is_macos_apps && (meta.mode() & 0o020) != 0 {
+            return false;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        has_no_extended_acl(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_candidate_path_trust(path: &Path, require_trusted_ancestors: bool) -> bool {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return false;
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.len() < 2 || !matches!(components[0], Component::RootDir) {
+        return false;
+    }
+    if components[1..]
+        .iter()
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return false;
+    }
+
+    let mut cur = PathBuf::from("/");
+    if require_trusted_ancestors {
+        if !is_trusted_ancestor_dir(&cur) {
+            return false;
+        }
+    } else {
+        let Ok(root_meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+    }
+
+    let normals = &components[1..];
+    for (idx, comp) in normals.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let is_last = idx + 1 == normals.len();
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if !is_last {
+            if require_trusted_ancestors {
+                if !is_trusted_ancestor_dir(&cur) {
+                    return false;
+                }
+            } else if !meta.is_dir() {
+                return false;
+            }
+        } else {
+            if !meta.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            if require_trusted_ancestors {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != 0 || (meta.mode() & 0o022) != 0 || (meta.mode() & 0o111) == 0 {
+                    return false;
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if require_trusted_ancestors && !has_no_extended_acl(&cur) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Resolves the first existing regular absolute executable path from a fixed root-owned
-/// candidate list (NEVER searches untrusted `$PATH` or follows symlinks).
+/// candidate list (NEVER searches untrusted `$PATH` or follows intermediate/final symlinks).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn resolve_fixed_tailscale_bin(candidates: &[&str]) -> Option<PathBuf> {
     resolve_fixed_tailscale_bin_checked(candidates, true)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn resolve_fixed_tailscale_bin_checked(
     candidates: &[&str],
-    #[allow(unused_variables)] require_root_owned: bool,
+    require_trusted_ancestors: bool,
 ) -> Option<PathBuf> {
     for raw in candidates {
         let p = Path::new(raw);
-        if !p.is_absolute() {
-            continue;
+        if validate_candidate_path_trust(p, require_trusted_ancestors) {
+            return Some(p.to_path_buf());
         }
-        let Ok(meta) = std::fs::symlink_metadata(p) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        if require_root_owned {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
-                continue;
-            }
-        }
-        return Some(p.to_path_buf());
     }
     None
 }
 
 impl TailscaleLocalApiWhoIs {
     pub fn discover(explicit: Option<PathBuf>) -> Self {
-        if let Some(sock) = explicit {
-            return Self {
-                explicit_socket: Some(sock.clone()),
-                socket_path: Some(sock),
-            };
-        }
-        let detected = [
-            "/var/run/tailscale/tailscaled.sock",
-            "/run/tailscale/tailscaled.sock",
-            "/var/run/tailscaled.socket",
-        ]
-        .iter()
-        .find(|candidate| Path::new(candidate).exists())
-        .map(PathBuf::from);
         Self {
-            explicit_socket: None,
-            socket_path: detected,
+            explicit_socket: explicit,
         }
     }
 }
@@ -245,19 +352,83 @@ fn decode_http_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
 
 const MAX_WHOIS_RESPONSE_BYTES: usize = 256 * 1024;
 
-#[cfg(target_os = "macos")]
-async fn query_macos_tailscale_cli_whois(peer_addr: SocketAddr) -> Result<AuthenticatedPeer, String> {
-    let bin = resolve_fixed_tailscale_bin(MACOS_TAILSCALE_BINS).ok_or_else(|| {
-        "Tailscale LocalAPI Unix socket not found and no fixed macOS Tailscale binary available"
-            .to_string()
-    })?;
-    let mut child = tokio::process::Command::new(&bin)
-        .env_clear()
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_macos_tailscale_whois_command(
+    bin: &Path,
+    peer_addr: SocketAddr,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env_clear()
+        .env("TAILSCALE_BE_CLI", "1")
         .args(["whois", "--json", &peer_addr.to_string()])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+async fn query_macos_tailscale_cli_whois(peer_addr: SocketAddr) -> Result<AuthenticatedPeer, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let bin = resolve_fixed_tailscale_bin(MACOS_TAILSCALE_BINS).ok_or_else(|| {
+        "Tailscale LocalAPI Unix socket not found and no fixed trusted macOS Tailscale binary available"
+            .to_string()
+    })?;
+
+    // Open the binary directly without following symlinks and pin its (dev, ino) across codesign & exec.
+    let expected_id = {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&bin)
+            .map_err(|e| format!("failed to open macOS Tailscale binary safely: {e}"))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("failed to inspect macOS Tailscale binary: {e}"))?;
+        if !meta.is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+            return Err("macOS Tailscale binary failed object trust check".to_string());
+        }
+        (meta.dev(), meta.ino())
+    };
+
+    // Verify Apple Developer ID signature of Tailscale before trusting CLI WhoIs output.
+    let bin_str = bin
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 macOS Tailscale binary path".to_string())?;
+    let req_arg = format!("-R={TAILSCALE_CODESIGN_REQUIREMENT}");
+    let mut cs_child = tokio::process::Command::new("/usr/bin/codesign")
+        .env_clear()
+        .args(["--verify", "--strict", &req_arg, bin_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("failed to invoke /usr/bin/codesign on macOS Tailscale: {e}"))?;
+    let cs_status = tokio::time::timeout(GATEWAY_WHOIS_TIMEOUT, cs_child.wait())
+        .await
+        .map_err(|_| "macOS Tailscale signature verification timed out".to_string())?
+        .map_err(|e| format!("macOS Tailscale signature verification failed: {e}"))?;
+    if !cs_status.success() {
+        return Err("macOS Tailscale signature verification failed".to_string());
+    }
+
+    // Re-verify path trust & object identity immediately before spawning `whois`.
+    if !validate_candidate_path_trust(&bin, true) {
+        return Err("macOS Tailscale binary path failed re-verification before exec".to_string());
+    }
+    let post_meta = std::fs::symlink_metadata(&bin)
+        .map_err(|e| format!("failed to re-stat macOS Tailscale binary: {e}"))?;
+    if post_meta.file_type().is_symlink()
+        || !post_meta.is_file()
+        || (post_meta.dev(), post_meta.ino()) != expected_id
+    {
+        return Err("macOS Tailscale binary changed between verification and spawn".to_string());
+    }
+
+    let mut child = build_macos_tailscale_whois_command(&bin, peer_addr)
         .spawn()
         .map_err(|e| format!("failed to spawn macOS Tailscale CLI whois: {e}"))?;
 
@@ -309,14 +480,29 @@ impl TailscalePeerAuthenticator for TailscaleLocalApiWhoIs {
         peer_addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedPeer, String>> + Send + 'a>> {
         Box::pin(async move {
-            let sock_to_use = if let Some(explicit) = &self.explicit_socket {
-                Some(explicit)
+            let sock_to_use: Option<PathBuf> = if let Some(explicit) = &self.explicit_socket {
+                Some(explicit.clone())
             } else {
-                self.socket_path.as_ref().filter(|p| p.exists())
+                let mut found = None;
+                for candidate in FIXED_LOCALAPI_SOCKETS {
+                    match std::fs::symlink_metadata(candidate) {
+                        Ok(_) => {
+                            found = Some(PathBuf::from(candidate));
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "cannot inspect Tailscale LocalAPI socket '{candidate}': {e}"
+                            ));
+                        }
+                    }
+                }
+                found
             };
 
             if let Some(socket_path) = sock_to_use {
-                let mut stream = UnixStream::connect(socket_path)
+                let mut stream = UnixStream::connect(&socket_path)
                     .await
                     .map_err(|e| format!("cannot connect to Tailscale LocalAPI: {e}"))?;
                 let encoded_addr = percent_encode_query_component(&peer_addr.to_string());
@@ -1164,10 +1350,18 @@ mod tests {
         // Missing Node.Name must fail closed
         assert!(parse_localapi_whois_json(br#"{"Node":{"Key":"nodekey:x"}}"#).is_err());
 
-        // Fixed binary resolver rejects relative paths, symlinks, and non-root files when required.
+        // Fixed binary resolver rejects relative paths, intermediate/final symlinks, and non-root files
         let dir = tempfile::tempdir().unwrap();
-        let fake_bin = dir.path().join("Tailscale");
+        let root_canon = std::fs::canonicalize(dir.path()).unwrap();
+        let sub_dir = root_canon.join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let fake_bin = sub_dir.join("Tailscale");
         std::fs::write(&fake_bin, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let fake_str = fake_bin.to_str().unwrap();
         let resolved = resolve_fixed_tailscale_bin_checked(
             &[
@@ -1181,11 +1375,62 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Unless running as root, a temp file owned by current user must be rejected when require_root_owned=true
+            use std::os::unix::fs::PermissionsExt;
+            // Final symlink MUST be rejected even without root checks
+            let final_sym = sub_dir.join("TailscaleLink");
+            std::os::unix::fs::symlink(&fake_bin, &final_sym).unwrap();
+            assert_eq!(
+                resolve_fixed_tailscale_bin_checked(&[final_sym.to_str().unwrap()], false),
+                None
+            );
+
+            // Intermediate directory symlink MUST be rejected even without root checks
+            let sym_dir = root_canon.join("sym_dir");
+            std::os::unix::fs::symlink(&sub_dir, &sym_dir).unwrap();
+            let via_sym_dir = sym_dir.join("Tailscale");
+            assert_eq!(
+                resolve_fixed_tailscale_bin_checked(&[via_sym_dir.to_str().unwrap()], false),
+                None
+            );
+
+            // Unless running as root, non-root temp file / user-owned ancestors MUST fail trusted check
             let is_root = unsafe { libc::geteuid() } == 0;
             if !is_root {
                 assert_eq!(resolve_fixed_tailscale_bin(&[fake_str]), None);
             }
+
+            // World-writable directory MUST fail ancestor trust check unconditionally
+            std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(resolve_fixed_tailscale_bin(&[fake_str]), None);
+            std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Non-executable file MUST fail executable check when trusted
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(resolve_fixed_tailscale_bin(&[fake_str]), None);
         }
+
+        // Verify spawned macOS Tailscale CLI command clears inherited env and sets TAILSCALE_BE_CLI=1
+        let cmd = build_macos_tailscale_whois_command(
+            Path::new("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+            "100.64.238.58:54321".parse().unwrap(),
+        );
+        let std_cmd = cmd.as_std();
+        let envs: Vec<_> = std_cmd.get_envs().collect();
+        assert_eq!(
+            envs,
+            vec![(
+                std::ffi::OsStr::new("TAILSCALE_BE_CLI"),
+                Some(std::ffi::OsStr::new("1"))
+            )]
+        );
+        let args: Vec<_> = std_cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("whois"),
+                std::ffi::OsStr::new("--json"),
+                std::ffi::OsStr::new("100.64.238.58:54321"),
+            ]
+        );
     }
 }

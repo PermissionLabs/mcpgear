@@ -46,6 +46,8 @@ pub enum OAuthError {
     InvalidBinding(String),
     #[error("OAuth metadata discovery failed: {0}")]
     DiscoveryFailed(String),
+    #[error("no OAuth 2.1 metadata advertised by resource URL")]
+    NoMetadataAdvertised,
     #[error("OAuth issuer mismatch: expected '{expected}', got '{actual}'")]
     IssuerMismatch { expected: String, actual: String },
     #[error("OAuth client registration failed: {0}")]
@@ -369,6 +371,28 @@ pub struct OAuthFamilyRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Checks RFC 6749 §3.3 `scope-token` (`NQCHAR`: %x21 / %x23-5B / %x5D-7E) with bounded length.
+/// Strictly rejects whitespace, quotes, backslashes, control chars, and non-ASCII/bidi chars.
+pub fn is_valid_oauth_scope_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
+}
+
+fn is_disallowed_format_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Validates and normalizes an optional human-friendly OAuth account label (non-secret metadata).
 pub fn sanitize_account_label(raw: &str) -> Result<String, OAuthError> {
     let trimmed = raw.trim();
@@ -382,9 +406,9 @@ pub fn sanitize_account_label(raw: &str) -> Result<String, OAuthError> {
             "account label exceeds 64 character limit".into(),
         ));
     }
-    if trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.chars().any(is_disallowed_format_char) {
         return Err(OAuthError::InvalidBinding(
-            "account label contains control characters".into(),
+            "account label contains control, zero-width, or bidi characters".into(),
         ));
     }
     Ok(trimmed.to_string())
@@ -544,11 +568,15 @@ impl OAuthFamilyManager {
         let _file_guard = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
         let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
-        let current_gen = store.families.get(&record.family_id).map(|r| r.generation);
+        let existing = store.families.get(&record.family_id);
+        let current_gen = existing.map(|r| r.generation);
         if let Some(expected) = expected_prev_generation
             && current_gen != Some(expected)
         {
             return Err(OAuthError::GenerationConflict);
+        }
+        if record.account_label.is_none() {
+            record.account_label = existing.and_then(|r| r.account_label.clone());
         }
         record.generation = current_gen.unwrap_or(0) + 1;
         record.updated_at = Utc::now();
@@ -887,6 +915,8 @@ pub async fn discover_oauth_metadata(
 pub struct OAuthDiscoveryReport {
     pub resource_url: String,
     pub prm_found: bool,
+    #[serde(default)]
+    pub http_401_observed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prm_resource: Option<String>,
     pub authorization_servers: Vec<String>,
@@ -1078,6 +1108,8 @@ async fn probe_oauth_discovery_inner(
 
     let mut warnings = Vec::new();
     let mut prm: Option<ProtectedResourceMetadata> = None;
+    let mut http_401_observed = false;
+    let mut had_transport_error = false;
 
     // 1. Try RFC 9728 well-known URLs (path-bearing expects exact resource_url; root accepts resource_url or origin)
     let prm_urls = protected_resource_metadata_urls(resource_url)?;
@@ -1090,23 +1122,30 @@ async fn probe_oauth_discovery_inner(
         .collect();
 
     // 2. Also probe unauthenticated GET on resource_url for RFC 9728 WWW-Authenticate resource_metadata="..."
-    if let Ok(resp) = resource_client.get(resource_url).send().await
-        && resp.status() == reqwest::StatusCode::UNAUTHORIZED
-    {
-        for hval in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
-            if let Ok(hstr) = hval.to_str()
-                && let Some(rm_url) = extract_www_authenticate_resource_metadata(hstr)
-            {
-                if validate_strict_discovery_url(&rm_url, "WWW-Authenticate resource_metadata").is_ok()
+    match resource_client.get(resource_url).send().await {
+        Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+            http_401_observed = true;
+            for hval in resp.headers().get_all(reqwest::header::WWW_AUTHENTICATE) {
+                if let Ok(hstr) = hval.to_str()
+                    && let Some(rm_url) = extract_www_authenticate_resource_metadata(hstr)
                 {
-                    // Prepend server-advertised PRM URL first per MCP Authorization spec
-                    candidate_prm_urls.insert(0, (rm_url, false));
-                } else {
-                    warnings.push(
-                        "ignored invalid WWW-Authenticate resource_metadata URL".into(),
-                    );
+                    if validate_strict_discovery_url(&rm_url, "WWW-Authenticate resource_metadata")
+                        .is_ok()
+                    {
+                        // Prepend server-advertised PRM URL first per MCP Authorization spec
+                        candidate_prm_urls.insert(0, (rm_url, false));
+                    } else {
+                        warnings.push(
+                            "ignored invalid WWW-Authenticate resource_metadata URL".into(),
+                        );
+                    }
                 }
             }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            had_transport_error = true;
+            warnings.push(format!("resource endpoint unreachable ({})", truncate_diag(&e.to_string())));
         }
     }
 
@@ -1118,29 +1157,38 @@ async fn probe_oauth_discovery_inner(
             ));
             continue;
         };
-        if let Ok(resp) = client.get(&url).send().await
-            && resp.status().is_success()
-            && let Ok(body) = read_bounded_text(resp).await
-            && let Ok(meta) = serde_json::from_str::<ProtectedResourceMetadata>(&body)
-        {
-            if validate_strict_discovery_url(&meta.resource, "PRM resource").is_err() {
-                warnings.push("discarded PRM with invalid or unsafe resource identifier".into());
-                continue;
+        match client.get(&url).send().await {
+            Ok(resp) => {
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                    http_401_observed = true;
+                }
+                if resp.status().is_success()
+                    && let Ok(body) = read_bounded_text(resp).await
+                    && let Ok(meta) = serde_json::from_str::<ProtectedResourceMetadata>(&body)
+                {
+                    if validate_strict_discovery_url(&meta.resource, "PRM resource").is_err() {
+                        warnings.push("discarded PRM with invalid or unsafe resource identifier".into());
+                        continue;
+                    }
+                    let exact_match = meta.resource == resource_url;
+                    let root_origin_match = is_root_fallback
+                        && (meta.resource == origin || meta.resource == format!("{origin}/"))
+                        && url_matches_resource(resource_url, &meta.resource);
+                    if !exact_match && !root_origin_match {
+                        warnings.push(format!(
+                            "discarded PRM whose resource '{}' did not match requested URL '{}'",
+                            sanitize_remote_display(&meta.resource),
+                            sanitize_remote_display(resource_url)
+                        ));
+                        continue;
+                    }
+                    prm = Some(meta);
+                    break;
+                }
             }
-            let exact_match = meta.resource == resource_url;
-            let root_origin_match = is_root_fallback
-                && (meta.resource == origin || meta.resource == format!("{origin}/"))
-                && url_matches_resource(resource_url, &meta.resource);
-            if !exact_match && !root_origin_match {
-                warnings.push(format!(
-                    "discarded PRM whose resource '{}' did not match requested URL '{}'",
-                    sanitize_remote_display(&meta.resource),
-                    sanitize_remote_display(resource_url)
-                ));
-                continue;
+            Err(_) => {
+                had_transport_error = true;
             }
-            prm = Some(meta);
-            break;
         }
     }
 
@@ -1150,12 +1198,16 @@ async fn probe_oauth_discovery_inner(
     let mut prm_resource = None;
     if let Some(ref p) = prm {
         prm_resource = Some(p.resource.clone());
-        scopes_supported = p
-            .scopes_supported
-            .iter()
-            .take(64)
-            .map(|s| sanitize_remote_display(s))
-            .collect();
+        for raw_scope in p.scopes_supported.iter().take(64) {
+            if is_valid_oauth_scope_token(raw_scope) {
+                scopes_supported.push(raw_scope.clone());
+            } else {
+                warnings.push(format!(
+                    "discarded invalid PRM scope token '{}'",
+                    sanitize_remote_display(raw_scope)
+                ));
+            }
+        }
         for s in &p.authorization_servers {
             if !seen_as.insert(s.clone()) {
                 continue;
@@ -1196,48 +1248,64 @@ async fn probe_oauth_discovery_inner(
             continue;
         };
         for url in urls {
-            if let Ok(resp) = client.get(&url).send().await
-                && resp.status().is_success()
-                && let Ok(body) = read_bounded_text(resp).await
-                && let Ok(as_meta) = serde_json::from_str::<AuthServerMetadata>(&body)
-            {
-                if validate_strict_discovery_url(&as_meta.issuer, "AS issuer").is_err() {
-                    warnings.push("discarded AS metadata with invalid/unsafe issuer URL".into());
-                    continue;
-                }
-                if as_meta.issuer != *candidate {
-                    warnings.push(format!(
-                        "discarded AS metadata whose issuer '{}' did not exactly match candidate '{}'",
-                        sanitize_remote_display(&as_meta.issuer),
-                        sanitize_remote_display(candidate)
-                    ));
-                    continue;
-                }
-                if validate_strict_discovery_url(
-                    &as_meta.authorization_endpoint,
-                    "authorization_endpoint",
-                )
-                .is_err()
-                    || validate_strict_discovery_url(&as_meta.token_endpoint, "token_endpoint")
+            match client.get(&url).send().await {
+                Ok(resp) => {
+                    if resp.status().is_success()
+                        && let Ok(body) = read_bounded_text(resp).await
+                        && let Ok(as_meta) = serde_json::from_str::<AuthServerMetadata>(&body)
+                    {
+                        if validate_strict_discovery_url(&as_meta.issuer, "AS issuer").is_err() {
+                            warnings.push("discarded AS metadata with invalid/unsafe issuer URL".into());
+                            continue;
+                        }
+                        if as_meta.issuer != *candidate {
+                            warnings.push(format!(
+                                "discarded AS metadata whose issuer '{}' did not exactly match candidate '{}'",
+                                sanitize_remote_display(&as_meta.issuer),
+                                sanitize_remote_display(candidate)
+                            ));
+                            continue;
+                        }
+                        if validate_strict_discovery_url(
+                            &as_meta.authorization_endpoint,
+                            "authorization_endpoint",
+                        )
                         .is_err()
-                {
-                    warnings.push(format!(
-                        "discarded AS metadata for '{}' with invalid/unsafe endpoints",
-                        sanitize_remote_display(&as_meta.issuer)
-                    ));
-                    continue;
+                            || validate_strict_discovery_url(&as_meta.token_endpoint, "token_endpoint")
+                                .is_err()
+                        {
+                            warnings.push(format!(
+                                "discarded AS metadata for '{}' with invalid/unsafe endpoints",
+                                sanitize_remote_display(&as_meta.issuer)
+                            ));
+                            continue;
+                        }
+                        primary_meta = Some(as_meta);
+                        break 'outer;
+                    }
                 }
-                primary_meta = Some(as_meta);
-                break 'outer;
+                Err(_) => {
+                    had_transport_error = true;
+                }
             }
         }
     }
 
     if prm.is_none() && primary_meta.is_none() {
-        return Err(OAuthError::DiscoveryFailed(
-            "no valid RFC 9728 Protected Resource Metadata or RFC 8414 Authorization Server Metadata found"
-                .into(),
-        ));
+        if !http_401_observed && !had_transport_error && warnings.is_empty() {
+            return Err(OAuthError::NoMetadataAdvertised);
+        }
+        let mut detail = if http_401_observed {
+            "resource returned HTTP 401 Unauthorized without valid OAuth 2.1 metadata".to_string()
+        } else if had_transport_error {
+            "OAuth discovery transport/network probe failed".to_string()
+        } else {
+            "no valid RFC 9728 Protected Resource Metadata or RFC 8414 Authorization Server Metadata found".to_string()
+        };
+        if !warnings.is_empty() {
+            detail.push_str(&format!(" ({})", warnings.join("; ")));
+        }
+        return Err(OAuthError::DiscoveryFailed(detail));
     }
 
     let pkce_s256_supported = primary_meta.as_ref().and_then(|m| {
@@ -1258,20 +1326,24 @@ async fn probe_oauth_discovery_inner(
             .map(ToString::to_string)
     });
 
-    let as_scopes_supported: Vec<String> = primary_meta
-        .as_ref()
-        .map(|m| {
-            m.scopes_supported
-                .iter()
-                .take(64)
-                .map(|s| sanitize_remote_display(s))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut as_scopes_supported = Vec::new();
+    if let Some(m) = primary_meta.as_ref() {
+        for raw_scope in m.scopes_supported.iter().take(64) {
+            if is_valid_oauth_scope_token(raw_scope) {
+                as_scopes_supported.push(raw_scope.clone());
+            } else {
+                warnings.push(format!(
+                    "discarded invalid AS scope token '{}'",
+                    sanitize_remote_display(raw_scope)
+                ));
+            }
+        }
+    }
 
     Ok(OAuthDiscoveryReport {
         resource_url: resource_url.to_string(),
         prm_found: prm.is_some(),
+        http_401_observed,
         prm_resource,
         authorization_servers: auth_servers,
         scopes_supported,
@@ -2202,13 +2274,55 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_account_label_accepts_safe_labels_and_rejects_invalid() {
+    fn sanitize_account_label_and_scope_tokens_reject_unsafe_chars() {
         assert_eq!(
             sanitize_account_label("  work-linear  ").unwrap(),
             "work-linear"
         );
         assert!(sanitize_account_label("   ").is_err());
         assert!(sanitize_account_label("bad\nlabel").is_err());
+        assert!(sanitize_account_label("bad\u{202E}bidi").is_err());
+        assert!(sanitize_account_label("bad\u{200B}zw").is_err());
         assert!(sanitize_account_label(&"a".repeat(65)).is_err());
+
+        assert!(is_valid_oauth_scope_token("read"));
+        assert!(is_valid_oauth_scope_token("repo:status"));
+        assert!(is_valid_oauth_scope_token("*:*:read"));
+        assert!(!is_valid_oauth_scope_token("read write"));
+        assert!(!is_valid_oauth_scope_token(""));
+        assert!(!is_valid_oauth_scope_token("bad\"quote"));
+        assert!(!is_valid_oauth_scope_token("bad\u{202E}scope"));
+    }
+
+    #[tokio::test]
+    async fn commit_record_preserves_existing_label_when_none_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = OAuthFamilyManager::new(dir.path().join("oauth.json")).unwrap();
+        let rec = OAuthFamilyRecord {
+            family_id: "fam-label".into(),
+            generation: 0,
+            issuer: "https://auth.example.com".into(),
+            resource: "https://mcp.example.com/mcp".into(),
+            canonical_origin: "https://mcp.example.com".into(),
+            identity_digest: "id".into(),
+            client_id: "cid".into(),
+            token_endpoint: "https://auth.example.com/token".into(),
+            revocation_endpoint: None,
+            access_token: "tok-1".into(),
+            refresh_token: None,
+            expires_at: None,
+            scopes: vec!["read".into()],
+            verified_subject: Some("u@example.com".into()),
+            account_label: Some("work".into()),
+            updated_at: Utc::now(),
+        };
+        let saved = mgr.commit_record(rec, None).await.unwrap();
+        assert_eq!(saved.account_label.as_deref(), Some("work"));
+
+        let mut relogin = saved.clone();
+        relogin.access_token = "tok-2".into();
+        relogin.account_label = None;
+        let saved2 = mgr.commit_record(relogin, Some(1)).await.unwrap();
+        assert_eq!(saved2.account_label.as_deref(), Some("work"));
     }
 }

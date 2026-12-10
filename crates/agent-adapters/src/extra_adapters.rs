@@ -5,7 +5,7 @@
 //! Every adapter uses the same semantic 3-way merge, symlink-safe atomic writes, and
 //! ownership journaling as Claude Code / Antigravity.
 
-use crate::claude::{sync_json_key, sync_json_mcp_servers};
+use crate::claude::{json_key_has_server_entry, sync_json_key, sync_json_mcp_servers};
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
 use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::ManagedState;
@@ -70,6 +70,10 @@ impl AgentAdapter for CursorAdapter {
             .as_deref()
             .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".cursor").join("skills"))
+    }
+
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        json_key_has_server_entry("mcpServers", target_path, server_id)
     }
 
     fn sync_target(
@@ -164,6 +168,10 @@ impl AgentAdapter for GeminiCliAdapter {
             .as_deref()
             .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".gemini").join("skills"))
+    }
+
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        json_key_has_server_entry("mcpServers", target_path, server_id)
     }
 
     fn sync_target(
@@ -271,6 +279,10 @@ impl AgentAdapter for OpenCodeAdapter {
             .unwrap_or_else(|| home.join(".config").join("opencode").join("skills"))
     }
 
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        json_key_has_server_entry("mcp", target_path, server_id)
+    }
+
     fn sync_target(
         &self,
         target_path: &Path,
@@ -374,6 +386,10 @@ impl AgentAdapter for WindsurfAdapter {
             .as_deref()
             .map(crate::expand_tilde)
             .unwrap_or_else(|| home.join(".codeium").join("windsurf").join("skills"))
+    }
+
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        json_key_has_server_entry("mcpServers", target_path, server_id)
     }
 
     fn sync_target(

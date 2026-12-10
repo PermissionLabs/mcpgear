@@ -345,7 +345,7 @@ servers:
     assert!(plist_txt.contains("SuccessfulExit"));
     assert!(!plist_txt.contains("--idle-exit-secs"));
 
-    // 9. `mcpgear --version` includes build SHA, `adopt` validates catalog, `codegen` & `doctor` work
+    // 9. `mcpgear --version` starts with package version, `adopt` validates catalog, `codegen` & `doctor` work
     let ver = mcpgear_cmd(home, &run_dir)
         .arg("--version")
         .output()
@@ -353,8 +353,8 @@ servers:
     assert!(ver.status.success());
     let ver_txt = String::from_utf8(ver.stdout).unwrap();
     assert!(
-        ver_txt.starts_with("mcpgear 0.3.0 ("),
-        "expected git SHA in --version output, got: {ver_txt}"
+        ver_txt.starts_with(&format!("mcpgear {}", env!("CARGO_PKG_VERSION"))),
+        "expected package version in --version output, got: {ver_txt}"
     );
 
     // Adopting an unenrolled ID must fail closed so `sync --force` cannot delete unmanaged entries!
@@ -364,7 +364,7 @@ servers:
         .unwrap();
     assert!(!adopt_missing.status.success());
 
-    // Adopting an enrolled server with `--agent all` succeeds idempotently across enabled providers
+    // Adopting an enrolled server already present across enabled providers with `--agent all` succeeds
     let adopt_demo = mcpgear_cmd(home, &run_dir)
         .args(["adopt", "demo", "--agent", "all"])
         .output()
@@ -646,7 +646,7 @@ url = "https://other.example.com/mcp"
         .unwrap();
     assert!(!rem_missing.status.success());
 
-    // `mcpgear add --label` validates label early, and `--auth auto` fallback warns in notices
+    // `mcpgear add --label` validates label early and rejects `--no-login`
     let bad_label = mcpgear_cmd(home, &run_dir)
         .args([
             "add",
@@ -660,11 +660,66 @@ url = "https://other.example.com/mcp"
         .unwrap();
     assert!(!bad_label.status.success());
 
+    let no_login_label = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http-nologin",
+            "http://127.0.0.1:54321/mcp",
+            "--auth",
+            "oauth2",
+            "--oauth-issuer",
+            "https://mcp.linear.app",
+            "--label",
+            "work",
+            "--no-login",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_login_label.status.success());
+
+    // `--auth auto` MUST fail closed on unreachable/connection-refused hosts!
+    let auto_refused = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http-refused",
+            "http://127.0.0.1:1/mcp",
+            "--credential-class",
+            "public",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!auto_refused.status.success());
+
+    // Spin up ephemeral local HTTP servers: (a) clean 404 (no OAuth metadata), (b) 401 (OAuth required without metadata)
+    let clean_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    clean_listener.set_nonblocking(true).unwrap();
+    let clean_addr = clean_listener.local_addr().unwrap();
+    let clean_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clean_stop_srv = clean_stop.clone();
+    let clean_handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !clean_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match clean_listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
     let auto_fallback = mcpgear_cmd(home, &run_dir)
         .args([
             "add",
             "local-http-auto",
-            "http://127.0.0.1:1/mcp",
+            &format!("http://{clean_addr}/mcp"),
             "--credential-class",
             "public",
             "--dry-run",
@@ -672,10 +727,17 @@ url = "https://other.example.com/mcp"
         ])
         .output()
         .unwrap();
+    clean_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = clean_handle.join();
     assert!(
         auto_fallback.status.success(),
         "add auto fallback --dry-run failed: {}",
         String::from_utf8_lossy(&auto_fallback.stderr)
+    );
+    let auto_stderr = String::from_utf8_lossy(&auto_fallback.stderr);
+    assert!(
+        auto_stderr.contains("auth=none"),
+        "expected stderr fallback warning even under --json, got: {auto_stderr}"
     );
     let auto_val: Value = serde_json::from_slice(&auto_fallback.stdout).unwrap();
     assert_eq!(auto_val["server"]["auth"]["type"], "none");
@@ -688,6 +750,125 @@ url = "https://other.example.com/mcp"
         "expected auth=none fallback notice in: {auto_val}"
     );
 
+    let unauth_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    unauth_listener.set_nonblocking(true).unwrap();
+    let unauth_addr = unauth_listener.local_addr().unwrap();
+    let unauth_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unauth_stop_srv = unauth_stop.clone();
+    let unauth_handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !unauth_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match unauth_listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let auto_401 = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http-401",
+            &format!("http://{unauth_addr}/mcp"),
+            "--credential-class",
+            "public",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    unauth_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = unauth_handle.join();
+    assert!(
+        !auto_401.status.success(),
+        "expected HTTP 401 without metadata to fail closed under --auth auto"
+    );
+
+    // Malformed single-element multi-word scope `"read write"` must NOT be auto-picked by `add`!
+    let scope_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    scope_listener.set_nonblocking(true).unwrap();
+    let scope_addr = scope_listener.local_addr().unwrap();
+    let scope_origin = format!("http://{scope_addr}");
+    let scope_origin_srv = scope_origin.clone();
+    let scope_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scope_stop_srv = scope_stop.clone();
+    let scope_handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !scope_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match scope_listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = if path == "/.well-known/oauth-protected-resource/mcp" {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"resource":"{scope_origin_srv}/mcp","authorization_servers":["{scope_origin_srv}"],"scopes_supported":["read write"]}}"#
+                            ),
+                        )
+                    } else if path == "/.well-known/oauth-authorization-server" {
+                        (
+                            "200 OK",
+                            format!(
+                                r#"{{"issuer":"{scope_origin_srv}","authorization_endpoint":"{scope_origin_srv}/authorize","token_endpoint":"{scope_origin_srv}/token","code_challenge_methods_supported":["S256"]}}"#
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".into())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let add_bad_scope = mcpgear_cmd(home, &run_dir)
+        .args([
+            "add",
+            "local-http-badscope",
+            &format!("{scope_origin}/mcp"),
+            "--credential-class",
+            "public",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    scope_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = scope_handle.join();
+    assert!(
+        add_bad_scope.status.success(),
+        "add badscope --dry-run failed: {}",
+        String::from_utf8_lossy(&add_bad_scope.stderr)
+    );
+    let bs_val: Value = serde_json::from_slice(&add_bad_scope.stdout).unwrap();
+    assert_eq!(bs_val["server"]["auth"]["type"], "oauth2");
+    assert_eq!(
+        bs_val["server"]["auth"]["scopes"],
+        serde_json::json!([]),
+        "malformed whitespace scope element MUST NOT be auto-selected: {bs_val}"
+    );
+
     // Confirm zero writes after all --dry-run commands
     assert_eq!(
         mt_before,
@@ -696,5 +877,117 @@ url = "https://other.example.com/mcp"
     assert_eq!(
         cy_before,
         std::fs::read(home.join(".config/mcpgear/mcpgear.yaml")).unwrap()
+    );
+}
+
+#[test]
+fn adopt_partial_claims_only_existing_targets_and_rollback_conflict_hint() {
+    if Path::new("/etc/mcpgear/machine.toml").exists() {
+        return;
+    }
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let run_dir = home.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+
+    let py_bin = if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+
+    // Unmanaged `demo` exists ONLY in Codex (absent in Claude & Antigravity).
+    std::fs::write(home.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::write(
+        home.join(".codex/config.toml"),
+        format!("[mcp_servers.demo]\ncommand = \"{py_bin}\"\nargs = [\"-V\"]\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".gemini/config/mcp_config.json"),
+        r#"{"mcpServers":{}}"#,
+    )
+    .unwrap();
+
+    let init = mcpgear_cmd(home, &run_dir)
+        .args(["init", "--machine", "adopt-partial-test", "--trust-tier", "personal"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    std::fs::write(
+        home.join(".config/mcpgear/mcpgear.yaml"),
+        format!(
+            r#"apiVersion: mcpgear/v1alpha1
+servers:
+  demo:
+    description: "Partial adopt regression"
+    transport:
+      type: stdio
+      command: "{py_bin}"
+      args: ["-V"]
+    credential_class: public
+    expose: native
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut mt_toml = std::fs::read_to_string(home.join(".local/state/mcpgear/machine.toml")).unwrap();
+    mt_toml.push_str(&format!(
+        r#"
+[bindings.demo]
+credential_class = "public"
+command = "{py_bin}"
+argv = ["-V"]
+"#
+    ));
+    std::fs::write(home.join(".local/state/mcpgear/machine.toml"), mt_toml).unwrap();
+
+    let adopt_partial = mcpgear_cmd(home, &run_dir)
+        .args(["adopt", "demo", "--agent", "all"])
+        .output()
+        .unwrap();
+    assert!(
+        adopt_partial.status.success(),
+        "adopt partial failed: {}",
+        String::from_utf8_lossy(&adopt_partial.stderr)
+    );
+    let out = String::from_utf8_lossy(&adopt_partial.stdout);
+    assert!(out.contains("Adopted 'demo' across [codex]"), "got:\n{out}");
+    assert!(out.contains("Skipped absent target(s)"), "got:\n{out}");
+
+    // Next normal `sync --dry-run --json` must insert `demo` directly into Claude & Antigravity!
+    let sync_dry = mcpgear_cmd(home, &run_dir)
+        .args(["sync", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let sync_val: Value = serde_json::from_slice(&sync_dry.stdout).unwrap();
+    let targets = sync_val["targets"].as_array().unwrap();
+    for agent_name in ["claude", "antigravity"] {
+        let tgt = targets.iter().find(|t| t["agent"] == agent_name).unwrap();
+        assert!(
+            tgt["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["kind"] == "insert" && c["id"] == "demo"),
+            "expected {agent_name} to insert absent entry after partial adopt: {tgt}"
+        );
+    }
+
+    // Rollback conflict on Codex must NOT recommend `sync --force`!
+    let rb_dry = mcpgear_cmd(home, &run_dir)
+        .args(["rollback", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!rb_dry.status.success());
+    let rb_err = String::from_utf8_lossy(&rb_dry.stderr);
+    assert!(
+        rb_err.contains("inspect or remove it manually") && !rb_err.contains("sync --dry-run --force"),
+        "rollback conflict hint should not recommend sync --force, got:\n{rb_err}"
     );
 }

@@ -63,6 +63,10 @@ impl AgentAdapter for AntigravityAdapter {
             .unwrap_or_else(|| home.join(".gemini").join("config").join("skills"))
     }
 
+    fn has_server_entry(&self, target_path: &Path, server_id: &str) -> Result<bool, AdapterError> {
+        crate::claude::json_key_has_server_entry("mcpServers", target_path, server_id)
+    }
+
     fn sync_target(
         &self,
         target_path: &Path,
