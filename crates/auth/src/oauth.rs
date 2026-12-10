@@ -571,22 +571,22 @@ impl OAuthFamilyManager {
             .clone()
     }
 
-    /// Commits a record under interprocess `flock` using generation compare-and-swap.
-    pub async fn commit_record(
+    async fn commit_record_with_check<F>(
         &self,
         mut record: OAuthFamilyRecord,
-        expected_prev_generation: Option<u64>,
-    ) -> Result<OAuthFamilyRecord, OAuthError> {
+        check: F,
+    ) -> Result<OAuthFamilyRecord, OAuthError>
+    where
+        F: FnOnce(Option<&OAuthFamilyRecord>) -> bool,
+    {
         let _file_guard = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
         let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
         let existing = store.families.get(&record.family_id);
-        let current_gen = existing.map(|r| r.generation);
-        if let Some(expected) = expected_prev_generation
-            && current_gen != Some(expected)
-        {
+        if !check(existing) {
             return Err(OAuthError::GenerationConflict);
         }
+        let current_gen = existing.map(|r| r.generation);
         if record.account_label.is_none() {
             record.account_label = existing.and_then(|r| r.account_label.clone());
         }
@@ -597,6 +597,39 @@ impl OAuthFamilyManager {
             .insert(record.family_id.clone(), record.clone());
         store.save_0600(&self.store_path)?;
         Ok(record)
+    }
+
+    /// Commits a record under interprocess `flock` using generation compare-and-swap.
+    pub async fn commit_record(
+        &self,
+        record: OAuthFamilyRecord,
+        expected_prev_generation: Option<u64>,
+    ) -> Result<OAuthFamilyRecord, OAuthError> {
+        self.commit_record_with_check(record, |existing| {
+            let current_gen = existing.map(|r| r.generation);
+            expected_prev_generation.is_none_or(|expected| current_gen == Some(expected))
+        })
+        .await
+    }
+
+    /// Commits a record under interprocess `flock` ONLY if the currently stored record
+    /// still matches `expected_prev` (`None` requires the family to be absent).
+    pub async fn commit_record_if_unchanged(
+        &self,
+        record: OAuthFamilyRecord,
+        expected_prev: Option<&OAuthFamilyRecord>,
+    ) -> Result<OAuthFamilyRecord, OAuthError> {
+        self.commit_record_with_check(record, |existing| match (existing, expected_prev) {
+            (None, None) => true,
+            (Some(cur), Some(prev)) => {
+                cur.generation == prev.generation
+                    && cur.access_token == prev.access_token
+                    && cur.refresh_token == prev.refresh_token
+                    && cur.updated_at == prev.updated_at
+            }
+            _ => false,
+        })
+        .await
     }
 
     pub async fn get_record(&self, family_id: &str) -> Result<Option<OAuthFamilyRecord>, OAuthError> {

@@ -434,6 +434,36 @@ pub fn lock_config_files(machine_toml_path: &Path) -> Result<std::fs::File, Stri
     Ok(f)
 }
 
+/// Acquires [`lock_config_files`] when `machine_toml_path`'s directory is writable,
+/// returning `Ok(None)` when the trust-root directory is read-only / permission-denied
+/// (e.g., unprivileged `auth login` / `auth revoke` against `/etc/mcpgear/machine.toml`).
+pub fn lock_config_files_if_writable(
+    machine_toml_path: &Path,
+) -> Result<Option<std::fs::File>, String> {
+    let lock_path = machine_toml_path.with_extension("toml.lock");
+    let f = match std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("failed to open lock {}: {e}", lock_path.display())),
+    };
+    f.lock()
+        .map_err(|e| format!("failed to acquire lock {}: {e}", lock_path.display()))?;
+    Ok(Some(f))
+}
+
 /// Removes a server cleanly from `mcpgear.yaml` and `machine.toml` `[bindings]` under an
 /// exclusive lock with rollback protection.
 pub fn remove_server_from_configs(
