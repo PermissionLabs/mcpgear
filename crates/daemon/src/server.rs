@@ -4980,6 +4980,7 @@ servers:
             tickets: Mutex::new(ConfirmTicketStore::default()),
             scrubber: RwLock::new(SecretScrubber::new()),
             breakers: Mutex::new(CircuitBreakerMap::default()),
+            oauth_refresh_failures: Mutex::new(BTreeMap::new()),
             approvals: Mutex::new(ApprovalsStore::default()),
             mode_b_pool: ModeBStdioPool::new(),
             last_activity_epoch: AtomicU64::new(0),
