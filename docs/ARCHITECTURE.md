@@ -310,6 +310,9 @@ To prevent a broken/unauthenticated MCP from hanging host startup **without** st
    - Returns structured `{state, since, retry_after_s, human_action}` where `human_action` is addressed to the human (*"Ask the user to..."*, never an agent-runnable auth command).
    - Each call triggers at most **one** upstream probe per backoff window (prevents looping agents from hammering upstream servers or IdPs).
 5. **Generation Safety:** Serialize upstream boot per downstream connection, publish verified catalogs atomically, and discard late completions from invalidated generations.
+6. **Daemon Loss (Host-Side Proxy Process):** Hosts do not restart an MCP process mid-session, so `mcpgear proxy` survives losing `mcpgeard` (upgrade, stop, crash) and reconnects when the next request arrives. `mcpgeard` runs the upstream `initialize` per connection, so nothing is replayed; a stateful upstream starts over.
+   - A request already handed to the lost daemon gets JSON-RPC error `-32010` and is **never re-sent**, because the tool call may have had side effects. Only a request whose write failed before its terminating newline is sent on the new connection.
+   - The auto-started daemon is re-parented (`setsid` + second `fork`), so a host that kills its session's process tree does not take down every other session's connection.
 
 #### Transparent Stdio Reaping Contract (`lifecycle: stateless | stateful`)
 - **Default:** Unknown stdio servers default to `lifecycle: stateful` (kept alive for the lifetime of the open native connection; reaped on downstream EOF; if an explicit `session_idle_timeout` fires, it visibly terminates the session rather than silently respawning).

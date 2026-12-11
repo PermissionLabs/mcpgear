@@ -248,7 +248,7 @@ mcpgear sync                        # Apply native configs + materialize Mode B 
 mcpgear doctor                      # Check daemon status, shadow configs & sandbox socket path
 ```
 
-> `mcpgear call`, `mcpgear proxy`, `mcpgear brief`, `mcpgear resources`, `mcpgear read`, and `mcpgear diff` automatically start a detached `mcpgeard` background daemon when `data.sock` is not running (set `MCPGEAR_NO_AUTOSTART=1` to disable). For boot-time startup, generate a service template via `mcpgear daemon service-unit --platform launchd|systemd`.
+> `mcpgear call`, `mcpgear proxy`, `mcpgear brief`, `mcpgear resources`, `mcpgear read`, and `mcpgear diff` automatically start a detached `mcpgeard` background daemon when `data.sock` is not running (set `MCPGEAR_NO_AUTOSTART=1` to disable). The daemon outlives the session that started it, and a running `mcpgear proxy` reconnects on its next request if the daemon was restarted. A request that was already in flight is answered with an error and never re-sent. For boot-time startup, generate a service template via `mcpgear daemon service-unit --platform launchd|systemd`.
 
 ### 5. One-Shot OAuth 2.1 & Headless Relay
 

@@ -1,3 +1,6 @@
+mod proxy;
+
+use crate::proxy::cmd_proxy;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use mcpgear_agent_adapters::claude::ClaudeAdapter;
@@ -39,7 +42,6 @@ use mcpgear_core::shaping::{
     CALL_ENVELOPE_SCHEMA, CallEnvelope, ExecutionOutcome, ShapingOptions, shape_envelope,
     shape_json, shape_text,
 };
-use mcpgear_daemon::ipc::{read_frame, write_frame};
 use mcpgear_daemon::{
     ControlRequest, DaemonConfig, DaemonRequest, DaemonResponse, IpcError, run_daemon,
     send_control_request, send_daemon_request, send_daemon_request_checked,
@@ -49,8 +51,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 #[derive(Parser)]
 #[command(
@@ -1263,25 +1263,25 @@ async fn ensure_daemon_running(paths: &McpgearPaths) -> Result<()> {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // `setsid` alone keeps the daemon a child of this process, and agent hosts end a
+                // session by killing its process tree. Fork again and let the middle process exit,
+                // so the daemon is re-parented and outlives the session that started it.
+                match libc::fork() {
+                    -1 => return Err(std::io::Error::last_os_error()),
+                    0 => {}
+                    _ => libc::_exit(0),
+                }
                 Ok(())
             });
         }
     }
-    let mut child = cmd.spawn().context("failed to auto-start mcpgeard")?;
+    // Reap the middle process right away; the daemon itself is no longer our child.
+    cmd.status().context("failed to auto-start mcpgeard")?;
 
     for _ in 0..60 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         if ping_daemon_bounded(&sock).await {
             return Ok(());
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            if ping_daemon_bounded(&sock).await {
-                return Ok(());
-            }
-            bail!(
-                "auto-started mcpgeard exited early ({status}) — check {}",
-                log_path.display()
-            );
         }
     }
     bail!(
@@ -1289,86 +1289,6 @@ async fn ensure_daemon_running(paths: &McpgearPaths) -> Result<()> {
         sock.display(),
         log_path.display()
     );
-}
-
-async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<ExitCode> {
-    ensure_daemon_running(paths).await?;
-    let sock = paths.data_socket();
-    let mut stream = UnixStream::connect(&sock).await.with_context(|| {
-        format!(
-            "cannot connect to mcpgeard at {} — start it with `mcpgear daemon start`",
-            sock.display()
-        )
-    })?;
-
-    write_frame(
-        &mut stream,
-        &DaemonRequest::ProxyAttach {
-            server: server.to_string(),
-        },
-    )
-    .await?;
-
-    let resp: DaemonResponse = read_frame(&mut stream).await?;
-    if !matches!(resp, DaemonResponse::ProxyReady { .. }) {
-        bail!("unexpected proxy handshake response: {resp:?}");
-    }
-
-    let (sock_read, mut sock_write) = stream.into_split();
-    let mut sock_lines = BufReader::new(sock_read);
-    let mut stdin_lines = BufReader::new(tokio::io::stdin());
-    let mut stdout = tokio::io::stdout();
-
-    let to_daemon = async {
-        let mut line = String::new();
-        let res = loop {
-            line.clear();
-            match stdin_lines.read_line(&mut line).await {
-                Ok(0) => break Ok(()),
-                Ok(_) => {
-                    if let Err(e) = sock_write.write_all(line.as_bytes()).await {
-                        break Err(e);
-                    }
-                    if let Err(e) = sock_write.flush().await {
-                        break Err(e);
-                    }
-                }
-                Err(e) => break Err(e),
-            }
-        };
-        // ALWAYS half-close write side even after a stdin read error so mcpgeard can flush and exit!
-        let _ = sock_write.shutdown().await;
-        res
-    };
-
-    let from_daemon = async {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = sock_lines.read_line(&mut line).await?;
-            if n == 0 {
-                break;
-            }
-            stdout.write_all(line.as_bytes()).await?;
-            stdout.flush().await?;
-        }
-        Ok::<_, std::io::Error>(())
-    };
-
-    tokio::pin!(to_daemon);
-    tokio::pin!(from_daemon);
-    tokio::select! {
-        res = &mut from_daemon => {
-            res?;
-        }
-        send_res = &mut to_daemon => {
-            let recv_res = from_daemon.await;
-            send_res?;
-            recv_res?;
-        }
-    }
-
-    Ok(ExitCode::SUCCESS)
 }
 
 async fn cmd_sync(
