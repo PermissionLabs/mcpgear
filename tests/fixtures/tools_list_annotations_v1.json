@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "upstream": { "name": "partial_hints", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } },
+      "client": { "name": "partial_hints", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } }
+    },
+    {
+      "upstream": { "name": "explicit_false", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": false, "destructiveHint": false } },
+      "client": { "name": "explicit_false", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": false, "destructiveHint": false } }
+    },
+    {
+      "upstream": { "name": "null_hint", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true, "destructiveHint": null } },
+      "client": { "name": "null_hint", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } }
+    },
+    {
+      "upstream": { "name": "empty_annotations", "inputSchema": { "type": "object" }, "annotations": {} },
+      "client": { "name": "empty_annotations", "inputSchema": { "type": "object" }, "annotations": {} }
+    },
+    {
+      "upstream": { "name": "no_annotations", "inputSchema": { "type": "object" } },
+      "client": { "name": "no_annotations", "inputSchema": { "type": "object" } }
+    }
+  ]
+}

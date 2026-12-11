@@ -2531,13 +2531,14 @@ async fn verify_live_catalog_for_server(
 /// Serializes tool annotations for an MCP client, omitting hints the upstream never sent.
 /// The MCP schema types each hint as an optional boolean, so a `null` makes strict clients
 /// reject the whole `tools/list`. `ToolAnnotations` itself keeps its serialization because
-/// it feeds the signed lock digest.
+/// it feeds the signed lock digest. An empty object stays `{}`: gateway clients lock what they
+/// receive, and dropping it would read as catalog drift.
 fn annotations_for_wire(annotations: &ToolAnnotations) -> Option<Value> {
     let Value::Object(mut hints) = serde_json::to_value(annotations).ok()? else {
         return None;
     };
     hints.retain(|_, hint| !hint.is_null());
-    (!hints.is_empty()).then_some(Value::Object(hints))
+    Some(Value::Object(hints))
 }
 
 /// Shared pre-dispatch gate executed on the LIVE upstream session BEFORE `tools/call`:
@@ -3949,24 +3950,26 @@ mod tests {
     use crate::ipc::send_daemon_request;
 
     #[test]
-    fn annotations_for_wire_omits_unset_hints_and_keeps_false() {
-        let unset = ToolAnnotations {
-            read_only_hint: None,
-            destructive_hint: None,
-            idempotent_hint: None,
-            open_world_hint: None,
-        };
-        assert_eq!(annotations_for_wire(&unset), None);
+    fn annotations_for_wire_matches_golden_fixture_and_preserves_locked_value() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/tools_list_annotations_v1.json"
+        ))
+        .unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let mut tool: McpTool = serde_json::from_value(case["upstream"].clone()).unwrap();
+            let locked: Option<ToolAnnotations> = tool
+                .annotations
+                .take()
+                .map(|a| serde_json::from_value(a).unwrap());
+            tool.annotations = locked.as_ref().and_then(annotations_for_wire);
+            assert_eq!(serde_json::to_value(&tool).unwrap(), case["client"]);
 
-        let partial = ToolAnnotations {
-            read_only_hint: Some(true),
-            destructive_hint: Some(false),
-            ..unset
-        };
-        assert_eq!(
-            annotations_for_wire(&partial),
-            Some(json!({"readOnlyHint": true, "destructiveHint": false}))
-        );
+            // A gateway client locks what it receives, so the value MUST survive the round trip.
+            let relocked: Option<ToolAnnotations> = tool
+                .annotations
+                .map(|a| serde_json::from_value(a).unwrap());
+            assert_eq!(relocked, locked, "lock drift for {}", case["client"]["name"]);
+        }
     }
 
     /// End-to-end test: real `mcpgeard` over UDS talking to a real mock stdio MCP server
