@@ -139,12 +139,7 @@ servers:
                 .success()
         );
         wait_until("the daemon is gone", || {
-            !Command::new("/bin/kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
+            std::os::unix::net::UnixStream::connect(self.home().join("run/data.sock")).is_err()
         });
         pid
     }
@@ -300,4 +295,31 @@ fn unreachable_daemon_is_reported_per_request_and_proxy_exits_on_stdin_eof() {
         assert!(Instant::now() < deadline, "proxy did not exit on stdin EOF");
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn proxy_exits_when_the_host_stops_reading_replies() {
+    let Some(sb) = Sandbox::new() else { return };
+    let mut child = sb
+        .cmd()
+        .args(["proxy", "demo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+
+    // `stdin` stays open on purpose.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("proxy kept running after its stdout was closed");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(stdin);
 }

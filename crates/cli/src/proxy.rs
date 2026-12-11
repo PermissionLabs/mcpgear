@@ -5,8 +5,8 @@
 //! (upgrade, stop, crash) must not end the session:
 //! - The proxy reconnects when the next request arrives. `mcpgeard` runs the upstream
 //!   `initialize` per connection, so nothing has to be replayed.
-//! - A request already handed to the lost daemon is answered with an error and NEVER re-sent,
-//!   because the tool call may have had side effects.
+//! - A request of which the lost daemon may have received ANY byte is answered with an error and
+//!   NEVER re-sent, because the tool call may have had side effects.
 
 use crate::ensure_daemon_running;
 use anyhow::{Context, Result, bail};
@@ -18,15 +18,17 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Stdout};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Stdout};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::task::JoinHandle;
 
 /// JSON-RPC implementation-defined server error: the daemon connection was lost.
 const DAEMON_CONNECTION_LOST: i64 = -32010;
 
-type HostOutput = Arc<tokio::sync::Mutex<Stdout>>;
+const OUTCOME_UNKNOWN: &str = "lost the connection to mcpgeard before it replied. The request may or may not have run; check its effect before retrying.";
+
+type Shared<W> = Arc<tokio::sync::Mutex<W>>;
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -92,7 +94,7 @@ struct DaemonLink {
 }
 
 impl DaemonLink {
-    async fn connect(paths: &McpgearPaths, server: &str, host: &HostOutput) -> Result<Self> {
+    async fn connect(paths: &McpgearPaths, server: &str, host: &Shared<Stdout>) -> Result<Self> {
         ensure_daemon_running(paths).await?;
         let sock = paths.data_socket();
         let mut stream = UnixStream::connect(&sock).await.with_context(|| {
@@ -123,11 +125,6 @@ impl DaemonLink {
         })
     }
 
-    async fn send(&mut self, line: &str) -> std::io::Result<()> {
-        self.writer.write_all(format!("{line}\n").as_bytes()).await?;
-        self.writer.flush().await
-    }
-
     /// Half-closes the request side and waits until every remaining reply reached the host.
     async fn finish(mut self) -> Result<()> {
         let _ = self.writer.shutdown().await;
@@ -136,44 +133,73 @@ impl DaemonLink {
     }
 }
 
-async fn relay_replies(
-    reader: OwnedReadHalf,
+/// Why a request could not be written completely.
+#[derive(Debug, PartialEq)]
+enum SendFailure {
+    /// The daemon got nothing, so sending again on another connection cannot run it twice.
+    NothingSent,
+    /// The daemon got part of it. `mcpgeard` also parses a final line without a newline, so even
+    /// a request that only lacks its terminator may run.
+    PartlySent,
+}
+
+async fn send_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> Result<(), SendFailure> {
+    let frame = format!("{line}\n");
+    let first = match writer.write(frame.as_bytes()).await {
+        Ok(n) if n > 0 => n,
+        _ => return Err(SendFailure::NothingSent),
+    };
+    let rest = async {
+        writer.write_all(&frame.as_bytes()[first..]).await?;
+        writer.flush().await
+    };
+    rest.await.map_err(|_| SendFailure::PartlySent)
+}
+
+/// Copies replies to the host until the daemon connection ends, then answers whatever is still
+/// in flight. Returns an error only when the host stopped reading.
+async fn relay_replies<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: R,
     in_flight: InFlight,
-    host: HostOutput,
+    host: Shared<W>,
 ) -> std::io::Result<()> {
-    let mut lines = BufReader::new(reader).lines();
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
     let result = loop {
-        // A read error means the same as EOF here: the daemon connection is gone.
-        let Ok(Some(line)) = lines.next_line().await else {
-            break Ok(());
-        };
-        if let Err(e) = write_line(&host, &line).await {
+        line.clear();
+        // A read error means the same as EOF here: the daemon connection is gone. A last line
+        // without its newline is a truncated reply and must not reach the host.
+        match reader.read_line(&mut line).await {
+            Ok(_) if line.ends_with('\n') => {}
+            _ => break Ok(()),
+        }
+        let reply = line.trim_end();
+        if let Err(e) = write_line(&host, reply).await {
             break Err(e);
         }
-        if let Some(id) = response_id(&line) {
+        if let Some(id) = response_id(reply) {
             in_flight.remove(&id);
         }
     };
     let unanswered = in_flight.close();
     result?;
     for id in unanswered {
-        reply_error(
-            &host,
-            &id,
-            "lost the connection to mcpgeard before it replied. The request may or may not have run; check its effect before retrying.",
-        )
-        .await?;
+        reply_error(&host, &id, OUTCOME_UNKNOWN).await?;
     }
     Ok(())
 }
 
-async fn write_line(host: &HostOutput, line: &str) -> std::io::Result<()> {
+async fn write_line<W: AsyncWrite + Unpin>(host: &Shared<W>, line: &str) -> std::io::Result<()> {
     let mut out = host.lock().await;
     out.write_all(format!("{line}\n").as_bytes()).await?;
     out.flush().await
 }
 
-async fn reply_error(host: &HostOutput, id: &Value, message: &str) -> std::io::Result<()> {
+async fn reply_error<W: AsyncWrite + Unpin>(
+    host: &Shared<W>,
+    id: &Value,
+    message: &str,
+) -> std::io::Result<()> {
     let reply = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -182,13 +208,44 @@ async fn reply_error(host: &HostOutput, id: &Value, message: &str) -> std::io::R
     write_line(host, &reply.to_string()).await
 }
 
+fn not_sent(reason: &str) -> String {
+    format!("cannot reach mcpgeard, so the request was not sent: {reason}")
+}
+
 pub(crate) async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<ExitCode> {
-    let host: HostOutput = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
-    let mut link = Some(DaemonLink::connect(paths, server, &host).await?);
+    let host: Shared<Stdout> = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let link = DaemonLink::connect(paths, server, &host).await?;
+    if let Err(e) = relay_session(paths, server, &host, link).await {
+        // Returning would hang: the runtime waits for the pending blocking stdin read.
+        eprintln!("mcpgear error: {e:#}");
+        std::process::exit(1);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn relay_session(
+    paths: &McpgearPaths,
+    server: &str,
+    host: &Shared<Stdout>,
+    link: DaemonLink,
+) -> Result<()> {
+    let mut link = Some(link);
     let mut input = BufReader::new(tokio::io::stdin()).lines();
 
     let read_result = loop {
-        let line = match input.next_line().await {
+        let next = match link.as_mut() {
+            // Watch the relay as well: it fails when the host stopped reading our replies.
+            Some(active) => tokio::select! {
+                next = input.next_line() => next,
+                ended = &mut active.relay => {
+                    link = None;
+                    ended.context("proxy relay task failed")??;
+                    continue;
+                }
+            },
+            None => input.next_line().await,
+        };
+        let line = match next {
             Ok(Some(line)) => line,
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
@@ -196,50 +253,7 @@ pub(crate) async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<Exit
         if line.trim().is_empty() {
             continue;
         }
-        let id = request_id(&line);
-
-        // Second pass only when the first connection turned out to be dead before delivery.
-        for attempt in 0..2 {
-            if let Some(dead) = link.take_if(|l| !l.in_flight.is_open()) {
-                dead.finish().await?;
-            }
-            if link.is_none() {
-                // Notifications alone never wake the daemon up again.
-                let Some(id) = &id else { break };
-                match DaemonLink::connect(paths, server, &host).await {
-                    Ok(new) => link = Some(new),
-                    Err(e) => {
-                        reply_error(
-                            &host,
-                            id,
-                            &format!("cannot reach mcpgeard, so the request was not sent: {e:#}"),
-                        )
-                        .await?;
-                        break;
-                    }
-                }
-            }
-            let Some(active) = link.as_mut() else { break };
-            if let Some(id) = &id
-                && !active.in_flight.insert(id)
-            {
-                continue;
-            }
-            if active.send(&line).await.is_ok() {
-                break;
-            }
-            // The terminating newline never left, so the daemon cannot have run this request.
-            // `remove` is false when the relay already answered it with an error.
-            let undelivered = id.as_ref().filter(|id| active.in_flight.remove(id));
-            if let Some(dead) = link.take() {
-                dead.finish().await?;
-            }
-            let Some(id) = undelivered else { break };
-            if attempt == 1 {
-                reply_error(&host, id, "mcpgeard keeps closing the connection, so the request was not sent.")
-                    .await?;
-            }
-        }
+        forward(paths, server, host, &mut link, &line).await?;
     };
 
     // Also drain after a stdin read error so every reply the daemon still owes reaches the host.
@@ -247,7 +261,62 @@ pub(crate) async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<Exit
         link.finish().await?;
     }
     read_result?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
+}
+
+/// Hands one host message to the daemon, reconnecting when the connection is gone. Every request
+/// either ends up in flight (the relay answers it) or is answered here as not sent.
+async fn forward(
+    paths: &McpgearPaths,
+    server: &str,
+    host: &Shared<Stdout>,
+    link: &mut Option<DaemonLink>,
+    line: &str,
+) -> Result<()> {
+    let Some(id) = request_id(line) else {
+        // A notification alone never wakes the daemon up again.
+        if let Some(active) = link.as_mut()
+            && send_line(&mut active.writer, line).await.is_err()
+            && let Some(dead) = link.take()
+        {
+            dead.finish().await?;
+        }
+        return Ok(());
+    };
+
+    // Second pass only when the first connection turned out to be dead before it took any byte.
+    for _ in 0..2 {
+        if let Some(dead) = link.take_if(|l| !l.in_flight.is_open()) {
+            dead.finish().await?;
+        }
+        let active = match link {
+            Some(active) => active,
+            None => match DaemonLink::connect(paths, server, host).await {
+                Ok(new) => link.insert(new),
+                Err(e) => {
+                    reply_error(host, &id, &not_sent(&format!("{e:#}"))).await?;
+                    return Ok(());
+                }
+            },
+        };
+        if !active.in_flight.insert(&id) {
+            continue;
+        }
+        let Err(failure) = send_line(&mut active.writer, line).await else {
+            return Ok(());
+        };
+        // A partly sent request stays in flight, so the relay reports its outcome as unknown.
+        // `remove` is false when the relay already did that.
+        let send_again = failure == SendFailure::NothingSent && active.in_flight.remove(&id);
+        if let Some(dead) = link.take() {
+            dead.finish().await?;
+        }
+        if !send_again {
+            return Ok(());
+        }
+    }
+    reply_error(host, &id, &not_sent("mcpgeard keeps closing the connection")).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -278,5 +347,65 @@ mod tests {
         assert!(!ids.is_open());
         assert!(!ids.insert(&json!(3)));
         assert!(ids.close().is_empty());
+    }
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../tests/fixtures/proxy_daemon_loss_v1.json"
+        ))
+        .unwrap()
+    }
+
+    async fn host_lines(host: &Shared<Vec<u8>>) -> Vec<Value> {
+        String::from_utf8(host.lock().await.clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad line {l:?}: {e}")))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn truncated_reply_is_dropped_and_its_request_reported_as_unknown() {
+        let (mut daemon, reader) = tokio::io::duplex(1024);
+        let host = Shared::<Vec<u8>>::default();
+        let in_flight = InFlight::new();
+        assert!(in_flight.insert(&json!(1)) && in_flight.insert(&json!(2)));
+        let complete = json!({"jsonrpc": "2.0", "id": 1, "result": {}});
+        daemon
+            .write_all(format!("{complete}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"res").as_bytes())
+            .await
+            .unwrap();
+        drop(daemon);
+
+        relay_replies(reader, in_flight, host.clone()).await.unwrap();
+        assert_eq!(
+            host_lines(&host).await,
+            [complete, fixture()["outcome_unknown"].clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn not_sent_reply_matches_golden_fixture() {
+        let host = Shared::<Vec<u8>>::default();
+        reply_error(&host, &json!(2), &not_sent("<reason>")).await.unwrap();
+        assert_eq!(host_lines(&host).await, [fixture()["not_sent"].clone()]);
+    }
+
+    /// Only a request of which no byte left may be sent again.
+    #[tokio::test]
+    async fn partial_write_is_never_reported_as_unsent() {
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#;
+
+        let (mut writer, daemon) = tokio::io::duplex(1024);
+        drop(daemon);
+        assert_eq!(send_line(&mut writer, request).await, Err(SendFailure::NothingSent));
+
+        // Room for the whole JSON but not for its newline: the daemon could still run it.
+        let (mut writer, daemon) = tokio::io::duplex(request.len());
+        let (sent, ()) = tokio::join!(send_line(&mut writer, request), async {
+            tokio::task::yield_now().await;
+            drop(daemon);
+        });
+        assert_eq!(sent, Err(SendFailure::PartlySent));
     }
 }

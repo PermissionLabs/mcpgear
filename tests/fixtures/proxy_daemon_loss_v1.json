@@ -1,0 +1,18 @@
+{
+  "outcome_unknown": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {
+      "code": -32010,
+      "message": "lost the connection to mcpgeard before it replied. The request may or may not have run; check its effect before retrying."
+    }
+  },
+  "not_sent": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {
+      "code": -32010,
+      "message": "cannot reach mcpgeard, so the request was not sent: <reason>"
+    }
+  }
+}
