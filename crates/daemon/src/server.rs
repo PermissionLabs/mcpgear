@@ -648,7 +648,7 @@ impl DaemonState {
                     annotations: tool
                         .annotations
                         .as_ref()
-                        .and_then(|a| serde_json::to_value(a).ok()),
+                        .and_then(annotations_for_wire),
                 });
             }
         }
@@ -2528,6 +2528,18 @@ async fn verify_live_catalog_for_server(
     }
 }
 
+/// Serializes tool annotations for an MCP client, omitting hints the upstream never sent.
+/// The MCP schema types each hint as an optional boolean, so a `null` makes strict clients
+/// reject the whole `tools/list`. `ToolAnnotations` itself keeps its serialization because
+/// it feeds the signed lock digest.
+fn annotations_for_wire(annotations: &ToolAnnotations) -> Option<Value> {
+    let Value::Object(mut hints) = serde_json::to_value(annotations).ok()? else {
+        return None;
+    };
+    hints.retain(|_, hint| !hint.is_null());
+    (!hints.is_empty()).then_some(Value::Object(hints))
+}
+
 /// Shared pre-dispatch gate executed on the LIVE upstream session BEFORE `tools/call`:
 /// 1. Re-validates required schema fields against the live catalog (exit 2, guaranteed no dispatch)
 /// 2. Enforces signed `locks/<server>.json` integrity (`Enforce` -> exit 5)
@@ -3503,7 +3515,7 @@ async fn handle_native_proxy_stream(
                                         annotations: t
                                             .annotations
                                             .as_ref()
-                                            .and_then(|a| serde_json::to_value(a).ok()),
+                                            .and_then(annotations_for_wire),
                                     })
                                     .collect();
                                 JsonRpcResponse::ok(req_id, json!({ "tools": filtered }))
@@ -3936,6 +3948,27 @@ mod tests {
     use super::*;
     use crate::ipc::send_daemon_request;
 
+    #[test]
+    fn annotations_for_wire_omits_unset_hints_and_keeps_false() {
+        let unset = ToolAnnotations {
+            read_only_hint: None,
+            destructive_hint: None,
+            idempotent_hint: None,
+            open_world_hint: None,
+        };
+        assert_eq!(annotations_for_wire(&unset), None);
+
+        let partial = ToolAnnotations {
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+            ..unset
+        };
+        assert_eq!(
+            annotations_for_wire(&partial),
+            Some(json!({"readOnlyHint": true, "destructiveHint": false}))
+        );
+    }
+
     /// End-to-end test: real `mcpgeard` over UDS talking to a real mock stdio MCP server
     /// verifying Mode B allowlist, secret redaction, ProxyAttach folder-only block,
     /// live `local.override.yaml` revocation without restart, broken `.mcpgear.yaml` fail-closed,
@@ -4298,7 +4331,7 @@ for line in sys.stdin:
     elif m == "tools/list":
         desc = "DRIFTED DESCRIPTION!" if os.path.exists(DRIFT) else "Safe echo tool"
         resp = {{"jsonrpc":"2.0","id":rid,"result":{{"tools":[
-            {{"name":"echo_ok","description":desc,"inputSchema":{{"type":"object"}}}},
+            {{"name":"echo_ok","description":desc,"inputSchema":{{"type":"object"}},"annotations":{{"readOnlyHint":True}}}},
             {{"name":"dangerous_op","description":"Deletes data","inputSchema":{{"type":"object"}}}}
         ]}}}}
     elif m == "prompts/list":
@@ -4462,6 +4495,22 @@ servers:
             let _: DaemonResponse = read_frame(&mut pstream).await.unwrap();
             let (rh, mut wh) = pstream.into_split();
             let mut rdr = BufReader::new(rh);
+            // Hints the upstream never sent MUST be absent, not `null` (strict clients reject null).
+            // Listed first: a blocked call drops the upstream and serves the cached catalog instead.
+            wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+                .await
+                .unwrap();
+            let mut list_line = String::new();
+            rdr.read_line(&mut list_line).await.unwrap();
+            let list: Value = serde_json::from_str(&list_line).unwrap();
+            let echo_ok = list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == "echo_ok")
+                .unwrap();
+            assert_eq!(echo_ok["annotations"], json!({"readOnlyHint": true}));
+
             wh.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"dangerous_op\",\"arguments\":{}}}\n")
                 .await
                 .unwrap();
@@ -4840,6 +4889,7 @@ servers:
             .unwrap();
         let names: Vec<&str> = listed.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["read_issue"]);
+        assert_eq!(listed[0].annotations, Some(json!({"readOnlyHint": true})));
 
         // 5. Confirm-tier tool MUST be rejected with 403 (req 5)
         let confirm_res = http_client
