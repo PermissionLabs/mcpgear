@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const BUILTIN_OAUTH_QUIRKS_TOML: &str = include_str!("../../../registry/oauth-quirks.toml");
+pub const BUILTIN_OAUTH_QUIRKS_TOML: &str = include_str!("../registry/oauth-quirks.toml");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
