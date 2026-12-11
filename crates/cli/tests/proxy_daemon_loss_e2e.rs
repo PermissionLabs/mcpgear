@@ -25,7 +25,8 @@ for line in sys.stdin:
             with open(LOG, "a") as f:
                 f.write("ran\n")
             time.sleep(5)
-        res = {"content": [{"type": "text", "text": "hi"}], "isError": False}
+        size = req["params"].get("arguments", {}).get("reply_bytes", 2)
+        res = {"content": [{"type": "text", "text": "x" * size}], "isError": False}
     else:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}) + "\n")
         sys.stdout.flush()
@@ -297,8 +298,7 @@ fn unreachable_daemon_is_reported_per_request_and_proxy_exits_on_stdin_eof() {
     }
 }
 
-#[test]
-fn proxy_exits_when_the_host_stops_reading_replies() {
+fn assert_exits_after_stdout_closes(requests: Vec<Value>, close_after: Duration) {
     let Some(sb) = Sandbox::new() else { return };
     let mut child = sb
         .cmd()
@@ -308,11 +308,20 @@ fn proxy_exits_when_the_host_stops_reading_replies() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    drop(child.stdout.take());
+    let stdout = child.stdout.take();
     let mut stdin = child.stdin.take().unwrap();
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+    // Written from a thread because the pipe may fill up. Returning `stdin` keeps it open.
+    let writer = std::thread::spawn(move || {
+        for req in requests {
+            if writeln!(stdin, "{req}").is_err() {
+                break;
+            }
+        }
+        stdin
+    });
+    std::thread::sleep(close_after);
+    drop(stdout);
 
-    // `stdin` stays open on purpose.
     let deadline = Instant::now() + Duration::from_secs(10);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
@@ -321,5 +330,28 @@ fn proxy_exits_when_the_host_stops_reading_replies() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    drop(stdin);
+    drop(writer.join().unwrap());
+}
+
+fn call_hello(id: u64, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "hello", "arguments": arguments}})
+}
+
+#[test]
+fn proxy_exits_when_the_host_stops_reading_replies() {
+    assert_exits_after_stdout_closes(vec![call_hello(1, json!({}))], Duration::ZERO);
+}
+
+/// Replies and a request are all stuck in full buffers when the host goes away.
+#[test]
+fn proxy_exits_when_the_host_goes_away_during_large_transfers() {
+    const LARGE: usize = 2 * 1024 * 1024;
+    assert_exits_after_stdout_closes(
+        vec![
+            call_hello(1, json!({"reply_bytes": LARGE})),
+            call_hello(2, json!({"reply_bytes": LARGE})),
+            call_hello(3, json!({"pad": "x".repeat(LARGE)})),
+        ],
+        Duration::from_secs(2),
+    );
 }

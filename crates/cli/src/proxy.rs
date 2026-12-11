@@ -90,7 +90,7 @@ impl InFlight {
 struct DaemonLink {
     writer: OwnedWriteHalf,
     in_flight: InFlight,
-    relay: JoinHandle<std::io::Result<()>>,
+    relay: JoinHandle<()>,
 }
 
 impl DaemonLink {
@@ -117,7 +117,12 @@ impl DaemonLink {
         let (reader, writer) = stream.into_split();
         let in_flight = InFlight::new();
         // The relay runs on its own so a large reply can drain while a large request is written.
-        let relay = tokio::spawn(relay_replies(reader, in_flight.clone(), host.clone()));
+        let relay = relay_replies(reader, in_flight.clone(), host.clone());
+        let relay = tokio::spawn(async move {
+            if let Err(e) = relay.await {
+                exit_now(&e.into());
+            }
+        });
         Ok(Self {
             writer,
             in_flight,
@@ -128,9 +133,15 @@ impl DaemonLink {
     /// Half-closes the request side and waits until every remaining reply reached the host.
     async fn finish(mut self) -> Result<()> {
         let _ = self.writer.shutdown().await;
-        self.relay.await.context("proxy relay task failed")??;
-        Ok(())
+        self.relay.await.context("proxy relay task failed")
     }
+}
+
+/// Exits at once instead of returning an error: the main loop may be blocked writing to the daemon,
+/// and the runtime would wait for the pending blocking stdin read.
+fn exit_now(e: &anyhow::Error) -> ! {
+    eprintln!("mcpgear error: {e:#}");
+    std::process::exit(1);
 }
 
 /// Why a request could not be written completely.
@@ -216,9 +227,7 @@ pub(crate) async fn cmd_proxy(paths: &McpgearPaths, server: &str) -> Result<Exit
     let host: Shared<Stdout> = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let link = DaemonLink::connect(paths, server, &host).await?;
     if let Err(e) = relay_session(paths, server, &host, link).await {
-        // Returning would hang: the runtime waits for the pending blocking stdin read.
-        eprintln!("mcpgear error: {e:#}");
-        std::process::exit(1);
+        exit_now(&e);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -233,19 +242,7 @@ async fn relay_session(
     let mut input = BufReader::new(tokio::io::stdin()).lines();
 
     let read_result = loop {
-        let next = match link.as_mut() {
-            // Watch the relay as well: it fails when the host stopped reading our replies.
-            Some(active) => tokio::select! {
-                next = input.next_line() => next,
-                ended = &mut active.relay => {
-                    link = None;
-                    ended.context("proxy relay task failed")??;
-                    continue;
-                }
-            },
-            None => input.next_line().await,
-        };
-        let line = match next {
+        let line = match input.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
