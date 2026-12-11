@@ -86,6 +86,8 @@ pub(crate) struct DaemonState {
     tickets: Mutex<ConfirmTicketStore>,
     pub(crate) scrubber: RwLock<SecretScrubber>,
     breakers: Mutex<CircuitBreakerMap>,
+    /// Per server: when an open proxy connection last failed to get a new OAuth access token.
+    oauth_refresh_failures: Mutex<BTreeMap<String, Arc<Mutex<Option<Instant>>>>>,
     approvals: Mutex<ApprovalsStore>,
     mode_b_pool: ModeBStdioPool,
     last_activity_epoch: AtomicU64,
@@ -328,6 +330,41 @@ impl DaemonState {
         self.register_secrets(&srv.id, &resolved_secrets).await;
 
         Ok((env_out, headers_out))
+    }
+
+    /// Gets an access token for an already open proxy connection and registers it with the scrubber.
+    /// All connections to one server share the backoff after a failure, so many open sessions with
+    /// a revoked login cause one token request per window, not one each.
+    async fn renew_open_connection_token(
+        &self,
+        srv: &ResolvedServer,
+        rejected_access_token: Option<&SecretString>,
+    ) -> Option<SecretString> {
+        let last_failure = self
+            .oauth_refresh_failures
+            .lock()
+            .await
+            .entry(srv.id.clone())
+            .or_default()
+            .clone();
+        let mut last_failure = last_failure.lock().await;
+        if last_failure.is_some_and(|t| t.elapsed() < HEALTH_PROBE_BACKOFF) {
+            return None;
+        }
+        match self
+            .resolve_oauth_access_token(srv, rejected_access_token)
+            .await
+        {
+            Ok((token, secrets)) => {
+                *last_failure = None;
+                self.register_secrets(&srv.id, &secrets).await;
+                Some(token)
+            }
+            Err(_) => {
+                *last_failure = Some(Instant::now());
+                None
+            }
+        }
     }
 
     async fn register_secrets(&self, server_id: &str, secrets: &[SecretString]) {
@@ -1207,6 +1244,7 @@ pub async fn run_daemon(
         tickets: Mutex::new(ConfirmTicketStore::default()),
         scrubber: RwLock::new(SecretScrubber::new()),
         breakers: Mutex::new(CircuitBreakerMap::default()),
+        oauth_refresh_failures: Mutex::new(BTreeMap::new()),
         approvals: Mutex::new(approvals),
         mode_b_pool: ModeBStdioPool::new(),
         last_activity_epoch: AtomicU64::new(Utc::now().timestamp() as u64),
@@ -3409,20 +3447,6 @@ async fn connect_native_upstream(
     (srv, upstream)
 }
 
-/// Limits how often one proxy connection asks the OAuth token endpoint for a new token when
-/// refreshing does not help (refresh fails, or the upstream rejects the refreshed token too).
-#[derive(Default)]
-struct OAuthRefreshLimiter {
-    last_failed: Option<Instant>,
-    last_forced: Option<Instant>,
-}
-
-impl OAuthRefreshLimiter {
-    fn recent(at: Option<Instant>) -> bool {
-        at.is_some_and(|t| t.elapsed() < HEALTH_PROBE_BACKOFF)
-    }
-}
-
 /// True when the session's `Authorization` header is the OAuth2 access token managed by mcpgear
 /// (and not a header the catalog sets explicitly through `header_refs`).
 fn uses_managed_oauth_header(srv: &ResolvedServer) -> bool {
@@ -3441,37 +3465,28 @@ async fn refresh_http_session_token(
     state: &DaemonState,
     srv: &ResolvedServer,
     http: &mut HttpMcpSession,
-    limiter: &mut OAuthRefreshLimiter,
 ) {
-    if !uses_managed_oauth_header(srv) || OAuthRefreshLimiter::recent(limiter.last_failed) {
-        return;
-    }
-    match state.resolve_oauth_access_token(srv, None).await {
-        Ok((token, secrets)) => {
-            let value = format!("Bearer {}", token.expose());
-            if http.header("Authorization") != Some(value.as_str()) {
-                state.register_secrets(&srv.id, &secrets).await;
-                http.set_header("Authorization", value);
-            }
-        }
-        Err(_) => limiter.last_failed = Some(Instant::now()),
+    if uses_managed_oauth_header(srv)
+        && let Some(token) = state.renew_open_connection_token(srv, None).await
+    {
+        http.set_header("Authorization", format!("Bearer {}", token.expose()));
     }
 }
 
 /// After an HTTP 401, gets a token other than the rejected one and opens a new upstream session.
 /// Returns true when `upstream` is usable again. Never re-sends the request that got the 401: the
-/// caller may only repeat reads (`tools/list`), never a dispatched `tools/call`.
+/// caller may only repeat reads (`tools/list`), never a dispatched `tools/call`. `last_forced` keeps
+/// an upstream that rejects every token from causing a refresh per request.
 async fn recover_from_unauthorized(
     state: &DaemonState,
     server_id: &str,
     err: &TransportError,
     srv: &mut Option<ResolvedServer>,
     upstream: &mut NativeUpstream,
-    limiter: &mut OAuthRefreshLimiter,
+    last_forced: &mut Option<Instant>,
 ) -> bool {
     if !matches!(err, TransportError::AuthRejected { status: 401, .. })
-        || OAuthRefreshLimiter::recent(limiter.last_failed)
-        || OAuthRefreshLimiter::recent(limiter.last_forced)
+        || last_forced.is_some_and(|t| t.elapsed() < HEALTH_PROBE_BACKOFF)
     {
         return false;
     }
@@ -3488,16 +3503,13 @@ async fn recover_from_unauthorized(
     else {
         return false;
     };
-    limiter.last_forced = Some(Instant::now());
-    match state
-        .resolve_oauth_access_token(connected, Some(&rejected))
+    *last_forced = Some(Instant::now());
+    if state
+        .renew_open_connection_token(connected, Some(&rejected))
         .await
+        .is_none()
     {
-        Ok((_, secrets)) => state.register_secrets(&connected.id, &secrets).await,
-        Err(_) => {
-            limiter.last_failed = Some(Instant::now());
-            return false;
-        }
+        return false;
     }
     // The new token is stored now, so a normal connect picks it up (and marks the breaker).
     (*srv, *upstream) = connect_native_upstream(state, server_id).await;
@@ -3512,7 +3524,7 @@ async fn fetch_live_snapshot_native(
     current: &ResolvedServer,
     srv: &mut Option<ResolvedServer>,
     upstream: &mut NativeUpstream,
-    limiter: &mut OAuthRefreshLimiter,
+    last_forced: &mut Option<Instant>,
 ) -> Option<Result<CatalogSnapshot, TransportError>> {
     let first = match &mut *upstream {
         NativeUpstream::Stdio(sess) => {
@@ -3524,7 +3536,7 @@ async fn fetch_live_snapshot_native(
         NativeUpstream::Degraded => return None,
         NativeUpstream::Http(http) => {
             if let Some(connected) = srv.as_ref() {
-                refresh_http_session_token(state, connected, http, limiter).await;
+                refresh_http_session_token(state, connected, http).await;
             }
             fetch_live_snapshot_http(http, current, state).await
         }
@@ -3533,7 +3545,7 @@ async fn fetch_live_snapshot_native(
         Ok(snap) => return Some(Ok(snap)),
         Err(e) => e,
     };
-    if recover_from_unauthorized(state, server_id, &err, srv, upstream, limiter).await
+    if recover_from_unauthorized(state, server_id, &err, srv, upstream, last_forced).await
         && let NativeUpstream::Http(http) = upstream
     {
         return Some(fetch_live_snapshot_http(http, current, state).await);
@@ -3550,7 +3562,7 @@ async fn handle_native_proxy_stream(
     server_id: &str,
 ) -> std::io::Result<()> {
     let (mut srv, mut upstream) = connect_native_upstream(&state, server_id).await;
-    let mut limiter = OAuthRefreshLimiter::default();
+    let mut last_forced_refresh: Option<Instant> = None;
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -3650,10 +3662,27 @@ async fn handle_native_proxy_stream(
                         s,
                         &mut srv,
                         &mut upstream,
-                        &mut limiter,
+                        &mut last_forced_refresh,
                     )
-                    .await
-                    .and_then(Result::ok);
+                    .await;
+                    // A 401 that a token refresh could not clear: report it through
+                    // `mcpgear_health`, whose probe then reconnects.
+                    if let Some(Err(e @ TransportError::AuthRejected { status: 401, .. })) =
+                        &live_snap
+                        && uses_managed_oauth_header(s)
+                        && !matches!(upstream, NativeUpstream::Degraded)
+                    {
+                        upstream = NativeUpstream::Degraded;
+                        let safe = state.scrub_and_cap_error(&e.to_string()).await;
+                        state.breakers.lock().await.mark_degraded(
+                            server_id,
+                            "auth_required",
+                            format!(
+                                "Ask the user to re-authenticate '{server_id}' by running `mcpgear auth login {server_id}` ({safe})."
+                            ),
+                        );
+                    }
+                    let live_snap = live_snap.and_then(Result::ok);
 
                     if let Some(snap) = live_snap {
                         match verify_live_catalog_for_server(&state, s, &snap).await {
@@ -3790,7 +3819,7 @@ async fn handle_native_proxy_stream(
                             s,
                             &mut srv,
                             &mut upstream,
-                            &mut limiter,
+                            &mut last_forced_refresh,
                         )
                         .await;
                         // CRITICAL (fail-closed): Enforce live catalog integrity & signed destructive
@@ -3890,6 +3919,13 @@ async fn handle_native_proxy_stream(
                             }
                             None => {}
                         }
+                        // Fetching the catalog can take a while; do not dispatch with a token that
+                        // expired meanwhile.
+                        if let (Some(connected), NativeUpstream::Http(http)) =
+                            (srv.as_ref(), &mut upstream)
+                        {
+                            refresh_http_session_token(&state, connected, http).await;
+                        }
                         let call_res = match &mut upstream {
                             NativeUpstream::Stdio(sess) => {
                                 sess.call_tool(tool_name, args, state.cfg.call_timeout).await
@@ -3958,7 +3994,7 @@ async fn handle_native_proxy_stream(
                                     &e,
                                     &mut srv,
                                     &mut upstream,
-                                    &mut limiter,
+                                    &mut last_forced_refresh,
                                 )
                                 .await;
                                 let already_degraded = matches!(upstream, NativeUpstream::Degraded);
@@ -5446,6 +5482,12 @@ servers:
         refresh_works: std::sync::atomic::AtomicBool,
         /// Answer the next `tools/call` with 401 although the token is valid.
         reject_next_call: std::sync::atomic::AtomicBool,
+        /// Refresh succeeds, but the upstream does not accept the new token either.
+        refreshed_token_is_bad: std::sync::atomic::AtomicBool,
+        /// Hold the reply to the next `resources/list` (last step of the catalog check).
+        hold_next_catalog: std::sync::atomic::AtomicBool,
+        catalog_held: tokio::sync::Notify,
+        release_catalog: tokio::sync::Notify,
         refreshes: AtomicUsize,
         unauthorized: AtomicUsize,
         calls_received: AtomicUsize,
@@ -5459,7 +5501,9 @@ servers:
                     return (400, r#"{"error":"invalid_grant"}"#.into());
                 }
                 let token = format!("mock-access-token-{n}");
-                *self.valid_token.lock().unwrap() = token.clone();
+                if !self.refreshed_token_is_bad.load(Ordering::SeqCst) {
+                    *self.valid_token.lock().unwrap() = token.clone();
+                }
                 let resp = json!({
                     "access_token": token,
                     "refresh_token": format!("mock-refresh-token-{n}"),
@@ -5527,8 +5571,14 @@ servers:
                     tokio::io::AsyncReadExt::read_exact(&mut rdr, &mut body)
                         .await
                         .unwrap();
-                    let (status, out) =
-                        this.respond(&path, &bearer, &String::from_utf8_lossy(&body));
+                    let body = String::from_utf8_lossy(&body);
+                    let (status, out) = this.respond(&path, &bearer, &body);
+                    if body.contains("resources/list")
+                        && this.hold_next_catalog.swap(false, Ordering::SeqCst)
+                    {
+                        this.catalog_held.notify_one();
+                        this.release_catalog.notified().await;
+                    }
                     let head = format!(
                         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                         out.len()
@@ -5863,6 +5913,58 @@ servers:
         assert_eq!(rb, token_refresh_fixture("call_ok"));
         assert_eq!(h.counts().0, 1);
         assert_eq!(h.counts().2, 4);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn token_that_expires_during_the_catalog_check_is_refreshed_before_dispatch() {
+        let h = OauthProxyHarness::start().await;
+        let mut client = h.connect().await;
+        h.mock.hold_next_catalog.store(true, Ordering::SeqCst);
+        let (reply, ()) = tokio::join!(client.call(), async {
+            h.mock.catalog_held.notified().await;
+            h.expire_token().await;
+            h.mock.release_catalog.notify_one();
+        });
+        assert_eq!(reply, token_refresh_fixture("call_ok"));
+        assert_eq!(h.counts(), (1, 0, 2));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lasting_401_on_tools_list_is_reported_by_health() {
+        for refresh_works in [true, false] {
+            let h = OauthProxyHarness::start().await;
+            let mut client = h.connect().await;
+            h.mock.refresh_works.store(refresh_works, Ordering::SeqCst);
+            h.mock.refreshed_token_is_bad.store(true, Ordering::SeqCst);
+            h.revoke_upstream();
+            for _ in 0..3 {
+                let list = client.request("tools/list", json!({})).await;
+                let tools = list["result"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 2, "cached catalog + health tool: {list}");
+            }
+            assert_eq!(h.counts().0, 1);
+            let health = client.health().await;
+            assert_eq!(health["state"], json!("auth_required"));
+            h.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn open_proxies_share_the_backoff_after_a_failed_refresh() {
+        let h = OauthProxyHarness::start().await;
+        let mut a = h.connect().await;
+        let mut b = h.connect().await;
+        let mut c = h.connect().await;
+        h.mock.refresh_works.store(false, Ordering::SeqCst);
+        h.expire_token().await;
+        let (ra, rb, rc) = tokio::join!(a.call(), b.call(), c.call());
+        for reply in [ra, rb, rc] {
+            assert_error_matches_fixture(&reply, "refresh_failed");
+        }
+        assert_eq!(h.counts().0, 1, "one token request for all connections");
+        assert_eq!(h.counts().2, 3, "no call was sent");
         h.shutdown().await;
     }
 }
