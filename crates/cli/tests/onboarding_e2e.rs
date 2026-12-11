@@ -703,6 +703,9 @@ url = "https://other.example.com/mcp"
         while !clean_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
             match clean_listener.accept() {
                 Ok((mut s, _)) => {
+                    // macOS: an accepted socket inherits O_NONBLOCK, and answering before the request
+                    // arrived resets the connection.
+                    s.set_nonblocking(false).unwrap();
                     let mut buf = [0u8; 1024];
                     let _ = s.read(&mut buf);
                     let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -760,6 +763,9 @@ url = "https://other.example.com/mcp"
         while !unauth_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
             match unauth_listener.accept() {
                 Ok((mut s, _)) => {
+                    // macOS: an accepted socket inherits O_NONBLOCK, and answering before the request
+                    // arrived resets the connection.
+                    s.set_nonblocking(false).unwrap();
                     let mut buf = [0u8; 1024];
                     let _ = s.read(&mut buf);
                     let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -803,6 +809,9 @@ url = "https://other.example.com/mcp"
         while !scope_stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
             match scope_listener.accept() {
                 Ok((mut s, _)) => {
+                    // macOS: an accepted socket inherits O_NONBLOCK, and answering before the request
+                    // arrived resets the connection.
+                    s.set_nonblocking(false).unwrap();
                     let mut buf = [0u8; 2048];
                     let n = s.read(&mut buf).unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
