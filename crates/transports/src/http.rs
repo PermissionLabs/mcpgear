@@ -57,6 +57,15 @@ impl HttpMcpSession {
         self.server_info.as_ref()
     }
 
+    /// Replaces one request header for all later requests, keeping the MCP session.
+    pub fn set_header(&mut self, name: &str, value: String) {
+        self.headers.insert(name.to_string(), value);
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+
     pub async fn initialize(&mut self, timeout: Duration) -> Result<(), TransportError> {
         let init_res = self
             .request("initialize", Some(initialize_params()), timeout)

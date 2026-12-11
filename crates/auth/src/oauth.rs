@@ -700,6 +700,50 @@ impl OAuthFamilyManager {
         expected_resource: &str,
         expected_identity_digest: &str,
     ) -> Result<(SecretString, Vec<SecretString>), OAuthError> {
+        self.resolve_access_token(
+            family_id,
+            expected_canonical_origin,
+            expected_issuer,
+            expected_resource,
+            expected_identity_digest,
+            None,
+        )
+        .await
+    }
+
+    /// Same checks as [`Self::resolve_fresh_access_token`], for a caller whose upstream answered
+    /// HTTP 401 to `rejected_access_token`. A stored token equal to the rejected one is refreshed
+    /// even when it has not reached `expires_at`; a different stored token means another session
+    /// already refreshed the family, so it is returned without a second refresh.
+    pub async fn resolve_access_token_after_rejection(
+        &self,
+        family_id: &str,
+        expected_canonical_origin: &str,
+        expected_issuer: &str,
+        expected_resource: &str,
+        expected_identity_digest: &str,
+        rejected_access_token: &SecretString,
+    ) -> Result<(SecretString, Vec<SecretString>), OAuthError> {
+        self.resolve_access_token(
+            family_id,
+            expected_canonical_origin,
+            expected_issuer,
+            expected_resource,
+            expected_identity_digest,
+            Some(rejected_access_token),
+        )
+        .await
+    }
+
+    async fn resolve_access_token(
+        &self,
+        family_id: &str,
+        expected_canonical_origin: &str,
+        expected_issuer: &str,
+        expected_resource: &str,
+        expected_identity_digest: &str,
+        rejected_access_token: Option<&SecretString>,
+    ) -> Result<(SecretString, Vec<SecretString>), OAuthError> {
         let fam_lock = self.lock_for_family(family_id).await;
         let _guard = fam_lock.lock().await;
 
@@ -734,7 +778,8 @@ impl OAuthFamilyManager {
             ));
         }
 
-        if rec.is_access_token_fresh() {
+        let rejected = rejected_access_token.is_some_and(|t| t.expose() == rec.access_token);
+        if rec.is_access_token_fresh() && !rejected {
             let mut secrets = vec![SecretString::new(rec.access_token.clone())];
             if let Some(rt) = &rec.refresh_token {
                 secrets.push(SecretString::new(rt.clone()));

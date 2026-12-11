@@ -1,7 +1,7 @@
 //! Main `mcpgeard` Tokio UDS server (`data.sock`, `0600` + peer UID check).
 
 use crate::audit::append_audit_event;
-use crate::breaker::CircuitBreakerMap;
+use crate::breaker::{CircuitBreakerMap, HEALTH_PROBE_BACKOFF};
 use crate::confirm::ConfirmTicketStore;
 use crate::ipc::{
     ControlRequest, DaemonRequest, DaemonResponse, read_frame, verify_peer_uid, write_frame,
@@ -11,7 +11,7 @@ use base64::Engine;
 use chrono::Utc;
 use mcpgear_auth::{
     HumanPresenceGate, OAuthError, OAuthFamilyManager, PresenceOutcome, PresencePrompt,
-    collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
+    SecretString, collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
     resolve_secret_ref_unregistered,
 };
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
@@ -154,6 +154,106 @@ impl DaemonState {
         .map_err(|e| e.to_string())
     }
 
+    /// Resolves the OAuth2 access token for `srv` plus every secret string that must be registered
+    /// with the scrubber. `rejected_access_token` is a token the upstream just answered 401 to.
+    async fn resolve_oauth_access_token(
+        &self,
+        srv: &ResolvedServer,
+        rejected_access_token: Option<&SecretString>,
+    ) -> Result<(SecretString, Vec<SecretString>), SecretResolveError> {
+        let AuthSpec::Oauth2 {
+            client_id,
+            cimd_url,
+            ..
+        } = &srv.auth
+        else {
+            return Err(SecretResolveError::StoreLocked(format!(
+                "server '{}' does not use OAuth2",
+                srv.id
+            )));
+        };
+        let binding = self.machine.bindings.get(&srv.id).ok_or_else(|| {
+            SecretResolveError::StoreLocked(format!("missing OAuth2 binding for '{}'", srv.id))
+        })?;
+        let issuer = binding.issuer.as_deref().ok_or_else(|| {
+            SecretResolveError::StoreLocked(format!(
+                "missing OAuth2 issuer binding for '{}'",
+                srv.id
+            ))
+        })?;
+        let canonical_origin = binding.canonical_origin.as_deref().ok_or_else(|| {
+            SecretResolveError::StoreLocked(format!(
+                "missing OAuth2 canonical_origin binding for '{}'",
+                srv.id
+            ))
+        })?;
+        let expected_identity = binding.expected_identity.as_ref().ok_or_else(|| {
+            SecretResolveError::StoreLocked(format!(
+                "missing OAuth2 expected_identity binding for '{}'",
+                srv.id
+            ))
+        })?;
+        let identity_digest = compute_identity_digest(expected_identity)
+            .map_err(|e| SecretResolveError::StoreLocked(e.to_string()))?;
+        let url_fallback = match &srv.transport {
+            TransportSpec::Http { url, .. } => url.as_str(),
+            TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => canonical_origin,
+        };
+        let resource = binding.resource.as_deref().unwrap_or(url_fallback);
+        if client_id.is_some() && cimd_url.is_some() {
+            return Err(SecretResolveError::StoreLocked(
+                "OAuth2 auth cannot specify both client_id and cimd_url".into(),
+            ));
+        }
+        // Look up strictly by validated client_id, exact CIMD URL, or unique
+        // (issuer, resource, identity_digest) match when neither client_id nor cimd_url is pinned.
+        let family_id = if let Some(raw_cid) = client_id.as_deref() {
+            let cid = validate_oauth_client_id(raw_cid)
+                .map_err(SecretResolveError::StoreLocked)?;
+            compute_family_id(issuer, resource, &cid, Some(expected_identity))
+        } else if let Some(raw_cimd) = cimd_url.as_deref() {
+            let cimd =
+                validate_cimd_url(raw_cimd).map_err(SecretResolveError::StoreLocked)?;
+            compute_family_id(issuer, resource, &cimd, Some(expected_identity))
+        } else {
+            let excluded =
+                collect_other_pinned_oauth_families(&srv.id, &self.machine, &self.catalog);
+            self.oauth
+                .find_unique_family_excluding(issuer, resource, &identity_digest, &excluded)
+                .await
+                .map_err(SecretResolveError::from_oauth)?
+                .ok_or_else(|| {
+                    SecretResolveError::AuthRequired(format!("{issuer} ({resource})"))
+                })?
+        };
+        match rejected_access_token {
+            None => {
+                self.oauth
+                    .resolve_fresh_access_token(
+                        &family_id,
+                        canonical_origin,
+                        issuer,
+                        resource,
+                        &identity_digest,
+                    )
+                    .await
+            }
+            Some(rejected) => {
+                self.oauth
+                    .resolve_access_token_after_rejection(
+                        &family_id,
+                        canonical_origin,
+                        issuer,
+                        resource,
+                        &identity_digest,
+                        rejected,
+                    )
+                    .await
+            }
+        }
+        .map_err(SecretResolveError::from_oauth)
+    }
+
     /// Resolves bound secrets WITHOUT holding `scrubber.write()` during broker execution,
     /// then briefly acquires the write lock to register every resolved secret.
     async fn resolve_server_secrets(
@@ -181,72 +281,9 @@ impl DaemonState {
                 );
                 resolved_secrets.push(secret);
             }
-            AuthSpec::Oauth2 { client_id, cimd_url, .. } => {
-                let binding = self.machine.bindings.get(&srv.id).ok_or_else(|| {
-                    SecretResolveError::StoreLocked(format!("missing OAuth2 binding for '{}'", srv.id))
-                })?;
-                let issuer = binding.issuer.as_deref().ok_or_else(|| {
-                    SecretResolveError::StoreLocked(format!(
-                        "missing OAuth2 issuer binding for '{}'",
-                        srv.id
-                    ))
-                })?;
-                let canonical_origin = binding.canonical_origin.as_deref().ok_or_else(|| {
-                    SecretResolveError::StoreLocked(format!(
-                        "missing OAuth2 canonical_origin binding for '{}'",
-                        srv.id
-                    ))
-                })?;
-                let expected_identity = binding.expected_identity.as_ref().ok_or_else(|| {
-                    SecretResolveError::StoreLocked(format!(
-                        "missing OAuth2 expected_identity binding for '{}'",
-                        srv.id
-                    ))
-                })?;
-                let identity_digest = compute_identity_digest(expected_identity)
-                    .map_err(|e| SecretResolveError::StoreLocked(e.to_string()))?;
-                let url_fallback = match &srv.transport {
-                    TransportSpec::Http { url, .. } => url.as_str(),
-                    TransportSpec::Stdio { .. } | TransportSpec::Gateway { .. } => canonical_origin,
-                };
-                let resource = binding.resource.as_deref().unwrap_or(url_fallback);
-                if client_id.is_some() && cimd_url.is_some() {
-                    return Err(SecretResolveError::StoreLocked(
-                        "OAuth2 auth cannot specify both client_id and cimd_url".into(),
-                    ));
-                }
-                // Look up strictly by validated client_id, exact CIMD URL, or unique
-                // (issuer, resource, identity_digest) match when neither client_id nor cimd_url is pinned.
-                let family_id = if let Some(raw_cid) = client_id.as_deref() {
-                    let cid = validate_oauth_client_id(raw_cid)
-                        .map_err(SecretResolveError::StoreLocked)?;
-                    compute_family_id(issuer, resource, &cid, Some(expected_identity))
-                } else if let Some(raw_cimd) = cimd_url.as_deref() {
-                    let cimd =
-                        validate_cimd_url(raw_cimd).map_err(SecretResolveError::StoreLocked)?;
-                    compute_family_id(issuer, resource, &cimd, Some(expected_identity))
-                } else {
-                    let excluded =
-                        collect_other_pinned_oauth_families(&srv.id, &self.machine, &self.catalog);
-                    self.oauth
-                        .find_unique_family_excluding(issuer, resource, &identity_digest, &excluded)
-                        .await
-                        .map_err(SecretResolveError::from_oauth)?
-                        .ok_or_else(|| {
-                            SecretResolveError::AuthRequired(format!("{issuer} ({resource})"))
-                        })?
-                };
-                let (access_token, all_secrets) = self
-                    .oauth
-                    .resolve_fresh_access_token(
-                        &family_id,
-                        canonical_origin,
-                        issuer,
-                        resource,
-                        &identity_digest,
-                    )
-                    .await
-                    .map_err(SecretResolveError::from_oauth)?;
+            AuthSpec::Oauth2 { .. } => {
+                let (access_token, all_secrets) =
+                    self.resolve_oauth_access_token(srv, None).await?;
                 headers_out.insert(
                     "Authorization".to_string(),
                     format!("Bearer {}", access_token.expose()),
@@ -288,14 +325,19 @@ impl DaemonState {
             TransportSpec::Gateway { .. } => {}
         }
 
-        if !resolved_secrets.is_empty() {
-            let mut scrubber = self.scrubber.write().await;
-            for secret in &resolved_secrets {
-                scrubber.register_secret(&srv.id, secret.expose());
-            }
-        }
+        self.register_secrets(&srv.id, &resolved_secrets).await;
 
         Ok((env_out, headers_out))
+    }
+
+    async fn register_secrets(&self, server_id: &str, secrets: &[SecretString]) {
+        if secrets.is_empty() {
+            return;
+        }
+        let mut scrubber = self.scrubber.write().await;
+        for secret in secrets {
+            scrubber.register_secret(server_id, secret.expose());
+        }
     }
 
     async fn scrub_and_cap_error(&self, raw: &str) -> String {
@@ -3367,6 +3409,138 @@ async fn connect_native_upstream(
     (srv, upstream)
 }
 
+/// Limits how often one proxy connection asks the OAuth token endpoint for a new token when
+/// refreshing does not help (refresh fails, or the upstream rejects the refreshed token too).
+#[derive(Default)]
+struct OAuthRefreshLimiter {
+    last_failed: Option<Instant>,
+    last_forced: Option<Instant>,
+}
+
+impl OAuthRefreshLimiter {
+    fn recent(at: Option<Instant>) -> bool {
+        at.is_some_and(|t| t.elapsed() < HEALTH_PROBE_BACKOFF)
+    }
+}
+
+/// True when the session's `Authorization` header is the OAuth2 access token managed by mcpgear
+/// (and not a header the catalog sets explicitly through `header_refs`).
+fn uses_managed_oauth_header(srv: &ResolvedServer) -> bool {
+    matches!(srv.auth, AuthSpec::Oauth2 { .. })
+        && matches!(
+            &srv.transport,
+            TransportSpec::Http { header_refs, .. }
+                if !header_refs.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+        )
+}
+
+/// Puts a current OAuth2 access token on a long-lived HTTP session before it is used. Access tokens
+/// are short-lived while a proxy connection lasts as long as the agent session. On failure the old
+/// header stays: the upstream then decides whether that token is still good.
+async fn refresh_http_session_token(
+    state: &DaemonState,
+    srv: &ResolvedServer,
+    http: &mut HttpMcpSession,
+    limiter: &mut OAuthRefreshLimiter,
+) {
+    if !uses_managed_oauth_header(srv) || OAuthRefreshLimiter::recent(limiter.last_failed) {
+        return;
+    }
+    match state.resolve_oauth_access_token(srv, None).await {
+        Ok((token, secrets)) => {
+            let value = format!("Bearer {}", token.expose());
+            if http.header("Authorization") != Some(value.as_str()) {
+                state.register_secrets(&srv.id, &secrets).await;
+                http.set_header("Authorization", value);
+            }
+        }
+        Err(_) => limiter.last_failed = Some(Instant::now()),
+    }
+}
+
+/// After an HTTP 401, gets a token other than the rejected one and opens a new upstream session.
+/// Returns true when `upstream` is usable again. Never re-sends the request that got the 401: the
+/// caller may only repeat reads (`tools/list`), never a dispatched `tools/call`.
+async fn recover_from_unauthorized(
+    state: &DaemonState,
+    server_id: &str,
+    err: &TransportError,
+    srv: &mut Option<ResolvedServer>,
+    upstream: &mut NativeUpstream,
+    limiter: &mut OAuthRefreshLimiter,
+) -> bool {
+    if !matches!(err, TransportError::AuthRejected { status: 401, .. })
+        || OAuthRefreshLimiter::recent(limiter.last_failed)
+        || OAuthRefreshLimiter::recent(limiter.last_forced)
+    {
+        return false;
+    }
+    let (Some(connected), NativeUpstream::Http(http)) = (srv.as_ref(), &*upstream) else {
+        return false;
+    };
+    if !uses_managed_oauth_header(connected) {
+        return false;
+    }
+    let Some(rejected) = http
+        .header("Authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| SecretString::new(t.to_string()))
+    else {
+        return false;
+    };
+    limiter.last_forced = Some(Instant::now());
+    match state
+        .resolve_oauth_access_token(connected, Some(&rejected))
+        .await
+    {
+        Ok((_, secrets)) => state.register_secrets(&connected.id, &secrets).await,
+        Err(_) => {
+            limiter.last_failed = Some(Instant::now());
+            return false;
+        }
+    }
+    // The new token is stored now, so a normal connect picks it up (and marks the breaker).
+    (*srv, *upstream) = connect_native_upstream(state, server_id).await;
+    matches!(upstream, NativeUpstream::Http(_))
+}
+
+/// Fetches the live catalog of the connected upstream, or `None` when it is degraded. This is a
+/// read, so a 401 on an HTTP upstream is retried once after [`recover_from_unauthorized`].
+async fn fetch_live_snapshot_native(
+    state: &DaemonState,
+    server_id: &str,
+    current: &ResolvedServer,
+    srv: &mut Option<ResolvedServer>,
+    upstream: &mut NativeUpstream,
+    limiter: &mut OAuthRefreshLimiter,
+) -> Option<Result<CatalogSnapshot, TransportError>> {
+    let first = match &mut *upstream {
+        NativeUpstream::Stdio(sess) => {
+            return Some(fetch_live_snapshot_stdio(sess, current, state).await);
+        }
+        NativeUpstream::Gateway(gw) => {
+            return Some(fetch_live_snapshot_gateway(gw, current, state).await);
+        }
+        NativeUpstream::Degraded => return None,
+        NativeUpstream::Http(http) => {
+            if let Some(connected) = srv.as_ref() {
+                refresh_http_session_token(state, connected, http, limiter).await;
+            }
+            fetch_live_snapshot_http(http, current, state).await
+        }
+    };
+    let err = match first {
+        Ok(snap) => return Some(Ok(snap)),
+        Err(e) => e,
+    };
+    if recover_from_unauthorized(state, server_id, &err, srv, upstream, limiter).await
+        && let NativeUpstream::Http(http) = upstream
+    {
+        return Some(fetch_live_snapshot_http(http, current, state).await);
+    }
+    Some(Err(err))
+}
+
 /// Dedicated per-connection Native MCP proxy session with circuit-breaker degraded mode
 /// and live recovery on `mcpgear_health` probes after backoff.
 async fn handle_native_proxy_stream(
@@ -3376,6 +3550,7 @@ async fn handle_native_proxy_stream(
     server_id: &str,
 ) -> std::io::Result<()> {
     let (mut srv, mut upstream) = connect_native_upstream(&state, server_id).await;
+    let mut limiter = OAuthRefreshLimiter::default();
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -3469,18 +3644,16 @@ async fn handle_native_proxy_stream(
                     )
                 } else {
                     let s = current_srv.as_ref().expect("permitted");
-                    let live_snap: Option<CatalogSnapshot> = match &mut upstream {
-                        NativeUpstream::Stdio(sess) => {
-                            fetch_live_snapshot_stdio(sess, s, &state).await.ok()
-                        }
-                        NativeUpstream::Http(sess) => {
-                            fetch_live_snapshot_http(sess, s, &state).await.ok()
-                        }
-                        NativeUpstream::Gateway(gw) => {
-                            fetch_live_snapshot_gateway(gw, s, &state).await.ok()
-                        }
-                        NativeUpstream::Degraded => None,
-                    };
+                    let live_snap = fetch_live_snapshot_native(
+                        &state,
+                        server_id,
+                        s,
+                        &mut srv,
+                        &mut upstream,
+                        &mut limiter,
+                    )
+                    .await
+                    .and_then(Result::ok);
 
                     if let Some(snap) = live_snap {
                         match verify_live_catalog_for_server(&state, s, &snap).await {
@@ -3611,23 +3784,22 @@ async fn handle_native_proxy_stream(
                     } else {
                         let s = current_srv.expect("checked");
                         // Enforce live catalog integrity & signed destructive confirm-tier BEFORE dispatch!
-                        let live_snap_res = match &mut upstream {
-                            NativeUpstream::Stdio(sess) => {
-                                Some(fetch_live_snapshot_stdio(sess, s, &state).await)
-                            }
-                            NativeUpstream::Http(sess) => {
-                                Some(fetch_live_snapshot_http(sess, s, &state).await)
-                            }
-                            NativeUpstream::Gateway(gw) => {
-                                Some(fetch_live_snapshot_gateway(gw, s, &state).await)
-                            }
-                            NativeUpstream::Degraded => None,
-                        };
+                        let live_snap_res = fetch_live_snapshot_native(
+                            &state,
+                            server_id,
+                            s,
+                            &mut srv,
+                            &mut upstream,
+                            &mut limiter,
+                        )
+                        .await;
                         // CRITICAL (fail-closed): Enforce live catalog integrity & signed destructive
                         // confirm-tier BEFORE dispatch! If pre-call `tools/list` fails, NEVER fall
                         // through to `call_tool`!
                         match live_snap_res {
                             Some(Err(e)) => {
+                                // A failed token recovery already recorded the precise reason.
+                                let already_degraded = matches!(upstream, NativeUpstream::Degraded);
                                 if let NativeUpstream::Stdio(mut sess) =
                                     std::mem::replace(&mut upstream, NativeUpstream::Degraded)
                                 {
@@ -3653,11 +3825,13 @@ async fn handle_native_proxy_stream(
                                         "Pre-dispatch catalog verification failed for '{server_id}' ({safe})."
                                     )
                                 };
-                                state.breakers.lock().await.mark_degraded(
-                                    server_id,
-                                    dstate,
-                                    action,
-                                );
+                                if !already_degraded {
+                                    state.breakers.lock().await.mark_degraded(
+                                        server_id,
+                                        dstate,
+                                        action,
+                                    );
+                                }
                                 let resp_err = JsonRpcResponse::err(
                                     req_id,
                                     -32005,
@@ -3776,9 +3950,22 @@ async fn handle_native_proxy_stream(
                                 )
                             }
                             Err(e) => {
+                                // This call was dispatched, so it is never sent again. On a 401 only
+                                // the connection is renewed, for the next request.
+                                let recovered = recover_from_unauthorized(
+                                    &state,
+                                    server_id,
+                                    &e,
+                                    &mut srv,
+                                    &mut upstream,
+                                    &mut limiter,
+                                )
+                                .await;
+                                let already_degraded = matches!(upstream, NativeUpstream::Degraded);
                                 // Transition broken transport into Degraded so future calls don't hit dead pipes!
-                                if let NativeUpstream::Stdio(mut sess) =
-                                    std::mem::replace(&mut upstream, NativeUpstream::Degraded)
+                                if !recovered
+                                    && let NativeUpstream::Stdio(mut sess) =
+                                        std::mem::replace(&mut upstream, NativeUpstream::Degraded)
                                 {
                                     sess.shutdown().await;
                                 }
@@ -3802,11 +3989,13 @@ async fn handle_native_proxy_stream(
                                         "Ask the user to verify '{server_id}' via `mcpgear doctor` ({safe})."
                                     )
                                 };
-                                state.breakers.lock().await.mark_degraded(
-                                    server_id,
-                                    dstate,
-                                    action,
-                                );
+                                if !recovered && !already_degraded {
+                                    state.breakers.lock().await.mark_degraded(
+                                        server_id,
+                                        dstate,
+                                        action,
+                                    );
+                                }
                                 let scrubber = state.scrubber.read().await;
                                 append_audit_event(
                                     &state.cfg.paths.audit_log_path(),
@@ -5247,5 +5436,433 @@ servers:
 
         let _ = tx.send(());
         let _ = handle.await;
+    }
+
+    /// Mock MCP upstream + OAuth token endpoint on one loopback port.
+    #[derive(Default)]
+    struct MockOauthUpstream {
+        /// The only access token `/mcp` accepts.
+        valid_token: std::sync::Mutex<String>,
+        refresh_works: std::sync::atomic::AtomicBool,
+        /// Answer the next `tools/call` with 401 although the token is valid.
+        reject_next_call: std::sync::atomic::AtomicBool,
+        refreshes: AtomicUsize,
+        unauthorized: AtomicUsize,
+        calls_received: AtomicUsize,
+    }
+
+    impl MockOauthUpstream {
+        fn respond(&self, path: &str, bearer: &str, body: &str) -> (u16, String) {
+            if path == "/token" {
+                let n = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+                if !self.refresh_works.load(Ordering::SeqCst) {
+                    return (400, r#"{"error":"invalid_grant"}"#.into());
+                }
+                let token = format!("mock-access-token-{n}");
+                *self.valid_token.lock().unwrap() = token.clone();
+                let resp = json!({
+                    "access_token": token,
+                    "refresh_token": format!("mock-refresh-token-{n}"),
+                    "token_type": "Bearer",
+                    "expires_in": 900
+                });
+                return (200, resp.to_string());
+            }
+            let req: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let method = req["method"].as_str().unwrap_or_default();
+            let is_call = method == "tools/call";
+            if is_call {
+                self.calls_received.fetch_add(1, Ordering::SeqCst);
+            }
+            if bearer != *self.valid_token.lock().unwrap()
+                || (is_call && self.reject_next_call.swap(false, Ordering::SeqCst))
+            {
+                self.unauthorized.fetch_add(1, Ordering::SeqCst);
+                return (401, r#"{"error":"invalid_token"}"#.into());
+            }
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "mock", "version": "1" }
+                }),
+                "tools/list" => json!({
+                    "tools": [{ "name": "paid_run", "inputSchema": { "type": "object" } }]
+                }),
+                "tools/call" => json!({
+                    "content": [{ "type": "text", "text": "ran" }],
+                    "isError": false
+                }),
+                _ => json!({}),
+            };
+            let resp = json!({ "jsonrpc": "2.0", "id": req["id"], "result": result });
+            (200, resp.to_string())
+        }
+
+        async fn serve(self: Arc<Self>, listener: tokio::net::TcpListener) {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    let (rh, mut wh) = sock.split();
+                    let mut rdr = BufReader::new(rh);
+                    let mut line = String::new();
+                    rdr.read_line(&mut line).await.unwrap();
+                    let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                    let (mut len, mut bearer) = (0usize, String::new());
+                    loop {
+                        line.clear();
+                        rdr.read_line(&mut line).await.unwrap();
+                        let Some((k, v)) = line.trim().split_once(':') else {
+                            break;
+                        };
+                        match k.to_ascii_lowercase().as_str() {
+                            "content-length" => len = v.trim().parse().unwrap(),
+                            "authorization" => {
+                                bearer = v.trim().trim_start_matches("Bearer ").to_string();
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    tokio::io::AsyncReadExt::read_exact(&mut rdr, &mut body)
+                        .await
+                        .unwrap();
+                    let (status, out) =
+                        this.respond(&path, &bearer, &String::from_utf8_lossy(&body));
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        out.len()
+                    );
+                    let _ = wh.write_all(head.as_bytes()).await;
+                    let _ = wh.write_all(out.as_bytes()).await;
+                });
+            }
+        }
+    }
+
+    struct OauthProxyHarness {
+        _tmp: tempfile::TempDir,
+        mock: Arc<MockOauthUpstream>,
+        tokens: OAuthFamilyManager,
+        family_id: String,
+        sock: std::path::PathBuf,
+        stop: tokio::sync::oneshot::Sender<()>,
+        daemon: tokio::task::JoinHandle<()>,
+    }
+
+    struct ProxyClient {
+        rdr: BufReader<tokio::net::unix::OwnedReadHalf>,
+        wh: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl ProxyClient {
+        async fn request(&mut self, method: &str, params: Value) -> Value {
+            let req = json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params });
+            self.wh
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(20), self.rdr.read_line(&mut line))
+                .await
+                .expect("proxy reply")
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn call(&mut self) -> Value {
+            self.request("tools/call", json!({ "name": "paid_run", "arguments": {} }))
+                .await
+        }
+
+        async fn health(&mut self) -> Value {
+            let params = json!({ "name": MCPGEAR_HEALTH_TOOL_NAME, "arguments": {} });
+            self.request("tools/call", params).await["result"]["structuredContent"].clone()
+        }
+    }
+
+    impl OauthProxyHarness {
+        async fn start() -> Self {
+            let tmp = tempfile::Builder::new()
+                .prefix("mg-tok-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let paths = McpgearPaths {
+                config_dir: tmp.path().join("cfg"),
+                state_dir: tmp.path().join("st"),
+                materialized_dir: tmp.path().join("mat"),
+                run_dir: tmp.path().join("run"),
+                machine_toml: tmp.path().join("st/machine.toml"),
+            };
+            std::fs::create_dir_all(&paths.config_dir).unwrap();
+            std::fs::create_dir_all(&paths.state_dir).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mock = Arc::new(MockOauthUpstream::default());
+            *mock.valid_token.lock().unwrap() = "mock-access-token-0".into();
+            mock.refresh_works.store(true, Ordering::SeqCst);
+            tokio::spawn(mock.clone().serve(listener));
+
+            std::fs::write(
+                &paths.machine_toml,
+                format!(
+                    r#"schema_version = 1
+machine_id = "test-mac"
+trust_tier = "personal"
+max_credential_classes = ["public", "dev", "personal"]
+
+[bindings.mock]
+credential_class = "personal"
+canonical_origin = "{origin}"
+resource = "{origin}/mcp"
+issuer = "{origin}"
+[bindings.mock.expected_identity]
+email_domain = "example.com"
+"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                paths.config_dir.join("mcpgear.yaml"),
+                format!(
+                    r#"apiVersion: mcpgear/v1alpha1
+servers:
+  mock:
+    description: "OAuth2 mock"
+    transport:
+      type: http
+      url: "{origin}/mcp"
+    auth:
+      type: oauth2
+      scopes: ["mcp:access"]
+    credential_class: personal
+    expose: native
+"#
+                ),
+            )
+            .unwrap();
+
+            let identity = ExpectedIdentity {
+                email_domain: Some("example.com".into()),
+                ..Default::default()
+            };
+            let resource = format!("{origin}/mcp");
+            let family_id =
+                compute_family_id(&origin, &resource, "mock-client", Some(&identity));
+            let tokens = OAuthFamilyManager::new(paths.oauth_tokens_path()).unwrap();
+            tokens
+                .commit_record(
+                    mcpgear_auth::OAuthFamilyRecord {
+                        family_id: family_id.clone(),
+                        generation: 0,
+                        issuer: origin.clone(),
+                        resource,
+                        canonical_origin: origin.clone(),
+                        identity_digest: compute_identity_digest(&identity).unwrap(),
+                        client_id: "mock-client".into(),
+                        token_endpoint: format!("{origin}/token"),
+                        revocation_endpoint: None,
+                        access_token: "mock-access-token-0".into(),
+                        refresh_token: Some("mock-refresh-token-0".into()),
+                        expires_at: Some(Utc::now() + chrono::Duration::minutes(15)),
+                        scopes: vec!["mcp:access".into()],
+                        verified_subject: None,
+                        account_label: None,
+                        updated_at: Utc::now(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+
+            let sock = paths.data_socket();
+            let mut dcfg = DaemonConfig::from_paths(paths);
+            dcfg.enforce_root_ownership = false;
+            let (stop, rx) = tokio::sync::oneshot::channel();
+            let daemon = tokio::spawn(async move {
+                let _ = run_daemon(dcfg, Some(rx)).await;
+            });
+            for _ in 0..200 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Self {
+                _tmp: tmp,
+                mock,
+                tokens,
+                family_id,
+                sock,
+                stop,
+                daemon,
+            }
+        }
+
+        /// Opens one long-lived proxy connection and proves that it works before the test changes
+        /// anything, so later failures come from the open connection and not from connecting.
+        async fn connect(&self) -> ProxyClient {
+            let mut stream = UnixStream::connect(&self.sock).await.unwrap();
+            let attach = DaemonRequest::ProxyAttach {
+                server: "mock".into(),
+            };
+            write_frame(&mut stream, &attach).await.unwrap();
+            let ready: DaemonResponse = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(ready, DaemonResponse::ProxyReady { .. }));
+            let (rh, wh) = stream.into_split();
+            let mut client = ProxyClient {
+                rdr: BufReader::new(rh),
+                wh,
+            };
+            assert_eq!(client.call().await, token_refresh_fixture("call_ok"));
+            client
+        }
+
+        /// What happens after 15 minutes: the token passes `expires_at` and the upstream rejects it.
+        async fn expire_token(&self) {
+            let mut rec = self.tokens.get_record(&self.family_id).await.unwrap().unwrap();
+            rec.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+            let generation = rec.generation;
+            self.tokens
+                .commit_record(rec, Some(generation))
+                .await
+                .unwrap();
+            self.revoke_upstream();
+        }
+
+        /// The upstream stops accepting the token although `expires_at` is still ahead.
+        fn revoke_upstream(&self) {
+            *self.mock.valid_token.lock().unwrap() = "none-valid".into();
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.mock.refreshes.load(Ordering::SeqCst),
+                self.mock.unauthorized.load(Ordering::SeqCst),
+                self.mock.calls_received.load(Ordering::SeqCst),
+            )
+        }
+
+        async fn shutdown(self) {
+            let _ = self.stop.send(());
+            let _ = self.daemon.await;
+        }
+    }
+
+    fn token_refresh_fixture(case: &str) -> Value {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/proxy_token_refresh_v1.json"
+        ))
+        .unwrap();
+        fixture[case].clone()
+    }
+
+    /// Compares an error reply with its fixture; `<reason>` stands for the upstream's text.
+    fn assert_error_matches_fixture(reply: &Value, case: &str) {
+        let want = token_refresh_fixture(case);
+        assert_eq!(reply["error"]["code"], want["error"]["code"], "{reply}");
+        let prefix = want["error"]["message"].as_str().unwrap();
+        let prefix = prefix.strip_suffix("<reason>").unwrap();
+        let got = reply["error"]["message"].as_str().unwrap();
+        assert!(got.starts_with(prefix), "{got}");
+        assert!(got.contains("401"), "{got}");
+    }
+
+    #[tokio::test]
+    async fn open_proxy_refreshes_expired_oauth_token_before_the_next_request() {
+        let h = OauthProxyHarness::start().await;
+        let mut client = h.connect().await;
+
+        h.expire_token().await;
+        assert_eq!(client.call().await, token_refresh_fixture("call_ok"));
+        // Refreshed once, before anything was sent with the expired token.
+        assert_eq!(h.counts(), (1, 0, 2));
+
+        h.expire_token().await;
+        let list = client.request("tools/list", json!({})).await;
+        assert_eq!(list["result"]["tools"][0]["name"], json!("paid_run"));
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(h.counts(), (2, 0, 2));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_proxy_recovers_when_upstream_rejects_a_token_early() {
+        for via_list in [true, false] {
+            let h = OauthProxyHarness::start().await;
+            let mut client = h.connect().await;
+            h.revoke_upstream();
+            if via_list {
+                let list = client.request("tools/list", json!({})).await;
+                let tools = list["result"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1, "no degraded health tool expected: {list}");
+            } else {
+                // The 401 hit the catalog check, so the call itself had not been sent yet.
+                assert_eq!(client.call().await, token_refresh_fixture("call_ok"));
+            }
+            assert_eq!(h.counts(), (1, 1, if via_list { 1 } else { 2 }));
+            assert_eq!(client.health().await["state"], json!("healthy"));
+            h.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatched_call_rejected_with_401_is_never_sent_again() {
+        let h = OauthProxyHarness::start().await;
+        let mut client = h.connect().await;
+
+        h.mock.reject_next_call.store(true, Ordering::SeqCst);
+        let reply = client.call().await;
+        assert_error_matches_fixture(&reply, "dispatched_call_unauthorized");
+        assert_eq!(h.counts(), (1, 1, 2), "the rejected call was sent once");
+
+        // The connection was renewed for the next request.
+        assert_eq!(client.health().await["state"], json!("healthy"));
+        assert_eq!(client.call().await, token_refresh_fixture("call_ok"));
+        assert_eq!(h.counts(), (1, 1, 3));
+
+        // An upstream that rejects this call every time does not cause a refresh every time.
+        h.mock.reject_next_call.store(true, Ordering::SeqCst);
+        let reply = client.call().await;
+        assert_error_matches_fixture(&reply, "dispatched_call_unauthorized");
+        assert_eq!(h.counts(), (1, 2, 4));
+        assert_eq!(client.health().await["state"], json!("auth_required"));
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_asks_for_login_without_hammering_the_token_endpoint() {
+        let h = OauthProxyHarness::start().await;
+        let mut client = h.connect().await;
+        h.mock.refresh_works.store(false, Ordering::SeqCst);
+        h.expire_token().await;
+
+        let reply = client.call().await;
+        assert_error_matches_fixture(&reply, "refresh_failed");
+        for _ in 0..5 {
+            assert_eq!(client.call().await["result"]["isError"], json!(true));
+            client.request("tools/list", json!({})).await;
+        }
+        assert_eq!(h.counts(), (1, 1, 1), "one refresh attempt, no call sent");
+        let health = client.health().await;
+        assert_eq!(health["state"], json!("auth_required"));
+        let action = health["human_action"].as_str().unwrap();
+        assert!(action.contains("mcpgear auth login mock"), "{action}");
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_proxies_share_one_refresh_after_an_early_rejection() {
+        let h = OauthProxyHarness::start().await;
+        let mut a = h.connect().await;
+        let mut b = h.connect().await;
+        h.revoke_upstream();
+        let (ra, rb) = tokio::join!(a.call(), b.call());
+        assert_eq!(ra, token_refresh_fixture("call_ok"));
+        assert_eq!(rb, token_refresh_fixture("call_ok"));
+        assert_eq!(h.counts().0, 1);
+        assert_eq!(h.counts().2, 4);
+        h.shutdown().await;
     }
 }

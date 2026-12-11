@@ -1,0 +1,23 @@
+{
+  "call_ok": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": { "content": [{ "type": "text", "text": "ran" }], "isError": false }
+  },
+  "dispatched_call_unauthorized": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {
+      "code": -32006,
+      "message": "upstream error (execution outcome unknown — do not auto-replay writes): <reason>"
+    }
+  },
+  "refresh_failed": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "error": {
+      "code": -32005,
+      "message": "pre-dispatch catalog verification failed (call aborted): <reason>"
+    }
+  }
+}
