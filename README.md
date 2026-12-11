@@ -105,11 +105,11 @@ mcpgear --version
 
 > Tagged `v*` releases under **PermissionLabs** (`PermissionLabs/mcpgear`) publish **SHA-256 checksum-verified prebuilt binaries** (macOS ARM64/x86_64 & Linux x86_64, built with `--features tailnet-gateway`) via [GitHub Releases](https://github.com/PermissionLabs/mcpgear/releases) — never unverified `curl | sh` scripts for a credential-handling daemon.
 
-#### Prebuilt Release Binary (Verified via `SHA256SUMS.txt` — `v0.3.1`)
+#### Prebuilt Release Binary (Verified via `SHA256SUMS.txt` — `v0.3.2`)
 
 ```bash
 # Pick your target: mcpgear-macos-arm64.tar.gz | mcpgear-macos-x86_64.tar.gz | mcpgear-linux-x86_64.tar.gz
-VER=v0.3.1
+VER=v0.3.2
 ASSET=mcpgear-macos-arm64.tar.gz
 curl -fsSLO "https://github.com/PermissionLabs/mcpgear/releases/download/${VER}/${ASSET}"
 curl -fsSLO "https://github.com/PermissionLabs/mcpgear/releases/download/${VER}/SHA256SUMS.txt"
@@ -128,7 +128,7 @@ Formula template ([`docs/homebrew/mcpgear.rb`](docs/homebrew/mcpgear.rb)) and cr
 brew install permissionlabs/tap/mcpgear
 
 # Cargo (once published to crates.io, or install directly from tag)
-cargo install --git https://github.com/PermissionLabs/mcpgear --tag v0.3.1 --locked
+cargo install --git https://github.com/PermissionLabs/mcpgear --tag v0.3.2 --locked
 ```
 
 ---
@@ -404,6 +404,7 @@ Coding agents operating in environments with `mcpgear` should follow [`AGENTS.md
 - [x] **Phase 2 (`v0.2`):** Unified OAuth 2.1 PKCE (`oauth-quirks.toml`, `--all`, identity verification, headless relay), SSH-signed `locks/*.json`, OS human-presence `confirm` tickets + `control.sock` + Claude/Codex hooks, inverse 3-way rollback, `launchd`/`systemd` socket activation
 - [x] **Phase 3 (`v0.3.0`):** Feature-gated Option B Tailnet Dev Gateway (`WhoIs`, hub ceiling `<= dev`, per-peer/per-tool exports), optional `mcpgear codegen --lang py|ts`, one-step `mcpgear add`/`remove`/`import`, native macOS `LAContext` Touch ID FFI, additional provider adapters, idempotent `sync`
 - [x] **v0.3.1:** Hardened macOS `Tailscale.app` WhoIs fallback + dynamic Linux socket probing, safe `adopt --agent all` preflight + PreToolUse guard, fail-closed OAuth discovery with `User-Agent` + strict RFC 6749 scope validation, safe `~` path expansion, commit-tagged `--version`
+- [x] **v0.3.2:** RFC 8414/7591 DCR `grant_types` negotiation & response validation, static `--oauth-client-id` / `--oauth-cimd-url` / `--oauth-quirk` (`[providers.expo]`), login-before-write `add` with config/token lock serialization & CAS, `auth_required` vs `store_locked` separation, OAuth stdin hang & synthetic SSH fixes, and Linux `clippy` fixes
 
 ---
 

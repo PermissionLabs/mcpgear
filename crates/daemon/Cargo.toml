@@ -20,9 +20,9 @@ chrono.workspace = true
 dirs.workspace = true
 hex.workspace = true
 libc.workspace = true
-mcpgear-auth = { version = "0.3.1", path = "../auth" }
-mcpgear-core = { version = "0.3.1", path = "../core" }
-mcpgear-transports = { version = "0.3.1", path = "../transports" }
+mcpgear-auth = { version = "0.3.2", path = "../auth" }
+mcpgear-core = { version = "0.3.2", path = "../core" }
+mcpgear-transports = { version = "0.3.2", path = "../transports" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
