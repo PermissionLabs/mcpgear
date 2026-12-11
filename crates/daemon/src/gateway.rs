@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -116,18 +118,16 @@ fn is_trusted_ancestor_dir(path: &Path) -> bool {
         if meta.uid() != 0 || (meta.mode() & 0o002) != 0 {
             return false;
         }
-        // Standard macOS `/Applications` is `root:admin` mode 0775 (`gid == 80`).
-        let is_macos_apps = {
-            #[cfg(target_os = "macos")]
-            {
-                path == Path::new("/Applications") && meta.gid() == 80
+        #[cfg(target_os = "macos")]
+        {
+            // Standard macOS `/Applications` is `root:admin` mode 0775 (`gid == 80`).
+            let is_macos_apps = path == Path::new("/Applications") && meta.gid() == 80;
+            if !is_macos_apps && (meta.mode() & 0o020) != 0 {
+                return false;
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                false
-            }
-        };
-        if !is_macos_apps && (meta.mode() & 0o020) != 0 {
+        }
+        #[cfg(not(target_os = "macos"))]
+        if (meta.mode() & 0o020) != 0 {
             return false;
         }
     }

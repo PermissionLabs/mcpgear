@@ -176,6 +176,7 @@ fn read_c_err_buf(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..nul_pos]).trim().to_string()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_real_ssh_connection_value(val: &str) -> bool {
     let parts: Vec<&str> = val.split_whitespace().collect();
     !(parts.len() == 4
