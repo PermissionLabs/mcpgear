@@ -17,7 +17,9 @@ use mcpgear_agent_adapters::import::{
     plan_import_from_file_with_options, remove_server_from_configs,
     remove_server_from_configs_locked,
 };
-use mcpgear_agent_adapters::skills::{detect_foreign_host_skills, materialize_mode_b};
+use mcpgear_agent_adapters::skills::{
+    MaterializeReport, detect_foreign_host_skills, materialize_mode_b,
+};
 use mcpgear_auth::{
     GateAvailability, HumanPresenceGate, OAuthError, OAuthFamilyManager, OAuthQuirkRegistry,
     PresenceOutcome, PresencePrompt, build_oauth_http_client,
@@ -1333,6 +1335,7 @@ async fn cmd_sync(
     let adapters = default_adapters();
     let mut reports = Vec::new();
     let mut provider_skill_dirs = Vec::new();
+    let mut mat = MaterializeReport::default();
     let mut has_conflicts = false;
 
     for adapter in &adapters {
@@ -1357,15 +1360,16 @@ async fn cmd_sync(
                 }
             }
             let sdir = adapter.skills_dir(&machine);
-            if sdir.exists() {
-                let _ = materialize_mode_b(
+            if sdir.try_exists().unwrap_or(true) {
+                let disabled_mat = materialize_mode_b(
                     &machine,
                     &paths.materialized_dir,
                     &[(adapter.kind(), sdir)],
                     &BTreeMap::new(),
                     &ApprovalsStore::default(),
                     dry_run,
-                );
+                )?;
+                mat.extend(disabled_mat);
             }
             continue;
         }
@@ -1391,7 +1395,7 @@ async fn cmd_sync(
         }
     }
 
-    let mat = materialize_mode_b(
+    let enabled_mat = materialize_mode_b(
         &machine,
         &paths.materialized_dir,
         &provider_skill_dirs,
@@ -1399,6 +1403,8 @@ async fn cmd_sync(
         &approvals,
         dry_run,
     )?;
+    mat.extend(enabled_mat);
+    let has_skill_removal_failures = mat.has_failures();
 
     if !dry_run {
         state.save(&paths.managed_state_path())?;
@@ -1413,6 +1419,8 @@ async fn cmd_sync(
                 "targets": reports,
                 "skills_written": mat.written_skills,
                 "skills_removed": mat.removed_skills,
+                "skills_planned_removals": mat.planned_removals,
+                "skills_failed_removals": mat.failed_removals,
                 "skills_skipped_user_owned": mat.skipped_user_owned,
             }))?
         );
@@ -1445,15 +1453,43 @@ async fn cmd_sync(
                 print_merge_conflict(&target_label, rep.agent, c, false);
             }
         }
-        println!(
-            "Mode B skills: written={}, removed={}, skipped_user_owned={}",
-            mat.written_skills.len(),
-            mat.removed_skills.len(),
-            mat.skipped_user_owned.len()
-        );
+        if dry_run {
+            println!(
+                "Mode B skills (dry-run): written={}, removed={}, planned_removals={}, skipped_user_owned={}",
+                mat.written_skills.len(),
+                mat.removed_skills.len(),
+                mat.planned_removals.len(),
+                mat.skipped_user_owned.len()
+            );
+        } else if mat.failed_removals.is_empty() {
+            println!(
+                "Mode B skills: written={}, removed={}, skipped_user_owned={}",
+                mat.written_skills.len(),
+                mat.removed_skills.len(),
+                mat.skipped_user_owned.len()
+            );
+        } else {
+            println!(
+                "Mode B skills: written={}, removed={}, skipped_user_owned={}, failed_removals={}",
+                mat.written_skills.len(),
+                mat.removed_skills.len(),
+                mat.skipped_user_owned.len(),
+                mat.failed_removals.len()
+            );
+        }
+        if mat.has_failures() {
+            let _ = std::io::stdout().flush();
+            for fail in &mat.failed_removals {
+                eprintln!(
+                    "  ERROR skill cleanup failed for {}: {}",
+                    fail.path.display(),
+                    fail.error
+                );
+            }
+        }
     }
 
-    Ok(if has_conflicts {
+    Ok(if has_conflicts || has_skill_removal_failures {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -3026,6 +3062,7 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
     let mut state = ManagedState::load(&paths.managed_state_path())?;
     let adapters = default_adapters();
     let mut has_conflicts = false;
+    let mut has_skill_removal_failures = false;
 
     let mut rollback_label_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     for adapter in &adapters {
@@ -3063,7 +3100,7 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
         }
         if remove_skills {
             let sdir = adapter.skills_dir(&machine);
-            if enabled || sdir.exists() {
+            if enabled || sdir.try_exists().unwrap_or(true) {
                 let mat = materialize_mode_b(
                     &machine,
                     &paths.materialized_dir,
@@ -3072,11 +3109,38 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
                     &ApprovalsStore::default(),
                     dry_run,
                 )?;
-                println!(
-                    "Removed {} mcpgear skills for {:?}",
-                    mat.removed_skills.len(),
-                    adapter.kind()
-                );
+                if dry_run {
+                    println!(
+                        "Would remove {} mcpgear skills for {:?} (dry-run)",
+                        mat.planned_removals.len(),
+                        adapter.kind()
+                    );
+                } else if mat.failed_removals.is_empty() {
+                    println!(
+                        "Removed {} mcpgear skills for {:?}",
+                        mat.removed_skills.len(),
+                        adapter.kind()
+                    );
+                } else {
+                    println!(
+                        "Removed {} mcpgear skills for {:?} ({} failed)",
+                        mat.removed_skills.len(),
+                        adapter.kind(),
+                        mat.failed_removals.len()
+                    );
+                }
+                if mat.has_failures() {
+                    has_skill_removal_failures = true;
+                    let _ = std::io::stdout().flush();
+                    for fail in &mat.failed_removals {
+                        eprintln!(
+                            "  ERROR [{:?}] skill cleanup failed for {}: {}",
+                            adapter.kind(),
+                            fail.path.display(),
+                            fail.error
+                        );
+                    }
+                }
             }
         }
     }
@@ -3087,7 +3151,7 @@ async fn cmd_rollback(paths: &McpgearPaths, dry_run: bool, remove_skills: bool) 
             println!("Stopped running mcpgeard daemon.");
         }
     }
-    Ok(if has_conflicts {
+    Ok(if has_conflicts || has_skill_removal_failures {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

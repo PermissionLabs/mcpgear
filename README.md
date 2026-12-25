@@ -248,6 +248,12 @@ mcpgear sync                        # Apply native configs + materialize Mode B 
 mcpgear doctor                      # Check daemon status, shadow configs & sandbox socket path
 ```
 
+Use `mcpgear sync --dry-run --json` to preview stale skills in
+`skills_planned_removals`. Only completed deletions appear in `skills_removed`.
+If cleanup fails, `sync` exits with status 1 and lists the affected paths and
+errors in `skills_failed_removals` when using `--json`. Other changes may
+already have been applied. Check the reported paths before retrying.
+
 > `mcpgear call`, `mcpgear proxy`, `mcpgear brief`, `mcpgear resources`, `mcpgear read`, and `mcpgear diff` automatically start a detached `mcpgeard` background daemon when `data.sock` is not running (set `MCPGEAR_NO_AUTOSTART=1` to disable). The daemon outlives the session that started it, and a running `mcpgear proxy` reconnects on its next request if the daemon was restarted. A request that was already in flight is answered with an error and never re-sent. For boot-time startup, generate a service template via `mcpgear daemon service-unit --platform launchd|systemd`.
 
 ### 5. One-Shot OAuth 2.1 & Headless Relay
