@@ -172,6 +172,7 @@ pub fn render_python_module(srv: &ResolvedServer, approvals: &ApprovalsStore) ->
     let cached_map: BTreeMap<&str, (&Option<String>, &Value)> = approvals
         .servers
         .get(&srv.id)
+        .filter(|c| c.descriptor_sha256 == srv.descriptor_sha256)
         .map(|c| {
             c.tools
                 .iter()
@@ -329,6 +330,7 @@ pub fn render_typescript_module(
     let cached_map: BTreeMap<&str, (&Option<String>, &Value)> = approvals
         .servers
         .get(&srv.id)
+        .filter(|c| c.descriptor_sha256 == srv.descriptor_sha256)
         .map(|c| {
             c.tools
                 .iter()
@@ -635,6 +637,7 @@ mod tests {
         servers.insert(
             "linear-dev".into(),
             ResolvedServer {
+                native_intersect: None,
                 id: "linear-dev".into(),
                 description: "Linear dev tracker".into(),
                 transport: TransportSpec::Http {

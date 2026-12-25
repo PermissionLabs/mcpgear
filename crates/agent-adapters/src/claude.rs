@@ -3,7 +3,7 @@
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
 use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::{
-    ManagedState, MergeChange, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink,
+    ManagedState, MergeChange, PendingWriteIntent, TargetLedger,
     sha256_bytes, three_way_merge_map,
 };
 use mcpgear_core::policy::ResolvedServer;
@@ -175,7 +175,7 @@ pub(crate) fn sync_json_mcp_servers(
     sync_json_key(
         agent,
         "mcpServers",
-        target_path,
+        target_path.into(),
         ours,
         state,
         force_ids,
@@ -186,18 +186,15 @@ pub(crate) fn sync_json_mcp_servers(
 pub(crate) fn sync_json_key(
     agent: AgentKind,
     json_key: &str,
-    target_path: &Path,
+    target: crate::project::SyncFile<'_>,
     ours: &BTreeMap<String, Value>,
     state: &mut ManagedState,
     force_ids: &BTreeSet<String>,
     dry_run: bool,
 ) -> Result<TargetSyncReport, AdapterError> {
+    let target_path = target.path;
     let key = target_path.display().to_string();
-    let (mut root, prev_sha) = if target_path.exists() {
-        let bytes = std::fs::read(target_path).map_err(|source| AdapterError::Io {
-            path: target_path.to_path_buf(),
-            source,
-        })?;
+    let (mut root, prev_sha) = if let Some(bytes) = target.read()? {
         let sha = Some(sha256_bytes(&bytes));
         let val: Value = serde_json::from_slice(&bytes).map_err(|source| AdapterError::Json {
             path: target_path.to_path_buf(),
@@ -284,16 +281,13 @@ pub(crate) fn sync_json_key(
         key.clone(),
         PendingWriteIntent {
             target_path: key.clone(),
-            prev_target_sha256: prev_sha,
+            prev_target_sha256: prev_sha.clone(),
             old_owned_entries: ledger.owned_entries,
             new_owned_entries: outcome.next_owned.clone(),
         },
     );
 
-    atomic_write_preserving_symlink(target_path, &rendered).map_err(|source| AdapterError::Io {
-        path: target_path.to_path_buf(),
-        source,
-    })?;
+    target.write(&rendered, prev_sha.as_deref())?;
 
     let next_sha = Some(sha256_bytes(&rendered));
     state.pending_journal.remove(&key);
@@ -332,6 +326,7 @@ mod tests {
         servers.insert(
             "playwright".into(),
             ResolvedServer {
+                native_intersect: None,
                 id: "playwright".into(),
                 description: "Browser".into(),
                 transport: TransportSpec::Stdio {

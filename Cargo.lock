@@ -750,6 +750,7 @@ version = "0.3.3"
 dependencies = [
  "dirs",
  "mcpgear-core",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

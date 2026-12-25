@@ -119,6 +119,7 @@ Invoke via: `mcpgear call {} <tool> --stdin`\n\n\
     let cached_map: BTreeMap<&str, Option<&str>> = approvals
         .servers
         .get(&srv.id)
+        .filter(|c| c.descriptor_sha256 == srv.descriptor_sha256)
         .map(|c| {
             c.tools
                 .iter()
@@ -197,7 +198,9 @@ pub fn materialize_mode_b(
                 &srv_dir.join("manifest.json"),
                 &serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
             )?;
-            if let Some(cached) = approvals.servers.get(id) {
+            if let Some(cached) = approvals.servers.get(id)
+                && cached.descriptor_sha256 == srv.descriptor_sha256
+            {
                 for tool in &cached.tools {
                     if srv.is_mode_b_tool_allowed(&tool.name) && is_safe_tool_name(&tool.name) {
                         let schema_path = schema_dir.join(format!("{}.json", tool.name));
@@ -389,6 +392,7 @@ mod tests {
     #[test]
     fn skill_md_frontmatter_is_first_and_provenance_follows_closing_delimiter() {
         let srv = ResolvedServer {
+            native_intersect: None,
             id: "sentry-dev".into(),
             description: "Sentry staging telemetry".into(),
             transport: TransportSpec::Http {
@@ -498,6 +502,7 @@ mod tests {
 
     fn sample_server(id: &str) -> ResolvedServer {
         ResolvedServer {
+            native_intersect: None,
             id: id.into(),
             description: format!("Description for {id}"),
             transport: TransportSpec::Http {

@@ -1,4 +1,5 @@
 use crate::config::*;
+use crate::workspace::{RepoPin, Workspace};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -16,6 +17,8 @@ pub enum ServerPolicyStatus {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ResolvedServer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_intersect: Option<BTreeSet<String>>,
     pub id: String,
     pub description: String,
     pub transport: TransportSpec,
@@ -68,7 +71,11 @@ impl ResolvedServer {
         if tool_name.starts_with("mcpgear_") {
             return false;
         }
-        !self.deny_tools.contains(tool_name) && !self.confirm_tools.contains(tool_name)
+        self.native_intersect
+            .as_ref()
+            .is_none_or(|set| set.contains(tool_name))
+            && !self.deny_tools.contains(tool_name)
+            && !self.confirm_tools.contains(tool_name)
     }
 }
 
@@ -348,6 +355,47 @@ pub fn resolve_effective_servers(
     local_override: &LocalOverride,
     workspace_overlay: Option<&WorkspaceOverlay>,
 ) -> Result<BTreeMap<String, ResolvedServer>, PolicyError> {
+    resolve_scoped(
+        machine,
+        catalog,
+        profiles,
+        machine_overlay,
+        local_override,
+        None,
+        workspace_overlay
+            .map(std::slice::from_ref)
+            .unwrap_or_default(),
+    )
+}
+
+pub fn resolve_for_workspace(
+    machine: &MachineConfig,
+    catalog: &CatalogConfig,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    machine_overlay: &MachineGitOverlay,
+    local_override: &LocalOverride,
+    workspace: &Workspace,
+) -> Result<BTreeMap<String, ResolvedServer>, PolicyError> {
+    resolve_scoped(
+        machine,
+        catalog,
+        profiles,
+        machine_overlay,
+        local_override,
+        workspace.repo.as_ref(),
+        &workspace.overlays,
+    )
+}
+
+fn resolve_scoped(
+    machine: &MachineConfig,
+    catalog: &CatalogConfig,
+    profiles: &BTreeMap<String, ProfileConfig>,
+    machine_overlay: &MachineGitOverlay,
+    local_override: &LocalOverride,
+    repo: Option<&RepoPin>,
+    workspace_overlays: &[WorkspaceOverlay],
+) -> Result<BTreeMap<String, ResolvedServer>, PolicyError> {
     if catalog.api_version != "mcpgear/v1alpha1" {
         return Err(PolicyError::UnsupportedApiVersion(
             catalog.api_version.clone(),
@@ -358,7 +406,7 @@ pub fn resolve_effective_servers(
     // Intersections are strictly narrowing; if intersection becomes empty, `profile_filter` MUST be `Some(empty)`!
     let had_machine_profiles = !machine_overlay.profiles.is_empty();
     let local_profiles = local_override.active_profiles.as_ref();
-    let ws_profiles = workspace_overlay.and_then(|w| w.profiles.as_ref());
+    let ws_profiles = workspace_overlays.iter().find_map(|w| w.profiles.as_ref());
 
     let mut active_profiles: Vec<String> = if had_machine_profiles {
         machine_overlay.profiles.clone()
@@ -373,7 +421,10 @@ pub fn resolve_effective_servers(
     if let Some(lp) = local_profiles {
         active_profiles.retain(|p| lp.contains(p));
     }
-    if let Some(ws) = ws_profiles {
+    for ws in workspace_overlays
+        .iter()
+        .filter_map(|w| w.profiles.as_ref())
+    {
         active_profiles.retain(|p| ws.contains(p));
     }
 
@@ -393,6 +444,12 @@ pub fn resolve_effective_servers(
     let mut out = BTreeMap::new();
 
     for (id, spec) in &catalog.servers {
+        // Both halves must agree. Missing bindings (even public unauthenticated HTTP),
+        // partial writes and catalog edits can never promote a local grant to global.
+        let pin = machine.bindings.get(id).and_then(|b| b.repo.as_ref());
+        if spec.repo_only != pin.is_some() || (pin.is_some() && pin != repo) {
+            continue;
+        }
         if !is_safe_server_id(id) {
             out.insert(
                 id.clone(),
@@ -449,7 +506,7 @@ pub fn resolve_effective_servers(
         if let Some(ov) = local_override.overrides.get(id) {
             overlays.push(ov);
         }
-        if let Some(ws) = workspace_overlay {
+        for ws in workspace_overlays {
             if ws.disable.contains(id) {
                 enabled = false;
             }
@@ -457,6 +514,7 @@ pub fn resolve_effective_servers(
                 overlays.push(ov);
             }
         }
+        let mut native_intersect: Option<BTreeSet<String>> = None;
         for ov in overlays {
             if let Some(en) = ov.enabled
                 && !en
@@ -481,12 +539,20 @@ pub fn resolve_effective_servers(
             }
             deny_tools.extend(ov.deny_tools.iter().cloned());
             if let Some(intersect) = &ov.allow_tools_intersect {
+                native_intersect
+                    .get_or_insert_with(|| intersect.clone())
+                    .retain(|t| intersect.contains(t));
                 allow_tools.retain(|t| intersect.contains(t));
                 confirm_tools.retain(|t| intersect.contains(t));
             }
         }
 
-        let descriptor_sha256 = compute_descriptor_digest(id, spec);
+        let mut descriptor_sha256 = compute_descriptor_digest(id, spec);
+        if let Some(pin) = pin {
+            descriptor_sha256 = crate::merge::sha256_bytes(
+                format!("{descriptor_sha256}:{}", pin.identity).as_bytes(),
+            );
+        }
 
         let all_agents = AgentKind::all();
         let mut providers: BTreeSet<AgentKind> = if spec.providers.include.is_empty() {
@@ -568,6 +634,7 @@ pub fn resolve_effective_servers(
         out.insert(
             id.clone(),
             ResolvedServer {
+                native_intersect,
                 id: id.clone(),
                 description: sanitize_single_line_description(&spec.description),
                 transport: spec.transport.clone(),
@@ -1060,6 +1127,7 @@ fn make_blocked_server(
     status: ServerPolicyStatus,
 ) -> ResolvedServer {
     ResolvedServer {
+        native_intersect: None,
         id: id.to_string(),
         description: sanitize_single_line_description(&spec.description),
         transport: spec.transport.clone(),
@@ -1136,6 +1204,7 @@ mod tests {
         bindings.insert(
             "sentry-dev".into(),
             ServerBinding {
+                repo: None,
                 credential_class: CredentialClass::Dev,
                 canonical_origin: Some("https://mcp.sentry.dev/".into()),
                 resource: None,
@@ -1181,6 +1250,7 @@ mod tests {
             servers.insert(
                 "sentry-dev".into(),
                 ServerSpec {
+                    repo_only: false,
                     description: "Sentry".into(),
                     transport: TransportSpec::Http {
                         url: bad_url.into(),
@@ -1233,6 +1303,7 @@ mod tests {
         servers.insert(
             "sentry-dev".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Sentry".into(),
                 transport: TransportSpec::Http {
                     url: "https://mcp.sentry.dev/mcp".into(),
@@ -1279,6 +1350,7 @@ mod tests {
         servers.insert(
             "sentry-dev".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Sentry".into(),
                 transport: TransportSpec::Http {
                     url: "https://mcp.sentry.dev/mcp".into(),
@@ -1334,6 +1406,7 @@ mod tests {
         servers.insert(
             "gmail".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Personal mail".into(),
                 transport: TransportSpec::Http {
                     url: "https://mail.example/mcp".into(),
@@ -1423,6 +1496,7 @@ mod tests {
         machine.bindings.insert(
             "srv".into(),
             ServerBinding {
+                repo: None,
                 credential_class: CredentialClass::Dev,
                 canonical_origin: Some("https://mcp.example.com".into()),
                 resource: Some("https://mcp.example.com/mcp".into()),
@@ -1445,6 +1519,7 @@ mod tests {
             servers.insert(
                 "srv".into(),
                 ServerSpec {
+                    repo_only: false,
                     description: "OAuth test".into(),
                     transport: TransportSpec::Http {
                         url: "https://mcp.example.com/mcp".into(),
@@ -1533,6 +1608,7 @@ mod tests {
         disabled_servers.insert(
             "srv".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Disabled OAuth test".into(),
                 transport: TransportSpec::Http {
                     url: "https://mcp.example.com/mcp".into(),
@@ -1579,6 +1655,7 @@ mod tests {
         stdio_machine.bindings.insert(
             "srv".into(),
             ServerBinding {
+                repo: None,
                 credential_class: CredentialClass::Dev,
                 canonical_origin: None,
                 resource: None,
@@ -1596,6 +1673,7 @@ mod tests {
         stdio_servers.insert(
             "srv".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Stdio OAuth test".into(),
                 transport: TransportSpec::Stdio {
                     command: "/usr/bin/env".into(),

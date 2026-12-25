@@ -1,0 +1,8 @@
+{
+  ".mcp.json": {"mcpServers":{"alpha":{"type":"stdio","command":"mcpgear","args":["proxy","alpha"]}}},
+  ".codex/config.toml": {"mcp_servers":{"alpha":{"command":"mcpgear","args":["proxy","alpha"],"enabled":true,"disabled_tools":["blocked"]}}},
+  ".agents/mcp_config.json": {"mcpServers":{"alpha":{"command":"mcpgear","args":["proxy","alpha"],"disabled":false}}},
+  ".cursor/mcp.json": {"mcpServers":{"alpha":{"command":"mcpgear","args":["proxy","alpha"]}}},
+  ".gemini/settings.json": {"mcpServers":{"alpha":{"command":"mcpgear","args":["proxy","alpha"]}}},
+  "opencode.json": {"mcp":{"alpha":{"type":"local","command":["mcpgear","proxy","alpha"],"enabled":true}}}
+}

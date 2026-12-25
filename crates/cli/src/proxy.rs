@@ -106,6 +106,7 @@ impl DaemonLink {
         write_frame(
             &mut stream,
             &DaemonRequest::ProxyAttach {
+                cwd: crate::request_cwd()?,
                 server: server.to_string(),
             },
         )

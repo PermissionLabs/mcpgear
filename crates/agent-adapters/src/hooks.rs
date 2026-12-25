@@ -290,6 +290,7 @@ mod tests {
         servers.insert(
             "sentry-dev".into(),
             ResolvedServer {
+                native_intersect: None,
                 id: "sentry-dev".into(),
                 description: "Sentry dev".into(),
                 transport: TransportSpec::Http {

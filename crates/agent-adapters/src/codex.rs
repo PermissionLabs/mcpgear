@@ -4,7 +4,7 @@
 use crate::{AdapterError, AgentAdapter, TargetSyncReport};
 use mcpgear_core::config::{AgentKind, MachineConfig};
 use mcpgear_core::merge::{
-    ManagedState, MergeChange, PendingWriteIntent, TargetLedger, atomic_write_preserving_symlink,
+    ManagedState, MergeChange, PendingWriteIntent, TargetLedger,
     sha256_bytes, three_way_merge_map,
 };
 use mcpgear_core::policy::ResolvedServer;
@@ -112,7 +112,7 @@ impl AgentAdapter for CodexAdapter {
                 ours.insert(id.clone(), Self::render_native_entry(mcpgear_bin, srv));
             }
         }
-        sync_codex_toml(target_path, &ours, state, force_ids, dry_run)
+        sync_codex_toml(target_path.into(), &ours, state, force_ids, dry_run)
     }
 
     fn rollback_target(
@@ -122,7 +122,7 @@ impl AgentAdapter for CodexAdapter {
         dry_run: bool,
     ) -> Result<TargetSyncReport, AdapterError> {
         sync_codex_toml(
-            target_path,
+            target_path.into(),
             &BTreeMap::new(),
             state,
             &BTreeSet::new(),
@@ -131,21 +131,21 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
-fn sync_codex_toml(
-    target_path: &Path,
+pub(crate) fn sync_codex_toml(
+    target: crate::project::SyncFile<'_>,
     ours: &BTreeMap<String, Value>,
     state: &mut ManagedState,
     force_ids: &BTreeSet<String>,
     dry_run: bool,
 ) -> Result<TargetSyncReport, AdapterError> {
+    let target_path = target.path;
     let key = target_path.display().to_string();
-    let (raw, prev_sha) = if target_path.exists() {
-        let bytes = std::fs::read(target_path).map_err(|source| AdapterError::Io {
-            path: target_path.to_path_buf(),
-            source,
-        })?;
+    let (raw, prev_sha) = if let Some(bytes) = target.read()? {
         let sha = Some(sha256_bytes(&bytes));
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = String::from_utf8(bytes).map_err(|_| AdapterError::InvalidStructure {
+            path: target_path.to_owned(),
+            reason: "config must contain valid UTF-8".into(),
+        })?;
         (text, sha)
     } else {
         (String::new(), None)
@@ -156,12 +156,26 @@ fn sync_codex_toml(
         source,
     })?;
 
+    if let Some(table) = doc.get("mcp_servers")
+        && !table.is_table()
+    {
+        return Err(AdapterError::InvalidStructure {
+            path: target_path.to_owned(),
+            reason: "mcp_servers must be a standard table".into(),
+        });
+    }
+
     // Extract current `[mcp_servers.*]` into semantic JSON map for 3-way merge
     let mut theirs = Map::new();
     if let Some(mcp_table) = doc.get("mcp_servers").and_then(Item::as_table_like) {
         for (srv_id, item) in mcp_table.iter() {
             if let Some(val) = toml_item_to_json(item) {
                 theirs.insert(srv_id.to_string(), val);
+            } else {
+                return Err(AdapterError::InvalidStructure {
+                    path: target_path.to_owned(),
+                    reason: "unsupported mcp_servers entry".into(),
+                });
             }
         }
     }
@@ -172,7 +186,7 @@ fn sync_codex_toml(
     for (srv_id, base_val) in &ledger.owned_entries {
         if let (Some(t_val), Some(o_val)) = (theirs.get(srv_id), adjusted_ours.get_mut(srv_id))
             && t_val.get("enabled") == Some(&json!(false))
-                && base_val.get("enabled") == Some(&json!(true))
+                && base_val.get("enabled").is_some_and(Value::is_boolean)
                 && !force_ids.contains(srv_id)
                 && let Some(obj) = o_val.as_object_mut() {
                     obj.insert("enabled".into(), json!(false));
@@ -259,16 +273,13 @@ fn sync_codex_toml(
         key.clone(),
         PendingWriteIntent {
             target_path: key.clone(),
-            prev_target_sha256: prev_sha,
+            prev_target_sha256: prev_sha.clone(),
             old_owned_entries: ledger.owned_entries,
             new_owned_entries: outcome.next_owned.clone(),
         },
     );
 
-    atomic_write_preserving_symlink(target_path, &rendered).map_err(|source| AdapterError::Io {
-        path: target_path.to_path_buf(),
-        source,
-    })?;
+    target.write(&rendered, prev_sha.as_deref())?;
 
     let next_sha = Some(sha256_bytes(&rendered));
     state.pending_journal.remove(&key);
@@ -376,6 +387,7 @@ mod tests {
         servers.insert(
             "playwright".into(),
             ResolvedServer {
+                native_intersect: None,
                 id: "playwright".into(),
                 description: "Browser".into(),
                 transport: TransportSpec::Stdio {

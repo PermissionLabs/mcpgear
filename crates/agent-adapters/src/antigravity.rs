@@ -129,6 +129,7 @@ mod tests {
         servers.insert(
             "playwright".into(),
             ResolvedServer {
+                native_intersect: None,
                 id: "playwright".into(),
                 description: "Browser".into(),
                 transport: TransportSpec::Stdio {

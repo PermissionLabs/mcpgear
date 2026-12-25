@@ -270,10 +270,22 @@ fn default_true() -> bool {
     true
 }
 
+impl MachineConfig {
+    pub fn server_scope(&self, id: &str) -> &'static str {
+        if self.bindings.get(id).is_some_and(|b| b.repo.is_some()) {
+            "repo"
+        } else {
+            "global"
+        }
+    }
+}
+
 /// Mandatory machine-local binding pinning every credential-bearing or stdio server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<crate::workspace::RepoPin>,
     pub credential_class: CredentialClass,
     #[serde(default)]
     pub canonical_origin: Option<String>,
@@ -362,6 +374,9 @@ fn default_idle_timeout_secs() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSpec {
+    /// Fail closed even on hosts missing the corresponding machine-local binding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repo_only: bool,
     pub description: String,
     pub transport: TransportSpec,
     #[serde(default)]

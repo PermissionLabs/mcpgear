@@ -10,6 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 mcpgear-core = { version = "0.3.3", path = "../core" }
 serde.workspace = true
 serde_json.workspace = true

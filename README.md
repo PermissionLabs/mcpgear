@@ -266,6 +266,98 @@ mcpgear auth login --all
 mcpgear auth login linear --headless
 ```
 
+### Keep MCP servers local to a Git checkout
+
+The source build supports one global catalog with checkout-specific grants. For
+example, keep an existing global `github` server and enroll two local servers
+from a directory containing the `alpha` and `beta` checkouts. Replace the
+example binaries with trusted executables on your PATH. Enrollment and removal
+require the usual human approval.
+
+```bash
+mcpgear add alpha-tools --repo ./alpha --dry-run -- alpha-mcp
+mcpgear add alpha-tools --repo ./alpha -- alpha-mcp
+mcpgear add beta-tools --repo ./beta -- beta-mcp
+
+mcpgear status --repo ./alpha --json
+mcpgear sync --dry-run                  # global servers and skills only
+mcpgear sync
+mcpgear sync --repo ./alpha --dry-run --json
+mcpgear sync --repo ./alpha
+mcpgear sync --repo ./beta
+```
+
+| Working directory | Servers visible to `status`, `brief` and dispatch |
+|---|---|
+| `alpha` or its subdirectories | `github`, `alpha-tools` |
+| `beta` or its subdirectories | `github`, `beta-tools` |
+| Another checkout or no workspace context | `github` |
+
+`status` labels each server `global` or `repo`. The usual credential ceiling,
+provider filters, exposure modes, tool policy, signed locks and confirmation
+rules still apply. For Mode B, choose `--expose both` or `folder`, configure
+`tools.allow` in the user catalog, and use stateless stdio or HTTP. Run
+`mcpgear call` and `mcpgear codegen` inside the checkout. Codegen defaults to
+`~/.mcpgear/repos/<checkout-id>/sdk` for enrolled checkouts. Use distinct
+directories when specifying `--out`. Project sync only wires native entries.
+Use `brief` to discover project Mode B servers. Global skills stay global.
+
+| Provider | Project target relative to checkout root |
+|---|---|
+| Claude Code | `.mcp.json` |
+| Codex CLI | `.codex/config.toml` |
+| Antigravity | `.agents/mcp_config.json` |
+| Cursor, opt-in | `.cursor/mcp.json` |
+| Gemini CLI, opt-in | `.gemini/settings.json` |
+| OpenCode, opt-in | `opencode.json` |
+| Windsurf | Global only, reported as unsupported by project sync |
+
+Project files reference `mcpgear proxy <id>` through PATH. They may include
+provider flags and disabled tool names. Executable paths, upstream arguments,
+credentials and checkout paths stay out of generated project entries. Review the
+diff before sharing files. Your editor must trust the project, find the intended
+`mcpgear` executable on PATH and launch the proxy inside that checkout. An editor
+that starts proxies elsewhere cannot select the local grant. Restart older
+daemons and editor sessions after upgrading.
+
+A server ID must be unique across the machine. `add --repo` records `repo_only`
+in the user catalog and binds the canonical root and checkout identity in
+`machine.toml`. The closest `.git` directory or worktree file defines the
+boundary. Each worktree needs its own grant. Moving or replacing a checkout
+invalidates the grant. Use the original absolute root when removing a stale
+binding. A shared project config, `mcpgear trust`, or a cloned catalog alone
+cannot authorize a project server. Keep machine state outside the checkout.
+Scope selects servers for cooperative clients under one OS account. A process
+with the same UID can change directories or supply another CWD over IPC.
+
+A checkout's `.mcpgear.yaml` can only narrow policy. Restrictions accumulate
+from the root to the caller's directory. Native tool listing and calls both
+honor the intersection. For example, to hide a tool in `alpha`, save this overlay at its root.
+
+```yaml
+overrides:
+  alpha-tools:
+    deny_tools: [delete_item]
+```
+
+Project sync uses root policy, performs a three-way merge and keeps a separate
+ownership ledger under the local state directory. It rejects linked project
+targets and malformed files. Resolve unmanaged collisions manually. A forced
+sync still needs approval and only affects previously managed IDs. Each file
+is replaced atomically. If a later write fails, inspect the reported error and
+rerun the preview.
+
+```bash
+mcpgear rollback --repo ./alpha --dry-run
+mcpgear rollback --repo ./alpha          # remove managed entries, keep enrollment
+mcpgear remove alpha-tools --repo ./alpha --dry-run
+mcpgear remove alpha-tools --repo ./alpha
+mcpgear sync --repo ./alpha              # also prunes entries after a removal
+```
+
+Global rollback and uninstall leave project files alone. Roll back each project
+before moving it or uninstalling the executable.
+
 ### Zero-Pollution Day-0 Sandbox
 
 Want to test fresh-user onboarding (`init → import → sync → auto-start → call → proxy → codegen → rollback`) without touching your real `~/.claude.json`, `~/.codex/config.toml`, or `~/.local/state/mcpgear`?
@@ -339,17 +431,18 @@ lock_write = false
 | Command | Version | Description |
 |---|---|---|
 | `mcpgear init` | v0.1 | Create machine-local `machine.toml` trust root and `~/.config/mcpgear` |
+| `mcpgear add <id> [--repo <path>] ...` / `remove <id> [--repo <path>]` | Source | Enroll or remove a global or checkout-specific server with human approval. Both support `--dry-run`. |
 | `mcpgear import --from <agent> [--path <file>] [--credential-class ...] [--dry-run] [--json]` | v0.3 | Migrate existing MCP servers from Claude/Codex/Antigravity/etc. (strips env/header secrets & skips secret-bearing args/URLs) |
 | `mcpgear validate [--json]` | v0.1 | Validate trust root, mandatory bindings, gateway config, and catalog schema |
 | `mcpgear daemon start \| stop \| service-unit` | v0.1 / v0.3 | Run or stop `mcpgeard`, or print macOS `launchd` / Linux `systemd --user` unit templates |
 | `mcpgear proxy <server>` | v0.1 | Native stdio bridge invoked by coding agents over `data.sock` (auto-starts daemon if needed) |
-| `mcpgear sync [--dry-run] [--force <id>]` | v0.1 | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
+| `mcpgear sync [--repo <path>] [--dry-run] [--force <id>]` | v0.1 | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
 | `mcpgear adopt <id> --agent <agent>` | v0.1 | Explicitly transfer an unmanaged provider entry into `mcpgear` ownership |
-| `mcpgear status [--json]` | v0.1 | Show exposure mode, policy status, and daemon health |
+| `mcpgear status [--repo <path>] [--json]` | v0.1 | Show exposure mode, policy status, and daemon health |
 | `mcpgear brief [--for <agent>] [--server <id>] [--json \| --markdown]` | v0.1 | Emit sanitized, bounded healthy-MCP summary & child-agent handoff hints |
 | `mcpgear on <id>` / `off <id>` | v0.1 / v0.2 | Local toggle via `local.override.yaml` (`on` for non-public servers requires OS human presence) |
 | `mcpgear call <server> <tool> [--json \| --stdin \| --arg k=v]` | v0.1 / v0.2 | Invoke a Mode B tool (`--fields`, `--max-bytes`, `--compact`, `--envelope`, `--raw`, `--ticket`) |
-| `mcpgear rollback` / `uninstall` | v0.1 / v0.2 | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
+| `mcpgear rollback [--repo <path>]` / `uninstall` | v0.1 / v0.2 | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
 | `mcpgear doctor [--json]` | v0.1 | Verify daemon health, trust root, `.mcp.json` shadowing, foreign skills, and sandbox socket path |
 | `mcpgear auth login <id \| --all> [--headless]` / `status` / `revoke` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification + RFC 7009 revocation |
 | `mcpgear diff <id>` / `lock --approve <id> --key <ssh_key>` | v0.2 | Inspect upstream catalog drift and SSH-sign `locks/<id>.json` |

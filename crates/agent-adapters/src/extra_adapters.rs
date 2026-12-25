@@ -304,7 +304,7 @@ impl AgentAdapter for OpenCodeAdapter {
         sync_json_key(
             AgentKind::OpenCode,
             "mcp",
-            target_path,
+            target_path.into(),
             &ours,
             state,
             force_ids,
@@ -321,7 +321,7 @@ impl AgentAdapter for OpenCodeAdapter {
         sync_json_key(
             AgentKind::OpenCode,
             "mcp",
-            target_path,
+            target_path.into(),
             &BTreeMap::new(),
             state,
             &BTreeSet::new(),
@@ -448,6 +448,7 @@ mod tests {
         servers.insert(
             "playwright".into(),
             ResolvedServer {
+                native_intersect: None,
                 id: "playwright".into(),
                 description: "Browser".into(),
                 transport: TransportSpec::Stdio {

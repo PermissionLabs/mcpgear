@@ -1,4 +1,7 @@
+mod project;
 mod proxy;
+
+use project::cmd_project;
 
 use crate::proxy::cmd_proxy;
 use anyhow::{Context, Result, bail};
@@ -29,6 +32,10 @@ use mcpgear_auth::{
 };
 use mcpgear_core::approvals::{ApprovalsStore, TrustedReposStore};
 use mcpgear_core::config::*;
+use mcpgear_core::workspace::{
+    RepoPin, Workspace, load_profiles_map, load_machine_git_overlay, optional_policy,
+};
+use mcpgear_core::policy::{load_and_validate_machine_trust_root, resolve_for_workspace};
 use mcpgear_core::locks::{
     CatalogSnapshot, diff_catalogs, load_signed_lock, lockfile_path, save_signed_lock,
     sign_catalog_snapshot, verify_signed_lock,
@@ -215,6 +222,9 @@ enum Commands {
     },
     /// Add a new HTTP/OAuth2 or stdio MCP server in one step (auto-discovers OAuth 2.1; human-gated)
     Add {
+        /// Bind only to the Git checkout containing PATH (requires human approval)
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
         /// Server ID (^[a-z][a-z0-9-]{0,48}$, e.g. linear, playwright)
         server: String,
         /// Remote HTTPS/loopback URL, or stdio command + args after `--` (e.g. `mcpgear add linear https://mcp.linear.app/mcp` or `mcpgear add playwright -- npx -y @playwright/mcp@0.0.42`)
@@ -272,6 +282,9 @@ enum Commands {
     },
     /// Remove an MCP server cleanly from mcpgear.yaml and machine.toml bindings (human-gated)
     Remove {
+        /// Remove a checkout binding, never a global server
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
         /// Server ID to remove
         server: String,
         /// Also revoke (RFC 7009) and delete stored OAuth tokens for this server
@@ -355,6 +368,9 @@ enum Commands {
     Proxy { server: String },
     /// Enforce bindings/policy, 3-way merge native configs, and materialize Mode B skills
     Sync {
+        /// Sync only project entries in the Git checkout containing PATH
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         /// Target specific already-managed server IDs to resolve 3-way conflicts
@@ -371,6 +387,9 @@ enum Commands {
     },
     /// Show server exposure mode, policy status, and daemon health
     Status {
+        /// Inspect this Git checkout instead of the current working directory
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -491,6 +510,9 @@ enum Commands {
     Trust { repo_path: PathBuf },
     /// Cleanly remove all mcpgear-owned provider entries without touching unmanaged entries
     Rollback {
+        /// Remove only managed project entries in the checkout containing PATH
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -601,6 +623,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             force,
         } => cmd_init(&paths, &machine, trust_tier.into(), force).await,
         Commands::Add {
+            repo,
             server,
             target,
             credential_class,
@@ -630,6 +653,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
             cmd_add(
                 &paths,
+                repo.as_deref(),
                 &server,
                 &target,
                 credential_class.map(Into::into),
@@ -656,11 +680,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             .await
         }
         Commands::Remove {
+            repo,
             server,
             revoke,
             dry_run,
             json: as_json,
-        } => cmd_remove(&paths, &server, revoke, dry_run, as_json).await,
+        } => cmd_remove(&paths, &server, repo.as_deref(), revoke, dry_run, as_json).await,
         Commands::Import {
             from_agent,
             path,
@@ -797,12 +822,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         },
         Commands::Proxy { server } => cmd_proxy(&paths, &server).await,
         Commands::Sync {
+            repo,
             dry_run,
             force_ids,
             json: as_json,
-        } => cmd_sync(&paths, dry_run, force_ids, as_json).await,
+        } => match repo {
+            Some(path) => cmd_project(&paths, &path, dry_run, false, force_ids, as_json).await,
+            None => cmd_sync(&paths, dry_run, force_ids, as_json).await,
+        },
         Commands::Adopt { server, agent } => cmd_adopt(&paths, &server, agent),
-        Commands::Status { json: as_json } => cmd_status(&paths, as_json).await,
+        Commands::Status {
+            repo,
+            json: as_json,
+        } => cmd_status(&paths, repo.as_deref(), as_json).await,
         Commands::Brief {
             for_agent,
             server,
@@ -876,7 +908,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         },
         Commands::Profile { action } => cmd_profile(&paths, action).await,
         Commands::Trust { repo_path } => cmd_trust(&paths, &repo_path).await,
-        Commands::Rollback { dry_run } => cmd_rollback(&paths, dry_run, false).await,
+        Commands::Rollback { repo, dry_run } => match repo {
+            Some(path) => cmd_project(&paths, &path, dry_run, true, vec![], false).await,
+            None => cmd_rollback(&paths, dry_run, false).await,
+        },
         Commands::Uninstall { dry_run } => cmd_rollback(&paths, dry_run, true).await,
         Commands::Doctor { json: as_json } => cmd_doctor(&paths, as_json).await,
     }
@@ -1075,14 +1110,19 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let trust_res = validate_machine_trust_root(&machine, &paths.machine_toml, true);
     let catalog = paths.load_catalog()?;
     let quirks_ok = OAuthQuirkRegistry::load_builtin().is_ok();
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
 
     let resolved =
-        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+        resolve_for_workspace(&machine, &catalog, &profiles, &machine_ov, &local_ov, &current_workspace()?)?;
 
     let mut binding_errors = Vec::new();
+    for (id, spec) in &catalog.servers {
+        if spec.repo_only != machine.bindings.get(id).is_some_and(|b| b.repo.is_some()) {
+            binding_errors.push(format!("{id}: missing or inconsistent checkout binding"));
+        }
+    }
     if let Some(gw) = &machine.gateway
         && let Err(e) = mcpgear_core::policy::validate_gateway_hub_config(&machine, gw)
     {
@@ -1144,7 +1184,7 @@ async fn stop_daemon_if_running(paths: &McpgearPaths) -> Result<bool> {
     let sock = paths.data_socket();
     let status_res = tokio::time::timeout(
         std::time::Duration::from_millis(500),
-        send_daemon_request(&sock, &DaemonRequest::Status),
+        send_daemon_request(&sock, &DaemonRequest::Status { cwd: None }),
     )
     .await;
     let Ok(Ok(DaemonResponse::Status { data })) = status_res else {
@@ -1301,6 +1341,7 @@ async fn cmd_sync(
 ) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    project::check_global_targets(&machine)?;
     if !dry_run && !force_ids.is_empty() {
         let gate = HumanPresenceGate::from_machine(&machine);
         let outcome = verify_human_presence(
@@ -1320,8 +1361,8 @@ async fn cmd_sync(
         }
     }
     let catalog = paths.load_catalog()?;
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
 
     let resolved =
@@ -1500,8 +1541,8 @@ fn cmd_adopt(paths: &McpgearPaths, server: &str, agent: CliAdoptAgent) -> Result
     let machine = paths.load_machine_config()?;
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
     let catalog = paths.load_catalog()?;
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
     let resolved =
         resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
@@ -1644,10 +1685,37 @@ fn format_policy_status(val: &Value) -> String {
     val.to_string()
 }
 
-async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
+fn request_cwd() -> Result<Option<String>> {
+    std::env::current_dir()
+        .ok()
+        .map(|p| {
+            p.into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 cwd"))
+        })
+        .transpose()
+}
+
+fn current_workspace() -> Result<Workspace> {
+    Ok(Workspace::load(std::env::current_dir().ok().as_deref())?)
+}
+
+async fn cmd_status(paths: &McpgearPaths, repo: Option<&Path>, as_json: bool) -> Result<ExitCode> {
+    let cwd = match repo {
+        Some(path) => {
+            RepoPin::require(path)?;
+            Some(
+                path.canonicalize()?
+                    .to_str()
+                    .context("non-UTF-8 cwd")?
+                    .to_owned(),
+            )
+        }
+        None => request_cwd()?,
+    };
     let sock = paths.data_socket();
     if let Ok(DaemonResponse::Status { data }) =
-        send_daemon_request(&sock, &DaemonRequest::Status).await
+        send_daemon_request(&sock, &DaemonRequest::Status { cwd: cwd.clone() }).await
     {
         if as_json {
             println!("{}", serde_json::to_string_pretty(&data)?);
@@ -1661,8 +1729,9 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
             if let Some(arr) = data["servers"].as_array() {
                 for s in arr {
                     println!(
-                        "  - {:<16} expose={:<6} class={:<8} status={}",
+                        "  - {:<16} scope={:<6} expose={:<6} class={:<8} status={}",
                         s["id"].as_str().unwrap_or(""),
+                        s["scope"].as_str().unwrap_or("global"),
                         s["expose"].as_str().unwrap_or(""),
                         s["credential_class"].as_str().unwrap_or(""),
                         format_policy_status(&s["policy_status"])
@@ -1676,18 +1745,22 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     // Fallback offline static status
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
     let resolved =
-        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+        resolve_for_workspace(&machine, &catalog, &profiles, &machine_ov, &local_ov, &Workspace::load(cwd.as_deref().map(Path::new))?)?;
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "daemon": "stopped",
                 "machine_id": machine.machine_id,
-                "servers": resolved.values().collect::<Vec<_>>(),
+                "servers": resolved.values().map(|s| {
+                    let mut item = json!(s);
+                    item["scope"] = json!(machine.server_scope(&s.id));
+                    item
+                }).collect::<Vec<_>>(),
             }))?
         );
     } else {
@@ -1710,8 +1783,9 @@ async fn cmd_status(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
                 .unwrap_or_else(|| format!("{:?}", s.credential_class).to_ascii_lowercase());
             let status_val = serde_json::to_value(&s.status).unwrap_or(Value::Null);
             println!(
-                "  - {:<16} expose={:<6} class={:<8} status={}",
+                "  - {:<16} scope={:<6} expose={:<6} class={:<8} status={}",
                 s.id,
+                machine.server_scope(&s.id),
                 expose_str,
                 class_str,
                 format_policy_status(&status_val)
@@ -1734,6 +1808,7 @@ async fn cmd_brief(
     match send_daemon_request(
         &sock,
         &DaemonRequest::Brief {
+            cwd: request_cwd()?,
             for_agent,
             server,
             markdown: want_md,
@@ -1749,6 +1824,12 @@ async fn cmd_brief(
             }
             Ok(ExitCode::SUCCESS)
         }
+        Ok(DaemonResponse::Error {
+            exit_code, message, ..
+        }) => {
+            eprintln!("{message}");
+            Ok(ExitCode::from(exit_code as u8))
+        }
         Ok(other) => bail!("unexpected daemon response: {other:?}"),
         Err(e) => {
             eprintln!(
@@ -1763,9 +1844,22 @@ async fn cmd_brief(
 async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
+    let mut local_ov = load_local_override_strict(&paths.local_override_path())?;
+    let workspace = current_workspace()?;
+    if !resolve_for_workspace(
+        &machine,
+        &catalog,
+        &profiles,
+        &machine_ov,
+        &local_ov,
+        &workspace,
+    )?
+    .contains_key(server)
+    {
+        bail!("unknown server '{server}' in this workspace");
+    }
 
     if enable {
         // Compute EFFECTIVE credential class (incorporating machine.toml [bindings] & overlays,
@@ -1773,7 +1867,7 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
         let mut probe_ov = local_ov.clone();
         probe_ov.disabled.remove(server);
         let resolved =
-            resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &probe_ov, None)?;
+            resolve_for_workspace(&machine, &catalog, &profiles, &machine_ov, &probe_ov, &workspace)?;
         let effective_cc = resolved
             .get(server)
             .map(|s| s.credential_class)
@@ -1784,6 +1878,7 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
             match send_control_request(
                 &ctrl,
                 &ControlRequest::ServerToggle {
+                    cwd: request_cwd()?,
                     server: server.to_string(),
                     enable: true,
                 },
@@ -2059,9 +2154,7 @@ async fn cmd_call(
             Some("Run `mcpgear doctor` or start the daemon manually with `mcpgear daemon start`.".into()),
         ));
     }
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = request_cwd()?;
     let sock = paths.data_socket();
     let resp = match send_daemon_request_checked(
         &sock,
@@ -2281,9 +2374,7 @@ async fn cmd_call(
 
 async fn cmd_resources(paths: &McpgearPaths, server: &str, as_json: bool) -> Result<ExitCode> {
     let _ = ensure_daemon_running(paths).await;
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = request_cwd()?;
     match send_daemon_request(
         &paths.data_socket(),
         &DaemonRequest::ListResources {
@@ -2350,9 +2441,7 @@ async fn cmd_read(
         ));
     }
     let _ = ensure_daemon_running(paths).await;
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = request_cwd()?;
     let shape_opts = ShapingOptions {
         fields: None,
         max_bytes,
@@ -2535,6 +2624,14 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
 
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
+    let resolved_map = resolve_for_workspace(
+        &machine,
+        &catalog,
+        &load_profiles_map(&paths.config_dir)?,
+        &load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?,
+        &load_local_override_strict(&paths.local_override_path())?,
+        &current_workspace()?,
+    )?;
     let quirks = OAuthQuirkRegistry::load_builtin()?;
     let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
 
@@ -2544,10 +2641,15 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             let records = oauth_mgr.list_records().await?;
             let items: Vec<Value> = records
                 .iter()
-                .map(|r| {
-                    let matched_servers =
+                .filter_map(|r| {
+                    let mut matched_servers =
                         matched_servers_for_oauth_record(r, &records, &machine, &catalog);
-                    json!({
+                    let orphan = matched_servers.is_empty();
+                    matched_servers.retain(|id| resolved_map.contains_key(id));
+                    if !orphan && matched_servers.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
                         "servers": matched_servers,
                         "family_id": &r.family_id[..12.min(r.family_id.len())],
                         "generation": r.generation,
@@ -2559,7 +2661,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                         "has_refresh_token": r.refresh_token.is_some(),
                         "verified_subject": r.verified_subject,
                         "account_label": r.account_label,
-                    })
+                    }))
                 })
                 .collect();
             if as_json {
@@ -2638,7 +2740,9 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 catalog
                     .servers
                     .iter()
-                    .filter(|(_, s)| matches!(s.auth, AuthSpec::Oauth2 { .. }))
+                    .filter(|(id, s)| {
+                        resolved_map.contains_key(*id) && matches!(s.auth, AuthSpec::Oauth2 { .. })
+                    })
                     .map(|(k, _)| k.clone())
                     .collect()
             } else if let Some(s) = server {
@@ -2647,19 +2751,10 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
                 bail!("pass a <server> ID or --all");
             };
 
-            let profiles = load_profiles_map(&paths.config_dir);
-            let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
-            let local_ov = load_local_override_strict(&paths.local_override_path())?;
-            let resolved_map = resolve_effective_servers(
-                &machine,
-                &catalog,
-                &profiles,
-                &machine_ov,
-                &local_ov,
-                None,
-            )?;
-
             for srv_id in targets {
+                if !resolved_map.contains_key(&srv_id) {
+                    bail!("unknown server '{srv_id}' in this workspace");
+                }
                 let Some(spec) = catalog.servers.get(&srv_id) else {
                     bail!("unknown server '{srv_id}'");
                 };
@@ -2748,6 +2843,9 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
             Ok(ExitCode::SUCCESS)
         }
         AuthAction::Revoke { server } => {
+            if !resolved_map.contains_key(&server) {
+                bail!("unknown server '{server}' in this workspace");
+            }
             let revoked =
                 revoke_server_oauth_tokens_locked(paths, &oauth_mgr, &server, true).await?;
             println!(
@@ -2766,9 +2864,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
 async fn cmd_diff(paths: &McpgearPaths, server: &str, as_json: bool) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     let _ = ensure_daemon_running(paths).await;
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = request_cwd()?;
     let snap_resp = send_daemon_request(
         &paths.data_socket(),
         &DaemonRequest::SnapshotCatalog {
@@ -2852,9 +2948,7 @@ async fn cmd_lock_approve(
         return Ok(ExitCode::from(3));
     }
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .map(|p| p.display().to_string());
+    let cwd = request_cwd()?;
     let snap_resp = send_daemon_request(
         &paths.data_socket(),
         &DaemonRequest::SnapshotCatalog {
@@ -2955,11 +3049,11 @@ fn cmd_permissions_export(
 ) -> Result<ExitCode> {
     let machine = paths.load_machine_config()?;
     let catalog = paths.load_catalog()?;
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
     let servers =
-        resolve_effective_servers(&machine, &catalog, &profiles, &machine_ov, &local_ov, None)?;
+        resolve_for_workspace(&machine, &catalog, &profiles, &machine_ov, &local_ov, &current_workspace()?)?;
 
     let hook_path = write_hook
         .map(PathBuf::from)
@@ -3012,7 +3106,7 @@ async fn cmd_profile(paths: &McpgearPaths, action: ProfileAction) -> Result<Exit
         return Ok(ExitCode::from(3));
     }
 
-    let mut local_ov = load_yaml::<LocalOverride>(&paths.local_override_path()).unwrap_or_default();
+    let mut local_ov = load_local_override_strict(&paths.local_override_path())?;
     match action {
         ProfileAction::Use { profiles } => {
             local_ov.active_profiles = Some(profiles.into_iter().collect());
@@ -3199,8 +3293,11 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         }
         if let Ok(cwd) = std::env::current_dir()
             && let Ok(cat) = paths.load_catalog() {
-                let ids: BTreeSet<String> = cat.servers.keys().cloned().collect();
-                mcpjson_shadows = ClaudeAdapter::detect_mcpjson_shadows(&cwd, &ids);
+                let ids = cat.servers.iter().filter(|(id, s)| {
+                    !s.repo_only && !machine.bindings.get(*id).is_some_and(|b| b.repo.is_some())
+                }).map(|(id, _)| id.clone()).collect();
+                let root = RepoPin::find(&cwd)?.map_or(cwd, |r| r.root);
+                mcpjson_shadows = ClaudeAdapter::detect_mcpjson_shadows(&root, &ids);
             }
     }
 
@@ -3265,25 +3362,38 @@ fn cmd_codegen(
     let machine = paths.load_machine_config()?;
     validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
     let catalog = paths.load_catalog()?;
-    let profiles = load_profiles_map(&paths.config_dir);
-    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&paths.config_dir)?;
+    let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
-    let ws_ov = match std::env::current_dir() {
-        Ok(cwd) => load_workspace_overlay_strict(&cwd)?,
-        Err(_) => None,
-    };
-    let resolved = resolve_effective_servers(
+    let workspace = current_workspace()?;
+    let resolved = resolve_for_workspace(
         &machine,
         &catalog,
         &profiles,
         &machine_ov,
         &local_ov,
-        ws_ov.as_ref(),
+        &workspace,
     )?;
     let approvals = ApprovalsStore::load(&paths.approvals_path()).unwrap_or_default();
-    let out_dir = out_override
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paths.materialized_dir.join("sdk"));
+    let mut out_dir = paths.materialized_dir.join("sdk");
+    if let Some(repo) = &workspace.repo {
+        let scoped = paths
+            .materialized_dir
+            .join("repos")
+            .join(&repo.identity)
+            .join("sdk");
+        if scoped.exists()
+            || machine
+                .bindings
+                .values()
+                .any(|b| b.repo.as_ref() == Some(repo))
+        {
+            out_dir = scoped;
+        }
+    }
+    if let Some(dest) = out_override {
+        out_dir = dest.to_owned();
+    }
 
     let report = generate_sdk_wrappers(&resolved, &approvals, &out_dir, lang, filter_server)?;
     let missing_filter = filter_server.is_some() && report.written_files.is_empty();
@@ -3334,29 +3444,8 @@ fn cmd_codegen(
 }
 
 fn load_local_override_strict(path: &Path) -> Result<LocalOverride> {
-    if !path.exists() {
-        return Ok(LocalOverride::default());
-    }
-    load_yaml::<LocalOverride>(path)
+    optional_policy(path)
         .with_context(|| format!("invalid local.override.yaml at {}", path.display()))
-}
-
-fn load_workspace_overlay_strict(cwd: &Path) -> Result<Option<WorkspaceOverlay>> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut dir: Option<&Path> = Some(cwd);
-    while let Some(curr) = dir {
-        let candidate = curr.join(".mcpgear.yaml");
-        if candidate.exists() {
-            let parsed = load_yaml::<WorkspaceOverlay>(&candidate)
-                .with_context(|| format!("invalid workspace overlay {}", candidate.display()))?;
-            return Ok(Some(parsed));
-        }
-        if curr.join(".git").exists() || home.as_deref() == Some(curr) {
-            break;
-        }
-        dir = curr.parent();
-    }
-    Ok(None)
 }
 
 fn format_server_plan_detail(p: &ImportedServerPlan) -> String {
@@ -3862,6 +3951,7 @@ async fn finalize_add_after_oauth_login(
 #[allow(clippy::too_many_arguments)]
 async fn cmd_add(
     paths: &McpgearPaths,
+    repo: Option<&Path>,
     server: &str,
     target: &[String],
     explicit_class: Option<CredentialClass>,
@@ -3892,9 +3982,15 @@ async fn cmd_add(
         .transpose()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    let machine = paths.load_machine_config()?;
-    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    let (machine, _) = load_and_validate_machine_trust_root(&paths.machine_toml, true)?;
     let catalog = paths.load_catalog()?;
+    let repo = repo.map(RepoPin::require).transpose()?;
+    if let Some(pin) = &repo {
+        Workspace::load(Some(&pin.root))?;
+    }
+    if catalog.servers.contains_key(server) || machine.bindings.contains_key(server) {
+        bail!("server '{server}' already exists. IDs must be unique across all scopes");
+    }
 
     if sanitized_label.is_some() && (no_login || machine.headless) {
         bail!(
@@ -4222,6 +4318,12 @@ async fn cmd_add(
     };
     let mut plan =
         plan_add_server(&input, &catalog, &machine).map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(pin) = &repo {
+        plan.binding
+            .as_mut()
+            .context("missing server binding")?
+            .repo = Some(pin.clone());
+    }
     plan.notices.extend(extra_notices);
     let plans = vec![plan.clone()];
 
@@ -4242,7 +4344,10 @@ async fn cmd_add(
         Vec::new()
     };
 
-    let detail = format_server_plan_detail(&plan);
+    let mut detail = format_server_plan_detail(&plan);
+    if let Some(pin) = &repo {
+        detail = format!("checkout {} only, {detail}", pin.root.display());
+    }
     if !dry_run {
         if !as_json {
             if auto_discovered_oauth {
@@ -4364,6 +4469,9 @@ async fn cmd_add(
         (added, wrote)
     };
 
+    if !dry_run && added.is_empty() {
+        bail!("server '{server}' was registered concurrently. No changes applied");
+    }
     if wrote {
         let _ = stop_daemon_if_running(paths).await;
     }
@@ -4404,6 +4512,13 @@ async fn cmd_add(
         } else if is_oauth && no_login {
             println!("Authenticate when ready: `mcpgear auth login {server}`");
         }
+        if let Some(repo) = repo {
+            println!(
+                "From {}, preview with `mcpgear sync --repo . --dry-run`, then run `mcpgear sync --repo .`.",
+                repo.root.display()
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
         println!("Next steps:");
         println!("  1. `mcpgear sync --dry-run` (preview editor changes)");
         println!("  2. `mcpgear sync` (wire into enabled editors; if an unmanaged '{server}' already exists in an editor, run `mcpgear adopt {server} --agent all` first)");
@@ -4412,16 +4527,35 @@ async fn cmd_add(
     Ok(ExitCode::SUCCESS)
 }
 
+fn check_removal_scope(
+    machine: &MachineConfig,
+    catalog: &CatalogConfig,
+    server: &str,
+    selected: Option<&RepoPin>,
+) -> Result<()> {
+    let pinned = machine.bindings.get(server).and_then(|b| b.repo.as_ref());
+    if pinned != selected
+        || (pinned.is_none() && catalog.servers.get(server).is_some_and(|s| s.repo_only))
+    {
+        bail!(
+            "server '{server}' does not belong to the requested scope. Use --repo for a checkout binding"
+        );
+    }
+    Ok(())
+}
+
 async fn remove_server_and_revoke_oauth_locked(
     paths: &McpgearPaths,
+    repo: Option<&RepoPin>,
     server: &str,
     revoke: bool,
     enforce_root_ownership: bool,
 ) -> Result<(mcpgear_agent_adapters::import::RemoveServerReport, bool)> {
     let config_lock = lock_config_files(&paths.machine_toml).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let fresh_machine = paths.load_machine_config()?;
-    validate_machine_trust_root(&fresh_machine, &paths.machine_toml, enforce_root_ownership)?;
+    let (fresh_machine, _) =
+        load_and_validate_machine_trust_root(&paths.machine_toml, enforce_root_ownership)?;
     let fresh_catalog = paths.load_catalog()?;
+    check_removal_scope(&fresh_machine, &fresh_catalog, server, repo)?;
 
     if !fresh_catalog.servers.contains_key(server) && !fresh_machine.bindings.contains_key(server) {
         drop(config_lock);
@@ -4501,12 +4635,29 @@ async fn remove_server_and_revoke_oauth_locked(
 async fn cmd_remove(
     paths: &McpgearPaths,
     server: &str,
+    repo: Option<&Path>,
     revoke: bool,
     dry_run: bool,
     as_json: bool,
 ) -> Result<ExitCode> {
-    let machine = paths.load_machine_config()?;
-    validate_machine_trust_root(&machine, &paths.machine_toml, true)?;
+    let (machine, _) = load_and_validate_machine_trust_root(&paths.machine_toml, true)?;
+
+    // A moved/deleted checkout can still be unregistered using its original absolute
+    // pathname. This only removes the old grant and never transfers it.
+    let repo = repo
+        .map(|path| {
+            if let Some(pin) = machine.bindings.get(server).and_then(|b| b.repo.as_ref())
+                && path == pin.root
+            {
+                return Ok(pin.clone());
+            }
+            RepoPin::require(path)
+        })
+        .transpose()?;
+    check_removal_scope(&machine, &paths.load_catalog()?, server, repo.as_ref())?;
+    let scope = repo
+        .as_ref()
+        .map_or_else(|| "global".to_string(), |r| r.root.display().to_string());
 
     // Dry-run check first so non-existent server fails closed before prompting Touch ID.
     let preview = remove_server_from_configs(
@@ -4524,7 +4675,7 @@ async fn cmd_remove(
                 preview.removed_from_catalog, preview.removed_from_bindings
             );
         }
-        let digest = sha256_bytes(format!("remove:{server}:revoke={revoke}").as_bytes());
+        let digest = sha256_bytes(format!("remove:{server}:revoke={revoke}:{repo:?}").as_bytes());
         let gate = HumanPresenceGate::from_machine(&machine);
         let outcome = verify_human_presence(
             &gate,
@@ -4532,7 +4683,7 @@ async fn cmd_remove(
                 operation: "remove".into(),
                 server: server.to_string(),
                 summary: format!(
-                    "remove '{server}' from machine.toml & mcpgear.yaml (revoke_oauth={revoke})"
+                    "remove '{server}' ({scope}) from machine.toml & mcpgear.yaml (revoke_oauth={revoke})"
                 ),
                 args_sha256: digest,
             },
@@ -4557,7 +4708,7 @@ async fn cmd_remove(
             false,
         )
     } else {
-        remove_server_and_revoke_oauth_locked(paths, server, revoke, true).await?
+        remove_server_and_revoke_oauth_locked(paths, repo.as_ref(), server, revoke, true).await?
     };
 
     if report.wrote {
@@ -4585,7 +4736,15 @@ async fn cmd_remove(
             "Removed '{server}' (catalog={}, binding={}, revoked_oauth={revoked}).",
             report.removed_from_catalog, report.removed_from_bindings
         );
-        println!("Next step: run `mcpgear sync` to remove managed proxy entries from your editors.");
+        if repo.is_some() {
+            println!(
+                "Run `mcpgear sync --repo .` from the original checkout to remove managed entries."
+            );
+        } else {
+            println!(
+                "Next step: run `mcpgear sync` to remove managed proxy entries from your editors."
+            );
+        }
     }
 
     Ok(ExitCode::SUCCESS)
@@ -4832,31 +4991,6 @@ async fn cmd_import(
     }
 
     Ok(ExitCode::SUCCESS)
-}
-
-fn load_profiles_map(config_dir: &Path) -> BTreeMap<String, ProfileConfig> {
-    let mut map = BTreeMap::new();
-    let dir = config_dir.join("profiles");
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("yaml")
-                && let (Some(stem), Ok(prof)) = (
-                    p.file_stem().and_then(|s| s.to_str()),
-                    load_yaml::<ProfileConfig>(&p),
-                ) {
-                    map.insert(stem.to_string(), prof);
-                }
-        }
-    }
-    map
-}
-
-fn load_machine_git_overlay(config_dir: &Path, machine_id: &str) -> MachineGitOverlay {
-    let p = config_dir
-        .join("machines")
-        .join(format!("{machine_id}.yaml"));
-    load_yaml(&p).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -5150,6 +5284,7 @@ mod tests {
             bindings.insert(
                 name.into(),
                 ServerBinding {
+                    repo: None,
                     credential_class: CredentialClass::Personal,
                     canonical_origin: Some("https://mcp.expo.dev".into()),
                     resource: Some(resource.into()),
@@ -5167,6 +5302,7 @@ mod tests {
         bindings.insert(
             "srv-stdio".into(),
             ServerBinding {
+                repo: None,
                 credential_class: CredentialClass::Dev,
                 canonical_origin: None,
                 resource: None,
@@ -5205,6 +5341,7 @@ mod tests {
         servers.insert(
             "srv-dcr".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Unpinned DCR".into(),
                 transport: TransportSpec::Http {
                     url: resource.into(),
@@ -5228,6 +5365,7 @@ mod tests {
         servers.insert(
             "srv-cimd".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Pinned CIMD".into(),
                 transport: TransportSpec::Http {
                     url: resource.into(),
@@ -5251,6 +5389,7 @@ mod tests {
         servers.insert(
             "srv-stdio".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Non-OAuth stdio".into(),
                 transport: TransportSpec::Stdio {
                     command: "/bin/echo".into(),
@@ -5396,6 +5535,7 @@ mod tests {
         conflicting_catalog.servers.insert(
             "srv-cimd".into(),
             ServerSpec {
+                repo_only: false,
                 description: "Conflicting sibling".into(),
                 transport: TransportSpec::Http {
                     url: resource.into(),
@@ -5578,7 +5718,7 @@ mod tests {
 
         let paths_rem = paths.clone();
         let rem_handle = tokio::spawn(async move {
-            remove_server_and_revoke_oauth_locked(&paths_rem, "expo", true, false).await
+            remove_server_and_revoke_oauth_locked(&paths_rem, None, "expo", true, false).await
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -5732,7 +5872,7 @@ mod tests {
         // Part 1: Concurrent re-add MUST block until in-flight RFC 7009 provider revoke finishes under `config_lock`.
         let paths_rem = paths.clone();
         let rem_handle = tokio::spawn(async move {
-            remove_server_and_revoke_oauth_locked(&paths_rem, "expo", true, false).await
+            remove_server_and_revoke_oauth_locked(&paths_rem, None, "expo", true, false).await
         });
         revoke_started_rx.wait_for(|v| *v).await.unwrap();
         assert!(
@@ -5787,7 +5927,7 @@ mod tests {
             let orig_mode = std::fs::metadata(&config_dir).unwrap().permissions();
             std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
             let err_res =
-                remove_server_and_revoke_oauth_locked(&paths, "expo", true, false).await;
+                remove_server_and_revoke_oauth_locked(&paths, None, "expo", true, false).await;
             std::fs::set_permissions(&config_dir, orig_mode).unwrap();
             assert!(
                 err_res.is_err(),
@@ -5805,7 +5945,7 @@ mod tests {
 
             let hits_before_retry = revoke_hits.load(Ordering::SeqCst);
             let (retry_report, retry_revoked) =
-                remove_server_and_revoke_oauth_locked(&paths, "expo", true, false)
+                remove_server_and_revoke_oauth_locked(&paths, None, "expo", true, false)
                     .await
                     .unwrap();
             assert!(
@@ -5984,7 +6124,7 @@ mod tests {
         .unwrap();
         assert_eq!(committed_pre.generation, 1);
 
-        let (rem_rep, rem_rev) = remove_server_and_revoke_oauth_locked(&paths, "expo", true, false)
+        let (rem_rep, rem_rev) = remove_server_and_revoke_oauth_locked(&paths, None, "expo", true, false)
             .await
             .unwrap();
         assert!(rem_rep.wrote && rem_rev);
@@ -6098,7 +6238,7 @@ mod tests {
         .await
         .unwrap();
         let (dcr_rem_rep, dcr_rem_rev) =
-            remove_server_and_revoke_oauth_locked(&paths, "dcr-srv", true, false)
+            remove_server_and_revoke_oauth_locked(&paths, None, "dcr-srv", true, false)
                 .await
                 .unwrap();
         assert!(dcr_rem_rep.wrote && dcr_rem_rev);

@@ -1162,6 +1162,7 @@ fn plan_from_json_entry(
 
 fn empty_binding(class: CredentialClass) -> ServerBinding {
     ServerBinding {
+        repo: None,
         credential_class: class,
         canonical_origin: None,
         resource: None,
@@ -1501,6 +1502,12 @@ pub fn apply_import_plans_locked(
             CredentialClass::Prod => "prod",
         };
         bt["credential_class"] = toml_edit::value(class_str);
+        if let Some(repo) = &binding.repo {
+            let mut pin = toml_edit::Table::new();
+            pin["root"] = toml_edit::value(repo.root.to_str().ok_or("invalid repository path")?);
+            pin["identity"] = toml_edit::value(repo.identity.as_str());
+            bt["repo"] = toml_edit::Item::Table(pin);
+        }
         if let Some(origin) = &binding.canonical_origin {
             bt["canonical_origin"] = toml_edit::value(origin.as_str());
         }
@@ -1543,6 +1550,7 @@ pub fn apply_import_plans_locked(
         next_catalog.servers.insert(
             p.id.clone(),
             ServerSpec {
+                repo_only: binding.repo.is_some(),
                 description: format!("Imported MCP server '{}'", p.id),
                 transport: transport.clone(),
                 auth: p.auth.clone().unwrap_or(AuthSpec::None),

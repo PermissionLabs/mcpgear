@@ -16,6 +16,7 @@ use mcpgear_auth::{
 };
 use mcpgear_core::approvals::{ApprovalsStore, CachedServerCatalog, CachedTool};
 use mcpgear_core::config::*;
+use mcpgear_core::workspace::{Workspace, load_profiles_map, load_machine_git_overlay, optional_policy};
 use mcpgear_core::locks::{
     CatalogSnapshot, IntegrityVerdict, LockedPrompt, LockedResource, LockedTool, SignedCatalogLock,
     ToolAnnotations, ToolRiskTier, classify_tool_risk, evaluate_catalog_integrity,
@@ -24,7 +25,7 @@ use mcpgear_core::locks::{
 use mcpgear_core::merge::{atomic_write_preserving_symlink, sha256_bytes};
 use mcpgear_core::policy::{
     ResolvedServer, ServerPolicyStatus, is_safe_tool_name, load_and_validate_machine_trust_root,
-    resolve_effective_servers, sanitize_single_line_description, validate_cimd_url,
+    resolve_for_workspace, sanitize_single_line_description, validate_cimd_url,
     validate_oauth_client_id,
 };
 use mcpgear_core::redact::{RedactChannel, SecretScrubber};
@@ -141,17 +142,14 @@ impl DaemonState {
     /// `local.override.yaml` (fails closed if malformed!) + workspace overlay.
     fn resolve_servers(&self, cwd: Option<&str>) -> Result<BTreeMap<String, ResolvedServer>, String> {
         let local_override = load_local_override(&self.cfg.paths.local_override_path())?;
-        let ws_overlay = match cwd {
-            Some(c) => load_workspace_overlay(Path::new(c))?,
-            None => None,
-        };
-        resolve_effective_servers(
+        let workspace = Workspace::load(cwd.map(Path::new)).map_err(|e| e.to_string())?;
+        resolve_for_workspace(
             &self.machine,
             &self.catalog,
             &self.profiles,
             &self.machine_overlay,
             &local_override,
-            ws_overlay.as_ref(),
+            &workspace,
         )
         .map_err(|e| e.to_string())
     }
@@ -433,10 +431,9 @@ impl DaemonState {
         lock_digest: Option<&str>,
     ) -> String {
         let local_bytes = std::fs::read(self.cfg.paths.local_override_path()).unwrap_or_default();
-        let ws_bytes = cwd
-            .and_then(|c| find_workspace_overlay_path(Path::new(c)))
-            .and_then(|p| std::fs::read(p).ok())
-            .unwrap_or_default();
+        // Bind tickets to the workspace and the complete effective policy, including
+        // all nested overlays. A ticket from another checkout must not be replayed.
+        let ws_bytes = serde_json::to_vec(&(cwd, srv)).expect("serializable resolved policy");
         let combined = format!(
             "{}:{}:{}:{}:{}",
             self.machine_hash,
@@ -1153,8 +1150,8 @@ pub async fn run_daemon(
     let machine_hash = sha256_bytes(&machine_bytes);
 
     let catalog = cfg.paths.load_catalog()?;
-    let profiles = load_all_profiles(&cfg.paths.config_dir);
-    let machine_overlay = load_machine_overlay(&cfg.paths.config_dir, &machine.machine_id);
+    let profiles = load_profiles_map(&cfg.paths.config_dir)?;
+    let machine_overlay = load_machine_git_overlay(&cfg.paths.config_dir, &machine.machine_id)?;
     let approvals = ApprovalsStore::load(&cfg.paths.approvals_path()).unwrap_or_default();
     let oauth = OAuthFamilyManager::new(cfg.paths.oauth_tokens_path())?;
     let presence = HumanPresenceGate::from_machine(&machine);
@@ -1441,8 +1438,23 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
             )
             .await?;
         }
-        DaemonRequest::Status => {
-            let resolved = state.resolve_servers(None).unwrap_or_default();
+        DaemonRequest::Status { cwd } => {
+            let resolved = match state.resolve_servers(cwd.as_deref()) {
+                Ok(map) => map,
+                Err(message) if cwd.is_some() => {
+                    return write_frame(
+                        &mut stream,
+                        &DaemonResponse::Error {
+                            exit_code: 3,
+                            message,
+                            hint: None,
+                        },
+                    )
+                    .await;
+                }
+                // Keep the context-free process control query available for daemon stop.
+                Err(_) => BTreeMap::new(),
+            };
             let breakers = state.breakers.lock().await;
             let short_warnings = state.scrubber.read().await.short_secret_warnings().to_vec();
             let mut items = Vec::new();
@@ -1450,6 +1462,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
                 let degraded = breakers.get(&srv.id);
                 items.push(json!({
                     "id": srv.id,
+                    "scope": state.machine.server_scope(&srv.id),
                     "expose": srv.expose,
                     "credential_class": srv.credential_class,
                     "policy_status": srv.status,
@@ -1468,11 +1481,27 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
             write_frame(&mut stream, &DaemonResponse::Status { data }).await?;
         }
         DaemonRequest::Brief {
+            cwd,
             for_agent,
             server,
             markdown,
         } => {
-            let (content, data) = build_brief(&state, for_agent, server.as_deref(), markdown).await;
+            let resolved = match state.resolve_servers(cwd.as_deref()) {
+                Ok(map) => map,
+                Err(message) => {
+                    return write_frame(
+                        &mut stream,
+                        &DaemonResponse::Error {
+                            exit_code: 3,
+                            message,
+                            hint: None,
+                        },
+                    )
+                    .await;
+                }
+            };
+            let (content, data) =
+                build_brief(&state, &resolved, for_agent, server.as_deref(), markdown).await;
             write_frame(&mut stream, &DaemonResponse::Brief { content, data }).await?;
         }
         DaemonRequest::CallTool {
@@ -1506,7 +1535,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
             let resp = handle_snapshot_catalog(&state, cwd.as_deref(), &server).await;
             write_frame(&mut stream, &resp).await?;
         }
-        DaemonRequest::ProxyAttach { server } => {
+        DaemonRequest::ProxyAttach { server, cwd } => {
             write_frame(
                 &mut stream,
                 &DaemonResponse::ProxyReady {
@@ -1514,7 +1543,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
                 },
             )
             .await?;
-            handle_native_proxy_stream(stream, state, peer_pid, &server).await?;
+            handle_native_proxy_stream(stream, state, peer_pid, &server, cwd.as_deref()).await?;
         }
     }
 
@@ -1628,8 +1657,12 @@ async fn handle_control_client(
                 }
             }
         }
-        ControlRequest::ServerToggle { server, enable } => {
-            let resolved = state.resolve_servers(None).unwrap_or_default();
+        ControlRequest::ServerToggle {
+            server,
+            enable,
+            cwd,
+        } => {
+            let resolved = state.resolve_servers(cwd.as_deref()).unwrap_or_default();
             let Some(srv) = resolved.get(&server) else {
                 write_frame(
                     &mut stream,
@@ -1734,11 +1767,11 @@ async fn handle_control_client(
 /// Builds a sanitized, prompt-injection-safe, zero-probing orchestrator handoff brief (~2 KB cap).
 async fn build_brief(
     state: &DaemonState,
+    resolved: &BTreeMap<String, ResolvedServer>,
     for_agent: Option<AgentKind>,
     filter_server: Option<&str>,
     markdown: bool,
 ) -> (String, Value) {
-    let resolved = state.resolve_servers(None).unwrap_or_default();
     let breakers = state.breakers.lock().await;
     let gen_hash = &state.machine_hash[..state.machine_hash.len().min(10)];
 
@@ -1791,6 +1824,7 @@ async fn build_brief(
 
         entries.push(json!({
             "id": srv.id,
+            "scope": state.machine.server_scope(&srv.id),
             "expose": srv.expose,
             "health": health,
             "description": srv.description,
@@ -1981,7 +2015,7 @@ async fn handle_mode_b_call(
 
     // Basic argument object validation before dispatch (exit 2 guarantees zero dispatch)
     if !arguments.is_object() {
-        let hint = build_minimal_schema_hint(state, server_id, tool_name).await;
+        let hint = build_minimal_schema_hint(state, srv, tool_name).await;
         let scrubber = state.scrubber.read().await;
         append_audit_event(
             &state.cfg.paths.audit_log_path(),
@@ -2006,7 +2040,7 @@ async fn handle_mode_b_call(
         check_required_schema_fields(state, server_id, &srv.descriptor_sha256, tool_name, &arguments)
             .await
     {
-        let hint = build_minimal_schema_hint(state, server_id, tool_name).await;
+        let hint = build_minimal_schema_hint(state, srv, tool_name).await;
         let scrubber = state.scrubber.read().await;
         append_audit_event(
             &state.cfg.paths.audit_log_path(),
@@ -2408,13 +2442,15 @@ async fn check_required_schema_fields(
 
 async fn build_minimal_schema_hint(
     state: &DaemonState,
-    server_id: &str,
+    srv: &ResolvedServer,
     tool_name: &str,
 ) -> String {
+    let server_id = &srv.id;
     let approvals = state.approvals.lock().await;
     if let Some(tool) = approvals
         .servers
         .get(server_id)
+        .filter(|s| s.descriptor_sha256 == srv.descriptor_sha256)
         .and_then(|s| s.tools.iter().find(|t| t.name == tool_name))
     {
         let raw = serde_json::to_string(&tool.input_schema).unwrap_or_else(|_| "{}".into());
@@ -2653,7 +2689,7 @@ async fn pre_dispatch_gate_after_live_snapshot(
             .map(ToString::to_string)
             .collect();
         if !missing.is_empty() {
-            let hint = build_minimal_schema_hint(state, server_id, tool_name).await;
+            let hint = build_minimal_schema_hint(state, srv, tool_name).await;
             let scrubber = state.scrubber.read().await;
             append_audit_event(
                 &state.cfg.paths.audit_log_path(),
@@ -3302,8 +3338,9 @@ enum NativeUpstream {
 async fn connect_native_upstream(
     state: &DaemonState,
     server_id: &str,
+    cwd: Option<&str>,
 ) -> (Option<ResolvedServer>, NativeUpstream) {
-    let resolved = state.resolve_servers(None).unwrap_or_default();
+    let resolved = state.resolve_servers(cwd).unwrap_or_default();
     let srv = resolved.get(server_id).cloned();
 
     // CRITICAL: Only `ExposeMode::Native | Both` servers may attach via `mcpgear proxy`!
@@ -3432,16 +3469,8 @@ async fn connect_native_upstream(
                 }
             }
         }
-        _ => {
-            state.breakers.lock().await.mark_degraded(
-                server_id,
-                "policy_blocked",
-                format!(
-                    "Server '{server_id}' is disabled, folder-only, or blocked by machine.toml policy."
-                ),
-            );
-            NativeUpstream::Degraded
-        }
+        // Workspace policy is request-local. Do not poison a different project's health.
+        _ => NativeUpstream::Degraded,
     };
 
     (srv, upstream)
@@ -3480,6 +3509,7 @@ async fn refresh_http_session_token(
 async fn recover_from_unauthorized(
     state: &DaemonState,
     server_id: &str,
+    cwd: Option<&str>,
     err: &TransportError,
     srv: &mut Option<ResolvedServer>,
     upstream: &mut NativeUpstream,
@@ -3512,7 +3542,7 @@ async fn recover_from_unauthorized(
         return false;
     }
     // The new token is stored now, so a normal connect picks it up (and marks the breaker).
-    (*srv, *upstream) = connect_native_upstream(state, server_id).await;
+    (*srv, *upstream) = connect_native_upstream(state, server_id, cwd).await;
     matches!(upstream, NativeUpstream::Http(_))
 }
 
@@ -3521,6 +3551,7 @@ async fn recover_from_unauthorized(
 async fn fetch_live_snapshot_native(
     state: &DaemonState,
     server_id: &str,
+    cwd: Option<&str>,
     current: &ResolvedServer,
     srv: &mut Option<ResolvedServer>,
     upstream: &mut NativeUpstream,
@@ -3545,7 +3576,7 @@ async fn fetch_live_snapshot_native(
         Ok(snap) => return Some(Ok(snap)),
         Err(e) => e,
     };
-    if recover_from_unauthorized(state, server_id, &err, srv, upstream, last_forced).await
+    if recover_from_unauthorized(state, server_id, cwd, &err, srv, upstream, last_forced).await
         && let NativeUpstream::Http(http) = upstream
     {
         return Some(fetch_live_snapshot_http(http, current, state).await);
@@ -3560,8 +3591,9 @@ async fn handle_native_proxy_stream(
     state: Arc<DaemonState>,
     peer_pid: Option<i32>,
     server_id: &str,
+    cwd: Option<&str>,
 ) -> std::io::Result<()> {
-    let (mut srv, mut upstream) = connect_native_upstream(&state, server_id).await;
+    let (mut srv, mut upstream) = connect_native_upstream(&state, server_id, cwd).await;
     let mut last_forced_refresh: Option<Instant> = None;
 
     let (read_half, mut write_half) = stream.into_split();
@@ -3642,7 +3674,7 @@ async fn handle_native_proxy_stream(
             "tools/list" => {
                 // Re-evaluate live policy on every tools/list
                 let current_srv = state
-                    .resolve_servers(None)
+                    .resolve_servers(cwd)
                     .ok()
                     .and_then(|m| m.get(server_id).cloned());
                 let native_permitted = current_srv
@@ -3659,6 +3691,7 @@ async fn handle_native_proxy_stream(
                     let live_snap = fetch_live_snapshot_native(
                         &state,
                         server_id,
+                        cwd,
                         s,
                         &mut srv,
                         &mut upstream,
@@ -3769,11 +3802,20 @@ async fn handle_native_proxy_stream(
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                if tool_name == MCPGEAR_HEALTH_TOOL_NAME {
+                if tool_name == MCPGEAR_HEALTH_TOOL_NAME
+                    && !state
+                        .resolve_servers(cwd)
+                        .ok()
+                        .and_then(|m| m.get(server_id).cloned())
+                        .is_some_and(|s| s.is_active() && s.supports_native())
+                {
+                    JsonRpcResponse::err(req_id, -32003, "server blocked by policy", None)
+                } else if tool_name == MCPGEAR_HEALTH_TOOL_NAME {
                     let (allowed_probe, retry_after_s) =
                         state.breakers.lock().await.allow_probe(server_id);
                     if allowed_probe && matches!(upstream, NativeUpstream::Degraded) {
-                        let (next_srv, next_up) = connect_native_upstream(&state, server_id).await;
+                        let (next_srv, next_up) =
+                            connect_native_upstream(&state, server_id, cwd).await;
                         srv = next_srv;
                         upstream = next_up;
                     }
@@ -3793,7 +3835,7 @@ async fn handle_native_proxy_stream(
                 } else {
                     // Re-check live policy (including `local.override.yaml` revocations, `confirm_tools`,
                     // signed `locks/<server>.json` integrity, and signed `destructiveHint`!)
-                    let current = state.resolve_servers(None).unwrap_or_default();
+                    let current = state.resolve_servers(cwd).unwrap_or_default();
                     let current_srv = current.get(server_id);
                     let allowed = current_srv.is_some_and(|s| s.is_native_tool_allowed(tool_name));
                     if !allowed {
@@ -3816,6 +3858,7 @@ async fn handle_native_proxy_stream(
                         let live_snap_res = fetch_live_snapshot_native(
                             &state,
                             server_id,
+                            cwd,
                             s,
                             &mut srv,
                             &mut upstream,
@@ -3972,7 +4015,7 @@ async fn handle_native_proxy_stream(
                                     &state.cfg.paths.audit_log_path(),
                                     &scrubber,
                                     peer_pid,
-                                    None,
+                                    cwd,
                                     "native",
                                     server_id,
                                     tool_name,
@@ -3991,6 +4034,7 @@ async fn handle_native_proxy_stream(
                                 let recovered = recover_from_unauthorized(
                                     &state,
                                     server_id,
+                                    cwd,
                                     &e,
                                     &mut srv,
                                     &mut upstream,
@@ -4037,7 +4081,7 @@ async fn handle_native_proxy_stream(
                                     &state.cfg.paths.audit_log_path(),
                                     &scrubber,
                                     peer_pid,
-                                    None,
+                                    cwd,
                                     "native",
                                     server_id,
                                     tool_name,
@@ -4078,95 +4122,11 @@ async fn handle_native_proxy_stream(
     Ok(())
 }
 
-fn load_all_profiles(config_dir: &Path) -> BTreeMap<String, ProfileConfig> {
-    let mut map = BTreeMap::new();
-    let dir = config_dir.join("profiles");
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("yaml")
-                && let (Some(stem), Ok(prof)) = (
-                    p.file_stem().and_then(|s| s.to_str()),
-                    load_yaml::<ProfileConfig>(&p),
-                )
-            {
-                map.insert(stem.to_string(), prof);
-            }
-        }
-    }
-    map
-}
-
-fn load_machine_overlay(config_dir: &Path, machine_id: &str) -> MachineGitOverlay {
-    let p = config_dir
-        .join("machines")
-        .join(format!("{machine_id}.yaml"));
-    load_yaml(&p).unwrap_or_default()
-}
-
 /// Fails closed if `local.override.yaml` exists on disk but cannot be parsed
 /// (prevents malformed file from silently re-enabling previously disabled servers).
 fn load_local_override(path: &Path) -> Result<LocalOverride, String> {
-    if !path.exists() {
-        return Ok(LocalOverride::default());
-    }
-    load_yaml(path).map_err(|e| format!("invalid local.override.yaml at {}: {e}", path.display()))
-}
-
-fn find_workspace_overlay_path(cwd: &Path) -> Option<std::path::PathBuf> {
-    let home = dirs::home_dir();
-    let mut dir: Option<&Path> = Some(cwd);
-    while let Some(curr) = dir {
-        let candidate = curr.join(".mcpgear.yaml");
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        if curr.join(".git").exists() {
-            break;
-        }
-        if let Some(h) = &home
-            && curr == h.as_path()
-        {
-            break;
-        }
-        dir = curr.parent();
-    }
-    None
-}
-
-/// Walks upward from `cwd` stopping at `.git` or `$HOME` (never `/tmp` or `/`), verifies
-/// daemon UID ownership, and fails closed if a present `.mcpgear.yaml` cannot be parsed.
-fn load_workspace_overlay(cwd: &Path) -> Result<Option<WorkspaceOverlay>, String> {
-    let home = dirs::home_dir();
-    let mut dir: Option<&Path> = Some(cwd);
-    while let Some(curr) = dir {
-        let candidate = curr.join(".mcpgear.yaml");
-        if candidate.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let meta = std::fs::symlink_metadata(&candidate).map_err(|e| e.to_string())?;
-                let my_uid = unsafe { libc::geteuid() };
-                if !meta.is_file() || meta.uid() != my_uid {
-                    return Err(format!(
-                        "refusing untrusted workspace overlay {} (wrong file type or uid)",
-                        candidate.display()
-                    ));
-                }
-            }
-            let parsed = load_yaml::<WorkspaceOverlay>(&candidate)
-                .map_err(|e| format!("invalid workspace overlay {}: {e}", candidate.display()))?;
-            return Ok(Some(parsed));
-        }
-        if curr.join(".git").exists() {
-            break;
-        }
-        if home.as_deref() == Some(curr) {
-            break;
-        }
-        dir = curr.parent();
-    }
-    Ok(None)
+    optional_policy(path)
+        .map_err(|e| format!("invalid local.override.yaml at {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -4413,6 +4373,7 @@ servers:
             write_frame(
                 &mut pstream,
                 &DaemonRequest::ProxyAttach {
+                    cwd: None,
                     server: "mock-srv".into(),
                 },
             )
@@ -4478,6 +4439,7 @@ servers:
         write_frame(
             &mut pstream,
             &DaemonRequest::ProxyAttach {
+                cwd: None,
                 server: "broken-srv".into(),
             },
         )
@@ -4715,6 +4677,7 @@ servers:
             write_frame(
                 &mut pstream,
                 &DaemonRequest::ProxyAttach {
+                    cwd: None,
                     server: "both-srv".into(),
                 },
             )
@@ -5368,6 +5331,7 @@ servers:
         write_frame(
             &mut pstream1,
             &DaemonRequest::ProxyAttach {
+                cwd: None,
                 server: "expo-demo".into(),
             },
         )
@@ -5400,6 +5364,7 @@ servers:
         let brief_resp = send_daemon_request(
             &sock,
             &DaemonRequest::Brief {
+                cwd: None,
                 for_agent: None,
                 server: None,
                 markdown: true,
@@ -5420,6 +5385,7 @@ servers:
         write_frame(
             &mut pstream2,
             &DaemonRequest::ProxyAttach {
+                cwd: None,
                 server: "locked-srv".into(),
             },
         )
@@ -5448,6 +5414,7 @@ servers:
         write_frame(
             &mut pstream3,
             &DaemonRequest::ProxyAttach {
+                cwd: None,
                 server: "expo-cimd".into(),
             },
         )
@@ -5756,6 +5723,7 @@ servers:
         async fn connect(&self) -> ProxyClient {
             let mut stream = UnixStream::connect(&self.sock).await.unwrap();
             let attach = DaemonRequest::ProxyAttach {
+                cwd: None,
                 server: "mock".into(),
             };
             write_frame(&mut stream, &attach).await.unwrap();

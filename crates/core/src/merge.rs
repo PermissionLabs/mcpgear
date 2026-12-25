@@ -120,7 +120,7 @@ pub fn three_way_merge_map(
                     id: key.to_string(),
                 });
             }
-            (Some(_), None, Some(o_val)) => {
+            (Some(b_val), None, Some(o_val)) => {
                 if forced {
                     merged.insert(key.to_string(), o_val.clone());
                     next_owned.insert(key.to_string(), o_val.clone());
@@ -128,6 +128,8 @@ pub fn three_way_merge_map(
                         id: key.to_string(),
                     });
                 } else {
+                    // Keep the base so the next sync still recognizes a user deletion.
+                    next_owned.insert(key.to_string(), b_val.clone());
                     changes.push(MergeChange::PreserveExternalDelete {
                         id: key.to_string(),
                     });

@@ -277,6 +277,7 @@ mod tests {
         bindings.insert(
             "demo".into(),
             ServerBinding {
+                repo: None,
                 credential_class: CredentialClass::Dev,
                 canonical_origin: Some("https://demo.example".into()),
                 resource: None,

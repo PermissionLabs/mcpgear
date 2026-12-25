@@ -14,8 +14,11 @@ pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DaemonRequest {
     Ping,
-    Status,
+    Status {
+        cwd: Option<String>,
+    },
     Brief {
+        cwd: Option<String>,
         for_agent: Option<AgentKind>,
         server: Option<String>,
         markdown: bool,
@@ -44,6 +47,7 @@ pub enum DaemonRequest {
     /// Upgrades the UDS connection to a raw line-delimited MCP 2025-11-25 proxy stream
     /// dedicated to a single downstream client session.
     ProxyAttach {
+        cwd: Option<String>,
         server: String,
     },
 }
@@ -53,7 +57,7 @@ pub enum DaemonRequest {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
     ApprovalTrigger { ticket_id: String },
-    ServerToggle { server: String, enable: bool },
+    ServerToggle { server: String, enable: bool, cwd: Option<String> },
     AuthStatus,
 }
 

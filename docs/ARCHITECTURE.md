@@ -218,8 +218,9 @@ Configuration merges deterministically under strict **narrow-only** invariants:
 5. **Local Override:** `local.override.yaml` (gitignored, **narrow-only**: `mcpgear off <id>` disables servers; any widening edit stays pending until human-approved).
 6. **Workspace Overlay (`.mcpgear.yaml` — Narrow-Only Intersection):**
    - Workspace overlays may **only narrow** (intersect active profiles, disable servers, remove tools from allowlists / add denies)—they can never enable additional servers or define `transport`/`url`/`command`/`args`/`env`/`auth`/`secret_ref`.
-   - For Mode B `mcpgear call`, `mcpgeard` applies workspace narrowing based on the caller's working directory (verified against the resolved repo root).
-   - Server-defining workspace overlays (`mcpgear trust <repo>` pinned to content hash + human-presence factor) are deferred to **v0.2**.
+   - The shared resolver canonicalizes the caller's directory and accumulates restrictions from the nearest checkout root to that directory. Proxy attach, reconnects, tool listing and dispatch use the same context. A missing CWD selects only global servers.
+   - Human-approved `add --repo` records a `repo_only` marker in the user catalog and a matching machine-local `bindings.<id>.repo` grant. It pins the canonical checkout root and an identity derived from root and Git marker metadata, including worktree file contents. The resolver excludes incomplete pairs. Server IDs are machine-wide unique, and the descriptor digest includes the identity for scoped locks and caches. Checkout files never supply trusted execution definitions.
+   - Explicit project sync targets only grants for the selected checkout, names the proxy through PATH, and persists separate ownership under `project-<identity>.json` in the machine state directory. The global sync and rollback paths do not walk checkouts.
 
 **Monotonic Credential-Class Lattice:** `public < dev < personal < prod`.
 - Overlays may only **raise** a server's `credential_class`, never lower it.
