@@ -46,15 +46,27 @@ fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Do not inherit workspace state from filesystem roots or shared temp directories.
+fn discovery_boundary(dir: &Path) -> io::Result<bool> {
+    Ok(dir.parent().is_none() || dir.metadata()?.mode() & 0o1002 == 0o1002)
+}
+
 impl RepoPin {
     pub fn find(path: &Path) -> io::Result<Option<Self>> {
         let cwd = path.canonicalize()?;
         if !cwd.is_dir() {
             return Err(io::Error::other("expected a directory"));
         }
+        let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
         for root in cwd.ancestors() {
+            if discovery_boundary(root)? {
+                break;
+            }
             let git = root.join(".git");
             let Some(marker) = metadata(&git)? else {
+                if home.as_deref() == Some(root) {
+                    break;
+                }
                 continue;
             };
             let mut input = Vec::new();
@@ -105,6 +117,10 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub fn has_overlays(&self) -> bool {
+        !self.overlays.is_empty()
+    }
+
     /// An absent context is deliberately global, independent of the daemon's cwd.
     pub fn load(cwd: Option<&Path>) -> io::Result<Self> {
         let Some(path) = cwd else {
@@ -118,6 +134,9 @@ impl Workspace {
         let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
         let mut overlays = Vec::new();
         for dir in cwd.ancestors() {
+            if discovery_boundary(dir)? {
+                break;
+            }
             let file = dir.join(".mcpgear.yaml");
             if metadata(&file)?.is_some() {
                 let bytes = read_regular(&file, 1024 * 1024)?;
@@ -175,4 +194,24 @@ pub fn load_profiles_map(
         }
     }
     Ok(profiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn discovery_stops_before_shared_scratch_area() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared");
+        let child = shared.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(shared.join(".git")).unwrap();
+        fs::write(shared.join(".mcpgear.yaml"), "invalid: [").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+        let workspace = Workspace::load(Some(&child)).unwrap();
+        assert!(workspace.repo.is_none());
+        assert!(!workspace.has_overlays());
+    }
 }

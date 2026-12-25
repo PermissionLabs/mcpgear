@@ -298,7 +298,7 @@ provider filters, exposure modes, tool policy, signed locks and confirmation
 rules still apply. For Mode B, choose `--expose both` or `folder`, configure
 `tools.allow` in the user catalog, and use stateless stdio or HTTP. Run
 `mcpgear call` and `mcpgear codegen` inside the checkout. Codegen defaults to
-`~/.mcpgear/repos/<checkout-id>/sdk` for enrolled checkouts. Use distinct
+`~/.mcpgear/repos/<checkout-id>/sdk` for enrolled checkouts and checkouts with local policy. Use distinct
 directories when specifying `--out`. Project sync only wires native entries.
 Use `brief` to discover project Mode B servers. Global skills stay global.
 
@@ -319,6 +319,11 @@ diff before sharing files. Your editor must trust the project, find the intended
 `mcpgear` executable on PATH and launch the proxy inside that checkout. An editor
 that starts proxies elsewhere cannot select the local grant. Restart older
 daemons and editor sessions after upgrading.
+
+A repo-only stdio server starts in its pinned checkout root, even for a call
+from a subdirectory. Global servers keep the daemon's working directory.
+Only enroll executables and checkout contents you trust. Repository data can
+affect how an upstream resolves relative paths or loads its own configuration.
 
 A server ID must be unique across the machine. `add --repo` records `repo_only`
 in the user catalog and binds the canonical root and checkout identity in
@@ -354,6 +359,15 @@ mcpgear remove alpha-tools --repo ./alpha --dry-run
 mcpgear remove alpha-tools --repo ./alpha
 mcpgear sync --repo ./alpha              # also prunes entries after a removal
 ```
+
+If a shared catalog contains a repo-only server with no local binding,
+`validate --json` lists it under `unbound_repo_servers`. It stays inactive.
+Use `remove <id> --dry-run` to preview removing that entry from the shared
+catalog. Removing it can affect other machines. Validation checks local grants
+even from outside their checkout. Before moving an OAuth checkout, use
+`remove <id> --repo <original-absolute-path> --revoke` if the associated
+authorization should also be revoked. The original absolute path also works
+after the move. Revocation requires the original catalog entry and binding.
 
 Global rollback and uninstall leave project files alone. Roll back each project
 before moving it or uninstalling the executable.

@@ -1118,9 +1118,31 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         resolve_for_workspace(&machine, &catalog, &profiles, &machine_ov, &local_ov, &current_workspace()?)?;
 
     let mut binding_errors = Vec::new();
+    // A catalog may be shared. Only this machine can establish a checkout grant.
+    let mut unbound = Vec::new();
     for (id, spec) in &catalog.servers {
-        if spec.repo_only != machine.bindings.get(id).is_some_and(|b| b.repo.is_some()) {
-            binding_errors.push(format!("{id}: missing or inconsistent checkout binding"));
+        if spec.repo_only && !machine.bindings.contains_key(id) {
+            unbound.push(id);
+        }
+    }
+    for (id, binding) in &machine.bindings {
+        let Some(pin) = &binding.repo else {
+            if catalog.servers.get(id).is_some_and(|s| s.repo_only) {
+                binding_errors.push(format!("{id}: inconsistent checkout binding"));
+            }
+            continue;
+        };
+        let Some(spec) = catalog.servers.get(id).filter(|s| s.repo_only) else {
+            binding_errors.push(format!("{id}: missing repo-only catalog entry"));
+            continue;
+        };
+        if RepoPin::find(&pin.root).ok().flatten().as_ref() != Some(pin) {
+            binding_errors.push(format!("{id}: checkout has moved or been replaced"));
+        }
+        if let mcpgear_core::policy::ServerPolicyStatus::BindingInvalid { reason } =
+            mcpgear_core::policy::validate_binding(id, &machine, spec, binding)
+        {
+            binding_errors.push(format!("{id}: {reason}"));
         }
     }
     if let Some(gw) = &machine.gateway
@@ -1134,6 +1156,13 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         }
     }
 
+    binding_errors.sort();
+    binding_errors.dedup();
+    if !as_json {
+        for id in &unbound {
+            eprintln!("Skipped '{id}': repo-only catalog entry without a local binding.");
+        }
+    }
     let ok = trust_res.is_ok() && quirks_ok && binding_errors.is_empty();
     if as_json {
         println!(
@@ -1145,6 +1174,7 @@ fn cmd_validate(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
                 "oauth_quirks_registry_ok": quirks_ok,
                 "servers_total": resolved.len(),
                 "binding_errors": binding_errors,
+                "unbound_repo_servers": unbound,
             }))?
         );
     } else if ok {
@@ -1686,18 +1716,13 @@ fn format_policy_status(val: &Value) -> String {
 }
 
 fn request_cwd() -> Result<Option<String>> {
-    std::env::current_dir()
-        .ok()
-        .map(|p| {
-            p.into_os_string()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("non-UTF-8 cwd"))
-        })
-        .transpose()
+    let cwd = std::env::current_dir()?.into_os_string().into_string()
+        .map_err(|_| anyhow::anyhow!("non-UTF-8 cwd"))?;
+    Ok(Some(cwd))
 }
 
 fn current_workspace() -> Result<Workspace> {
-    Ok(Workspace::load(std::env::current_dir().ok().as_deref())?)
+    Ok(Workspace::load(Some(&std::env::current_dir()?))?)
 }
 
 async fn cmd_status(paths: &McpgearPaths, repo: Option<&Path>, as_json: bool) -> Result<ExitCode> {
@@ -1714,9 +1739,16 @@ async fn cmd_status(paths: &McpgearPaths, repo: Option<&Path>, as_json: bool) ->
         None => request_cwd()?,
     };
     let sock = paths.data_socket();
-    if let Ok(DaemonResponse::Status { data }) =
-        send_daemon_request(&sock, &DaemonRequest::Status { cwd: cwd.clone() }).await
-    {
+    let response = send_daemon_request(&sock, &DaemonRequest::Status { cwd: cwd.clone() }).await;
+    if let Ok(DaemonResponse::Error { exit_code, message, hint }) = &response {
+        if as_json {
+            println!("{}", json!({"error": message, "hint": hint, "exit_code": exit_code}));
+        } else {
+            eprintln!("{message}");
+        }
+        return Ok(ExitCode::from(*exit_code as u8));
+    }
+    if let Ok(DaemonResponse::Status { data }) = response {
         if as_json {
             println!("{}", serde_json::to_string_pretty(&data)?);
         } else {
@@ -1748,8 +1780,20 @@ async fn cmd_status(paths: &McpgearPaths, repo: Option<&Path>, as_json: bool) ->
     let profiles = load_profiles_map(&paths.config_dir)?;
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let local_ov = load_local_override_strict(&paths.local_override_path())?;
-    let resolved =
-        resolve_for_workspace(&machine, &catalog, &profiles, &machine_ov, &local_ov, &Workspace::load(cwd.as_deref().map(Path::new))?)?;
+    let workspace = match Workspace::load(cwd.as_deref().map(Path::new)) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            if as_json {
+                println!("{}", json!({"error": error.to_string(), "exit_code": 3, "hint": null}));
+            } else {
+                eprintln!("{error}");
+            }
+            return Ok(ExitCode::from(3));
+        }
+    };
+    let resolved = resolve_for_workspace(
+        &machine, &catalog, &profiles, &machine_ov, &local_ov, &workspace,
+    )?;
     if as_json {
         println!(
             "{}",
@@ -1848,6 +1892,11 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
     let machine_ov = load_machine_git_overlay(&paths.config_dir, &machine.machine_id)?;
     let mut local_ov = load_local_override_strict(&paths.local_override_path())?;
     let workspace = current_workspace()?;
+    let sync = if machine.bindings.get(server).is_some_and(|b| b.repo.is_some()) {
+        "mcpgear sync --repo ."
+    } else {
+        "mcpgear sync"
+    };
     if !resolve_for_workspace(
         &machine,
         &catalog,
@@ -1887,7 +1936,7 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
             {
                 Ok(DaemonResponse::ControlOk { data }) => {
                     println!(
-                        "Enabled '{}' via OS human presence ({}). Run `mcpgear sync` to apply.",
+                        "Enabled '{}' via OS human presence ({}). Run `{sync}` to apply.",
                         server, data
                     );
                     return Ok(ExitCode::SUCCESS);
@@ -1924,7 +1973,7 @@ async fn cmd_toggle(paths: &McpgearPaths, server: &str, enable: bool) -> Result<
     let rendered = serde_yaml::to_string(&local_ov)?;
     atomic_write_preserving_symlink(&paths.local_override_path(), rendered.as_bytes())?;
     println!(
-        "{} '{}' in {} (machine '{}'). Run `mcpgear sync` to apply.",
+        "{} '{}' in {} (machine '{}'). Run `{sync}` to apply.",
         if enable { "Enabled" } else { "Disabled" },
         server,
         paths.local_override_path().display(),
@@ -3262,6 +3311,7 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let mut trust_err = None;
     let mut foreign_skills = Vec::new();
     let mut mcpjson_shadows = Vec::new();
+    let mut workspace_error = None;
     let mut gate_status = "unknown".to_string();
     let mut gate_detail: Option<String> = None;
 
@@ -3296,8 +3346,13 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
                 let ids = cat.servers.iter().filter(|(id, s)| {
                     !s.repo_only && !machine.bindings.get(*id).is_some_and(|b| b.repo.is_some())
                 }).map(|(id, _)| id.clone()).collect();
-                let root = RepoPin::find(&cwd)?.map_or(cwd, |r| r.root);
-                mcpjson_shadows = ClaudeAdapter::detect_mcpjson_shadows(&root, &ids);
+                match RepoPin::find(&cwd) {
+                    Ok(pin) => {
+                        let root = pin.map_or(cwd, |r| r.root);
+                        mcpjson_shadows = ClaudeAdapter::detect_mcpjson_shadows(&root, &ids);
+                    }
+                    Err(e) => workspace_error = Some(e.to_string()),
+                }
             }
     }
 
@@ -3310,6 +3365,7 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         "trust_root_error": trust_err,
         "human_presence_gate": gate_status,
         "human_presence_detail": gate_detail,
+        "workspace_error": workspace_error,
         "mcpjson_shadows_in_cwd": mcpjson_shadows,
         "foreign_host_skills": foreign_skills.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     });
@@ -3337,6 +3393,9 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
             ),
             _ => {}
         }
+        if let Some(error) = &workspace_error {
+            println!("  Workspace error: {error}");
+        }
         if !mcpjson_shadows.is_empty() {
             println!("  WARNING: .mcp.json in CWD shadows managed servers: {:?}", mcpjson_shadows);
         }
@@ -3345,7 +3404,7 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         }
     }
 
-    Ok(if trust_ok && mcpjson_shadows.is_empty() && foreign_skills.is_empty() {
+    Ok(if trust_ok && workspace_error.is_none() && mcpjson_shadows.is_empty() && foreign_skills.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -3375,6 +3434,9 @@ fn cmd_codegen(
         &workspace,
     )?;
     let approvals = ApprovalsStore::load(&paths.approvals_path()).unwrap_or_default();
+    if workspace.repo.is_none() && workspace.has_overlays() && out_override.is_none() {
+        bail!("use --out for codegen with a workspace policy outside a Git checkout");
+    }
     let mut out_dir = paths.materialized_dir.join("sdk");
     if let Some(repo) = &workspace.repo {
         let scoped = paths
@@ -3382,7 +3444,7 @@ fn cmd_codegen(
             .join("repos")
             .join(&repo.identity)
             .join("sdk");
-        if scoped.exists()
+        if workspace.has_overlays() || scoped.exists()
             || machine
                 .bindings
                 .values()
@@ -4510,7 +4572,11 @@ async fn cmd_add(
                 login_subject.as_deref().unwrap_or("verified")
             );
         } else if is_oauth && no_login {
-            println!("Authenticate when ready: `mcpgear auth login {server}`");
+            if let Some(pin) = &repo {
+                println!("Authenticate from {}: `mcpgear auth login {server}`", pin.root.display());
+            } else {
+                println!("Authenticate when ready: `mcpgear auth login {server}`");
+            }
         }
         if let Some(repo) = repo {
             println!(
@@ -4529,14 +4595,11 @@ async fn cmd_add(
 
 fn check_removal_scope(
     machine: &MachineConfig,
-    catalog: &CatalogConfig,
     server: &str,
     selected: Option<&RepoPin>,
 ) -> Result<()> {
     let pinned = machine.bindings.get(server).and_then(|b| b.repo.as_ref());
-    if pinned != selected
-        || (pinned.is_none() && catalog.servers.get(server).is_some_and(|s| s.repo_only))
-    {
+    if pinned != selected {
         bail!(
             "server '{server}' does not belong to the requested scope. Use --repo for a checkout binding"
         );
@@ -4547,6 +4610,7 @@ fn check_removal_scope(
 async fn remove_server_and_revoke_oauth_locked(
     paths: &McpgearPaths,
     repo: Option<&RepoPin>,
+    unbound: bool,
     server: &str,
     revoke: bool,
     enforce_root_ownership: bool,
@@ -4555,7 +4619,10 @@ async fn remove_server_and_revoke_oauth_locked(
     let (fresh_machine, _) =
         load_and_validate_machine_trust_root(&paths.machine_toml, enforce_root_ownership)?;
     let fresh_catalog = paths.load_catalog()?;
-    check_removal_scope(&fresh_machine, &fresh_catalog, server, repo)?;
+    check_removal_scope(&fresh_machine, server, repo)?;
+    if repo.is_none() && unbound != fresh_catalog.servers.get(server).is_some_and(|s| s.repo_only) {
+        bail!("scope of '{server}' changed during approval. Preview removal again");
+    }
 
     if !fresh_catalog.servers.contains_key(server) && !fresh_machine.bindings.contains_key(server) {
         drop(config_lock);
@@ -4654,10 +4721,15 @@ async fn cmd_remove(
             RepoPin::require(path)
         })
         .transpose()?;
-    check_removal_scope(&machine, &paths.load_catalog()?, server, repo.as_ref())?;
-    let scope = repo
-        .as_ref()
-        .map_or_else(|| "global".to_string(), |r| r.root.display().to_string());
+    check_removal_scope(&machine, server, repo.as_ref())?;
+    let unbound = repo.is_none() && paths.load_catalog()?.servers.get(server).is_some_and(|s| s.repo_only);
+    let scope = if let Some(pin) = &repo {
+        pin.root.display().to_string()
+    } else if unbound {
+        "unbound repo-only entry in shared catalog".to_owned()
+    } else {
+        "global".to_owned()
+    };
 
     // Dry-run check first so non-existent server fails closed before prompting Touch ID.
     let preview = remove_server_from_configs(
@@ -4675,7 +4747,7 @@ async fn cmd_remove(
                 preview.removed_from_catalog, preview.removed_from_bindings
             );
         }
-        let digest = sha256_bytes(format!("remove:{server}:revoke={revoke}:{repo:?}").as_bytes());
+        let digest = sha256_bytes(format!("remove:{server}:revoke={revoke}:{repo:?}:unbound={unbound}").as_bytes());
         let gate = HumanPresenceGate::from_machine(&machine);
         let outcome = verify_human_presence(
             &gate,
@@ -4708,7 +4780,7 @@ async fn cmd_remove(
             false,
         )
     } else {
-        remove_server_and_revoke_oauth_locked(paths, repo.as_ref(), server, revoke, true).await?
+        remove_server_and_revoke_oauth_locked(paths, repo.as_ref(), unbound, server, revoke, true).await?
     };
 
     if report.wrote {
@@ -4720,6 +4792,7 @@ async fn cmd_remove(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "id": report.id,
+                "scope": scope,
                 "removed_from_catalog": report.removed_from_catalog,
                 "removed_from_bindings": report.removed_from_bindings,
                 "revoked_oauth": revoked,
@@ -4728,7 +4801,7 @@ async fn cmd_remove(
         );
     } else if dry_run {
         println!(
-            "Dry run — would remove '{server}' (catalog={}, binding={}, revoke_oauth={revoke}).",
+            "Dry run — would remove '{server}' ({scope}, catalog={}, binding={}, revoke_oauth={revoke}).",
             report.removed_from_catalog, report.removed_from_bindings
         );
     } else {
@@ -4736,7 +4809,9 @@ async fn cmd_remove(
             "Removed '{server}' (catalog={}, binding={}, revoked_oauth={revoked}).",
             report.removed_from_catalog, report.removed_from_bindings
         );
-        if repo.is_some() {
+        if unbound {
+            println!("The shared catalog changed. Check other machines that use this entry.");
+        } else if repo.is_some() {
             println!(
                 "Run `mcpgear sync --repo .` from the original checkout to remove managed entries."
             );
@@ -5718,7 +5793,7 @@ mod tests {
 
         let paths_rem = paths.clone();
         let rem_handle = tokio::spawn(async move {
-            remove_server_and_revoke_oauth_locked(&paths_rem, None, "expo", true, false).await
+            remove_server_and_revoke_oauth_locked(&paths_rem, None, false, "expo", true, false).await
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -5872,7 +5947,7 @@ mod tests {
         // Part 1: Concurrent re-add MUST block until in-flight RFC 7009 provider revoke finishes under `config_lock`.
         let paths_rem = paths.clone();
         let rem_handle = tokio::spawn(async move {
-            remove_server_and_revoke_oauth_locked(&paths_rem, None, "expo", true, false).await
+            remove_server_and_revoke_oauth_locked(&paths_rem, None, false, "expo", true, false).await
         });
         revoke_started_rx.wait_for(|v| *v).await.unwrap();
         assert!(
@@ -5927,7 +6002,7 @@ mod tests {
             let orig_mode = std::fs::metadata(&config_dir).unwrap().permissions();
             std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
             let err_res =
-                remove_server_and_revoke_oauth_locked(&paths, None, "expo", true, false).await;
+                remove_server_and_revoke_oauth_locked(&paths, None, false, "expo", true, false).await;
             std::fs::set_permissions(&config_dir, orig_mode).unwrap();
             assert!(
                 err_res.is_err(),
@@ -5945,7 +6020,7 @@ mod tests {
 
             let hits_before_retry = revoke_hits.load(Ordering::SeqCst);
             let (retry_report, retry_revoked) =
-                remove_server_and_revoke_oauth_locked(&paths, None, "expo", true, false)
+                remove_server_and_revoke_oauth_locked(&paths, None, false, "expo", true, false)
                     .await
                     .unwrap();
             assert!(
@@ -6124,7 +6199,7 @@ mod tests {
         .unwrap();
         assert_eq!(committed_pre.generation, 1);
 
-        let (rem_rep, rem_rev) = remove_server_and_revoke_oauth_locked(&paths, None, "expo", true, false)
+        let (rem_rep, rem_rev) = remove_server_and_revoke_oauth_locked(&paths, None, false, "expo", true, false)
             .await
             .unwrap();
         assert!(rem_rep.wrote && rem_rev);
@@ -6238,7 +6313,7 @@ mod tests {
         .await
         .unwrap();
         let (dcr_rem_rep, dcr_rem_rev) =
-            remove_server_and_revoke_oauth_locked(&paths, None, "dcr-srv", true, false)
+            remove_server_and_revoke_oauth_locked(&paths, None, false, "dcr-srv", true, false)
                 .await
                 .unwrap();
         assert!(dcr_rem_rep.wrote && dcr_rem_rev);

@@ -13,20 +13,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-const MOCK: &str = r#"import sys,json
-for line in sys.stdin:
-    req=json.loads(line)
-    if 'id' not in req: continue
-    method=req['method']
-    if method=='initialize':
-        result={'protocolVersion':'2025-11-25','capabilities':{'tools':{}},'serverInfo':{'name':sys.argv[1],'version':'1'}}
-    elif method=='tools/list':
-        result={'tools':[{'name':n,'inputSchema':{'type':'object'}} for n in ['hello','blocked','extra','confirm']]}
-    elif method=='tools/call':
-        result={'content':[{'type':'text','text':sys.argv[1]}],'isError':False}
-    else: result={}
-    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
-"#;
+const MOCK: &str = include_str!("../../../tests/fixtures/project_stdio_v1.py");
 
 struct Sandbox {
     _tmp: tempfile::TempDir,
@@ -46,6 +33,8 @@ impl Drop for Sandbox {
 impl Sandbox {
     fn new() -> Option<Self> {
         if Path::new("/etc/mcpgear/machine.toml").exists() {
+            eprintln!("Skipping isolated repo tests: host has a system machine configuration");
+            assert!(std::env::var_os("CI").is_none(), "CI requires an isolated host");
             return None;
         }
         let tmp = tempfile::tempdir_in("/tmp").unwrap();
@@ -158,6 +147,7 @@ impl Sandbox {
             (3, "tools/call", json!({"name":"blocked","arguments":{}})),
             (4, "tools/call", json!({"name":"extra","arguments":{}})),
             (5, "tools/call", json!({"name":"confirm","arguments":{}})),
+            (6, "tools/call", json!({"name":"hello","arguments":{}})),
         ] {
             writeln!(
                 input,
@@ -217,7 +207,8 @@ fn shared_daemon_enforces_workspace_across_cli_native_and_sdk() {
     );
     assert_eq!(good[0]["result"]["tools"][0]["name"], "hello");
     assert_eq!(good[1]["result"]["content"][0]["text"], "alpha");
-    for reply in &good[2..] {
+    assert_eq!(good[5]["result"]["content"][0]["text"], "alpha");
+    for reply in &good[2..5] {
         assert_eq!(reply["error"]["code"], -32003);
     }
     for cwd in [&s.b, &s.home] {
@@ -246,7 +237,10 @@ fn shared_daemon_enforces_workspace_across_cli_native_and_sdk() {
         s.output(&src, &["call", "alpha", "hello"]).status.code(),
         Some(3)
     );
-    assert!(!s.output(&src, &["status"]).status.success());
+    let status = s.output(&src, &["status", "--json"]);
+    assert_eq!(status.status.code(), Some(3));
+    let error: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(error["exit_code"], 3);
     assert!(!s.output(&src, &["brief"]).status.success());
     assert_eq!(s.proxy(&src, "alpha")[1]["error"]["code"], -32003);
     assert_eq!(s.ids(&s.b, "brief"), ["beta", "github"]);
@@ -312,6 +306,10 @@ fn registration_preview_identity_and_scope_safe_removal() {
     fs::create_dir_all(s.a.join(".git")).unwrap();
     assert_eq!(s.ids(&s.a, "status"), ["github"]);
     assert_eq!(s.ids(&moved, "status"), ["github"]);
+    // Validate from outside the stale checkout, even though status hides it.
+    let validation = s.output(&s.home, &["validate", "--json"]);
+    assert_eq!(validation.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&validation.stdout).contains("alpha: checkout"));
     s.run(
         &s.home,
         &[
@@ -572,11 +570,52 @@ fn repeated_sync_respects_deletions_ui_disables_and_global_path_overlap() {
     }
     let mut mt = fs::read_to_string(&s.machine).unwrap();
     mt.push_str(&format!(
-        "\n[adapters.claude]\nconfig_path = {:?}\n",
+        "\n[adapters.claude]\nenabled = false\nconfig_path = {:?}\n",
         claude
     ));
     fs::write(&s.machine, mt).unwrap();
     assert!(!s.output(&s.a, &sync).status.success());
     assert!(!s.output(&s.a, &["sync"]).status.success());
     assert_eq!(fs::read_to_string(&claude).unwrap(), "{}");
+}
+
+#[test]
+fn shared_catalog_without_a_local_grant_is_inert_and_removable() {
+    let Some(s) = Sandbox::new() else { return };
+    let mut cat: CatalogConfig = load_yaml(&s.catalog).unwrap();
+    cat.servers.insert("foreign".into(), cat.servers["beta"].clone());
+    fs::write(&s.catalog, serde_yaml::to_string(&cat).unwrap()).unwrap();
+    let before = fs::read(&s.catalog).unwrap();
+    let validation = s.json(&s.home, &["validate", "--json"]);
+    assert_eq!(validation["unbound_repo_servers"], json!(["foreign"]));
+    assert_eq!(s.ids(&s.b, "status"), ["beta", "github"]);
+    let preview = s.json(&s.home, &["remove", "foreign", "--dry-run", "--json"]);
+    assert_eq!(preview["removed_from_catalog"], true);
+    assert_eq!(preview["removed_from_bindings"], false);
+    assert_eq!(fs::read(&s.catalog).unwrap(), before);
+    cat.servers.remove("beta");
+    fs::write(&s.catalog, serde_yaml::to_string(&cat).unwrap()).unwrap();
+    let result = s.output(&s.home, &["validate", "--json"]);
+    assert_eq!(result.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("beta: missing repo-only"));
+}
+
+#[test]
+fn local_policy_in_unregistered_checkout_cannot_prune_global_sdk() {
+    let Some(s) = Sandbox::new() else { return };
+    let dir = s.a.join("src/nested");
+    let sdk = s.json(&s.home, &["codegen", "--lang", "all", "--json"]);
+    let global = Path::new(sdk["out_dir"].as_str().unwrap()).join("ts/github.ts");
+    let before = fs::read(&global).unwrap();
+    fs::write(dir.join(".mcpgear.yaml"), "disable: [github]\n").unwrap();
+    let local = s.json(&dir, &["codegen", "--lang", "all", "--json"]);
+    assert_ne!(local["out_dir"], sdk["out_dir"]);
+    assert_eq!(fs::read(&global).unwrap(), before);
+    let bad = s.home.join("bad");
+    fs::create_dir(&bad).unwrap();
+    fs::write(bad.join(".git"), "broken").unwrap();
+    let report = s.output(&bad, &["doctor", "--json"]);
+    assert_eq!(report.status.code(), Some(1));
+    let data: Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert!(data["workspace_error"].as_str().unwrap().contains(".git"));
 }

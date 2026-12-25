@@ -38,6 +38,10 @@ impl AgentAdapter for CodexAdapter {
         if !machine.adapters.codex.enabled {
             return Vec::new();
         }
+        self.configured_paths(machine)
+    }
+
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
         let primary = machine
             .adapters
             .codex

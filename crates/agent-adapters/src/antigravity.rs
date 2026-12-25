@@ -31,6 +31,10 @@ impl AgentAdapter for AntigravityAdapter {
         if !machine.adapters.antigravity.enabled {
             return Vec::new();
         }
+        self.configured_paths(machine)
+    }
+
+    fn configured_paths(&self, machine: &MachineConfig) -> Vec<PathBuf> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let primary = machine
             .adapters

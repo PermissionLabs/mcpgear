@@ -63,7 +63,21 @@ impl StdioSession {
         extra_env: &BTreeMap<String, String>,
         startup_timeout: Duration,
     ) -> Result<Self, TransportError> {
+        Self::spawn_and_initialize_in(command, args, extra_env, startup_timeout, None).await
+    }
+
+    /// Launch relative to the checkout pinned by the machine, never the caller's arbitrary cwd.
+    pub async fn spawn_and_initialize_in(
+        command: &str,
+        args: &[String],
+        extra_env: &BTreeMap<String, String>,
+        startup_timeout: Duration,
+        checkout: Option<&std::path::Path>,
+    ) -> Result<Self, TransportError> {
         let mut cmd = Command::new(command);
+        if let Some(root) = checkout {
+            cmd.current_dir(root);
+        }
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

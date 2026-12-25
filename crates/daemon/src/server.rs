@@ -154,6 +154,11 @@ impl DaemonState {
         .map_err(|e| e.to_string())
     }
 
+    // Only a server resolved against the current, pinned checkout gets its root.
+    fn checkout_root(&self, id: &str) -> Option<&Path> {
+        self.machine.bindings.get(id)?.repo.as_ref().map(|r| r.root.as_path())
+    }
+
     /// Resolves the OAuth2 access token for `srv` plus every secret string that must be registered
     /// with the scrubber. `rejected_access_token` is a token the upstream just answered 401 to.
     async fn resolve_oauth_access_token(
@@ -1662,7 +1667,15 @@ async fn handle_control_client(
             enable,
             cwd,
         } => {
-            let resolved = state.resolve_servers(cwd.as_deref()).unwrap_or_default();
+            let resolved = match state.resolve_servers(cwd.as_deref()) {
+                Ok(servers) => servers,
+                Err(message) => {
+                    return write_frame(
+                        &mut stream,
+                        &DaemonResponse::Error { exit_code: 3, message, hint: None },
+                    ).await;
+                }
+            };
             let Some(srv) = resolved.get(&server) else {
                 write_frame(
                     &mut stream,
@@ -2123,11 +2136,12 @@ async fn handle_mode_b_call(
             let sess_arc = if let Some(existing) = state.mode_b_pool.get(&key).await {
                 existing
             } else {
-                match StdioSession::spawn_and_initialize(
+                match StdioSession::spawn_and_initialize_in(
                     command,
                     args,
                     &env_secrets,
                     state.cfg.startup_timeout,
+                    state.checkout_root(server_id),
                 )
                 .await
                 {
@@ -2939,11 +2953,12 @@ async fn handle_list_resources(
     };
     let res: Result<Vec<McpResource>, TransportError> = match &srv.transport {
         TransportSpec::Stdio { command, args, .. } => {
-            match StdioSession::spawn_and_initialize(
+            match StdioSession::spawn_and_initialize_in(
                 command,
                 args,
                 &env_secrets,
                 state.cfg.startup_timeout,
+                state.checkout_root(server_id),
             )
             .await
             {
@@ -3087,11 +3102,12 @@ async fn handle_read_resource(
     };
     let res = match &srv.transport {
         TransportSpec::Stdio { command, args, .. } => {
-            match StdioSession::spawn_and_initialize(
+            match StdioSession::spawn_and_initialize_in(
                 command,
                 args,
                 &env_secrets,
                 state.cfg.startup_timeout,
+                state.checkout_root(server_id),
             )
             .await
             {
@@ -3272,11 +3288,12 @@ async fn handle_snapshot_catalog(
 
     let live: Result<CatalogSnapshot, TransportError> = match &srv.transport {
         TransportSpec::Stdio { command, args, .. } => {
-            match StdioSession::spawn_and_initialize(
+            match StdioSession::spawn_and_initialize_in(
                 command,
                 args,
                 &env_secrets,
                 state.cfg.startup_timeout,
+                state.checkout_root(server_id),
             )
             .await
             {
@@ -3350,11 +3367,12 @@ async fn connect_native_upstream(
             match state.resolve_server_secrets(s).await {
                 Ok((env_secrets, header_secrets)) => match &s.transport {
                     TransportSpec::Stdio { command, args, .. } => {
-                        match StdioSession::spawn_and_initialize(
+                        match StdioSession::spawn_and_initialize_in(
                             command,
                             args,
                             &env_secrets,
                             state.cfg.startup_timeout,
+                            state.checkout_root(server_id),
                         )
                         .await
                         {
@@ -3839,13 +3857,13 @@ async fn handle_native_proxy_stream(
                     let current_srv = current.get(server_id);
                     let allowed = current_srv.is_some_and(|s| s.is_native_tool_allowed(tool_name));
                     if !allowed {
-                        // Terminate existing upstream if server was revoked/disabled!
-                        if let NativeUpstream::Stdio(mut sess) =
-                            std::mem::replace(&mut upstream, NativeUpstream::Degraded)
+                        // A single denied tool must not invalidate the other tools in this session.
+                        if !current_srv.is_some_and(|s| s.is_active() && s.supports_native())
+                            && let NativeUpstream::Stdio(mut sess) =
+                                std::mem::replace(&mut upstream, NativeUpstream::Degraded)
                         {
                             sess.shutdown().await;
                         }
-                        let _ = &srv;
                         JsonRpcResponse::err(
                             req_id,
                             -32003,

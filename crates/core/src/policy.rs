@@ -863,7 +863,8 @@ pub fn validate_oauth_auth_spec(auth: &AuthSpec) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_binding(
+/// Check one machine binding independently of the current workspace.
+pub fn validate_binding(
     server_id: &str,
     machine: &MachineConfig,
     spec: &ServerSpec,

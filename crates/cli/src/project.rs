@@ -163,14 +163,16 @@ pub(super) async fn cmd_project(
         )?);
     }
     let mut conflicts = reports.iter().any(|r| !r.conflicts.is_empty());
+    let mut unprocessed = Vec::new();
     if !dry_run && !conflicts {
         reports.clear();
-        for kind in targets {
+        for &kind in &targets {
             let report = sync_project_target(kind, &repo, &servers, &mut state, &force, false)?;
             conflicts |= !report.conflicts.is_empty();
             reports.push(report);
             state.save(&ledger)?;
             if conflicts {
+                unprocessed.extend_from_slice(&targets[reports.len()..]);
                 break;
             }
         }
@@ -184,10 +186,14 @@ pub(super) async fn cmd_project(
                 "has_conflicts": conflicts,
                 "targets": reports,
                 "unsupported_providers": unsupported,
+                "unprocessed_providers": unprocessed,
             }))?
         );
     } else {
         println!("Project {} (dry-run={dry_run})", repo.root.display());
+        for kind in unprocessed {
+            eprintln!("{} was not applied due to an earlier conflict", kind.as_str());
+        }
         for kind in unsupported {
             eprintln!("{} does not support project sync", kind.as_str());
         }
