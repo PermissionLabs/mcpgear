@@ -15,10 +15,10 @@ Build from the [candidate checkout](../README.md#installation) for these changes
 - Global provider sync, adoption and rollback share a CLI module. Their flags,
   output fields and exit codes are unchanged.
 - HTTP JSON, SSE and gateway replies require a complete UTF-8 body of at most
-  16 MiB. A broken read and a size violation have distinct errors. Error bodies
-  are discarded with a 64 KiB drain limit. Transport diagnostics omit upstream
+  16 MiB. A timeout, broken read and size violation have distinct errors. Error
+  bodies are discarded for at most 250 ms or 64 KiB. Transport diagnostics omit upstream
   messages and field values. Rust users of `mcpgear-transports` should match
-  status and RPC code, and use line and column for JSON errors.
+  status and RPC code, and use line and column for JSON errors when available.
   Never replay a dispatched write on a transport error.
 
 ### Local verification
@@ -33,7 +33,11 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo clippy --workspace --locked --all-targets --features tailnet-gateway -- -D warnings
 cargo build --locked -p mcpgear
 MCPGEAR_BIN="$PWD/target/debug/mcpgear" ./scripts/day0-smoke.sh
+cargo build --locked --release -p mcpgear --features tailnet-gateway
 ```
+
+The Day-0 script checks global use. The workspace tests include
+`repo_scope_e2e` for project isolation, sync and rollback.
 
 The remaining sections apply only to an approved publication.
 

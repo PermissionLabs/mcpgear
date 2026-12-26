@@ -113,6 +113,12 @@ Put its `bin` directory first on PATH for the CLI and any editor launching
 `mcpgear proxy`. Check `command -v mcpgear` and `mcpgear --version` in that
 environment. Stop an older daemon with `mcpgear daemon stop` before switching
 versions. The next call starts the matching daemon with default settings.
+Global provider entries may still point to the old executable by absolute
+path. Preview with the new binary's `mcpgear sync --dry-run`, review the
+changes, then run `mcpgear sync` to refresh those entries. If you installed
+a service unit, regenerate it with `mcpgear daemon service-unit` and update
+the installed unit before restarting. Check the executable path before
+opening an editor.
 See the [candidate checks and change log](docs/RELEASING.md) for both builds.
 
 ### Published release channels (v0.3.3, no `--repo`)

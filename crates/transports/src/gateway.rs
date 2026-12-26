@@ -4,7 +4,7 @@
 //! `/v1/gateway/tools/call`), with HTTP redirects and proxies strictly disabled,
 //! exact URL validation, and strict bounded UTF-8 response decoding.
 
-use crate::body::{discard_error, read_success};
+use crate::body::{discard_error, read_success, send_error};
 use crate::protocol::{McpCallResult, McpTool};
 use crate::stdio::TransportError;
 use reqwest::{Client, Url};
@@ -63,7 +63,7 @@ impl GatewayMcpSession {
             .json(&json!({ "server": self.remote_server }))
             .send()
             .await
-            .map_err(|e| TransportError::Http(e.without_url().to_string()))?;
+            .map_err(|e| send_error(e, timeout))?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -76,7 +76,7 @@ impl GatewayMcpSession {
             return Err(Self::classify_error_status(status));
         }
 
-        let body = read_success(resp).await?;
+        let body = read_success(resp, timeout).await?;
         let val: Value = serde_json::from_str(&body)?;
         let Some(arr) = val.get("tools").and_then(Value::as_array) else {
             return Err(TransportError::Http(
@@ -112,7 +112,7 @@ impl GatewayMcpSession {
             }))
             .send()
             .await
-            .map_err(|e| TransportError::Http(e.without_url().to_string()))?;
+            .map_err(|e| send_error(e, timeout))?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -125,10 +125,12 @@ impl GatewayMcpSession {
             return Err(Self::classify_error_status(status));
         }
 
-        let body = read_success(resp).await?;
+        let body = read_success(resp, timeout).await?;
         let val: Value = serde_json::from_str(&body)?;
         let obj = val.as_object().ok_or_else(|| {
-            TransportError::Http("malformed gateway tools/call response: expected JSON object".into())
+            TransportError::Http(
+                "malformed gateway tools/call response: expected JSON object".into(),
+            )
         })?;
         if !obj.contains_key("content") && !obj.contains_key("structuredContent") {
             return Err(TransportError::Http(

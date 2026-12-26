@@ -2,7 +2,7 @@
 //! zero redirect following, reserved transport header protection, bounded error reads,
 //! `notifications/initialized`, and ID-matched multi-line SSE event parsing.
 
-use crate::body::{discard_error, read_success};
+use crate::body::{discard_error, read_success, send_error};
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION_2025_11_25, McpCallResult, McpPrompt,
     McpResource, McpResourceContent, McpTool, initialize_params,
@@ -129,7 +129,7 @@ impl HttpMcpSession {
             .json(&req_body)
             .send()
             .await
-            .map_err(|e| TransportError::Http(e.without_url().to_string()))?;
+            .map_err(|e| send_error(e, timeout))?;
         if resp.status().is_redirection() {
             return Err(TransportError::Http(format!(
                 "refused HTTP redirect ({}) to protect pinned origin",
@@ -156,7 +156,7 @@ impl HttpMcpSession {
             .json(&req_body)
             .send()
             .await
-            .map_err(|e| TransportError::Http(e.without_url().to_string()))?;
+            .map_err(|e| send_error(e, timeout))?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -193,7 +193,7 @@ impl HttpMcpSession {
             return Err(TransportError::Http(format!("HTTP {status}")));
         }
 
-        let text = read_success(resp).await?;
+        let text = read_success(resp, timeout).await?;
         let rpc_resp: JsonRpcResponse = if content_type.contains("text/event-stream") {
             extract_sse_jsonrpc_for_id(&text, &json!(id))?
         } else {

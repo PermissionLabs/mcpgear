@@ -24,6 +24,7 @@ fn client() -> Client {
 enum Ending {
     Complete,
     Interrupted,
+    ShortContentLength,
     Stall,
 }
 
@@ -32,8 +33,12 @@ enum Ending {
 async fn mock(status: u16, mime: &str, body: &[u8], ending: Ending) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let framing = match ending {
+        Ending::ShortContentLength => format!("Content-Length: {}", body.len() + 1),
+        _ => "Transfer-Encoding: chunked".into(),
+    };
     let headers = format!(
-        "HTTP/1.1 {status} Mock\r\nContent-Type: {mime}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 {status} Mock\r\nContent-Type: {mime}\r\n{framing}\r\nConnection: close\r\n\r\n"
     );
     let body = body.to_vec();
     tokio::spawn(async move {
@@ -54,6 +59,10 @@ async fn mock(status: u16, mime: &str, body: &[u8], ending: Ending) -> String {
         stream.read_exact(&mut request).await.unwrap();
         let mut socket = stream.into_inner();
         socket.write_all(headers.as_bytes()).await.unwrap();
+        if matches!(ending, Ending::ShortContentLength) {
+            socket.write_all(&body).await.unwrap();
+            return;
+        }
         for part in body.chunks(32 * 1024) {
             let framing = format!("{:x}\r\n", part.len());
             if socket.write_all(framing.as_bytes()).await.is_err()
@@ -67,7 +76,7 @@ async fn mock(status: u16, mime: &str, body: &[u8], ending: Ending) -> String {
             Ending::Complete => {
                 let _ = socket.write_all(b"0\r\n\r\n").await;
             }
-            Ending::Interrupted => (),
+            Ending::Interrupted | Ending::ShortContentLength => (),
             Ending::Stall => std::future::pending().await,
         }
     });
@@ -122,6 +131,10 @@ async fn exact_limit_is_valid_but_one_more_byte_rejects_even_a_valid_prefix() {
             request(200, mime, &body, Ending::Complete).await.unwrap(),
             "private-marker"
         );
+        assert!(matches!(
+            request(200, mime, &body, Ending::Interrupted).await,
+            Err(TransportError::BodyReadFailed)
+        ));
         body.push(b' ');
         let error = request(200, mime, &body, Ending::Complete)
             .await
@@ -144,6 +157,28 @@ async fn read_failure_takes_precedence_over_json_or_sse_parsing() {
         assert!(matches!(error, TransportError::BodyReadFailed), "{error}");
         assert_private(&error);
     }
+}
+
+#[tokio::test]
+async fn short_content_and_stalled_bodies_have_distinct_results() {
+    let incomplete = request(200, JSON, REPLY.as_bytes(), Ending::ShortContentLength).await;
+    assert!(matches!(incomplete, Err(TransportError::BodyReadFailed)));
+    let url = mock(200, JSON, REPLY.as_bytes(), Ending::Stall).await;
+    let err = HttpMcpSession::new(client(), url, Default::default())
+        .request("initialize", None, Duration::from_millis(500))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TransportError::Timeout(500)), "{err}");
+    assert_private(&err);
+
+    let url = mock(403, JSON, REPLY.as_bytes(), Ending::Stall).await;
+    let gateway = GatewayMcpSession::new(client(), url, "demo".into());
+    let err = tokio::time::timeout(TIMEOUT / 2, gateway.list_tools(TIMEOUT))
+        .await
+        .expect("a small stalled error body delayed status reporting")
+        .unwrap_err();
+    assert!(matches!(err, TransportError::PolicyDenied { status: 403 }));
+    assert_private(&err);
 }
 
 #[tokio::test]
@@ -181,6 +216,16 @@ async fn malformed_and_error_bodies_never_appear_in_diagnostics() {
     assert!(matches!(error, TransportError::Serde { .. }));
     assert_private(&error);
     let rpc = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"private-marker"}}"#;
+    let event = format!("data: {}\n\n", std::str::from_utf8(rpc).unwrap());
+    let error = request(200, SSE, event.as_bytes(), Ending::Complete)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransportError::Rpc { code: -32000 }));
+    assert_private(&error);
+    let error =
+        TransportError::from(serde_json::from_value::<u64>(json!("private-marker")).unwrap_err());
+    assert_eq!(error.to_string(), "JSON error");
+    assert_private(&error);
     let error = request(200, JSON, rpc, Ending::Complete).await.unwrap_err();
     assert!(matches!(error, TransportError::Rpc { code: -32000 }));
     assert_private(&error);
@@ -228,7 +273,10 @@ assert read()['method'] == 'notifications/initialized'
 req = read()
 assert req['method'] == 'tools/list'
 print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'tools':[{'name':'hello'}]}}), flush=True)
+req = read()
+print(json.dumps({'jsonrpc':'2.0','id':req['id'],'error':{'code':-32000,'message':'private-marker'}}), flush=True)
 read()
+sys.stdout.write('{"jsonrpc":"2.0","id":')
 "#;
     let args = ["-c".into(), script.into(), INTERLEAVED.into()];
     let mut session =
@@ -241,6 +289,9 @@ read()
         .request("ping", Some(json!({})), TIMEOUT)
         .await
         .unwrap_err();
+    assert!(matches!(error, TransportError::Rpc { code: -32000 }));
+    assert_private(&error);
+    let error = session.request("ping", None, TIMEOUT).await.unwrap_err();
     assert!(matches!(error, TransportError::Closed));
     assert_private(&error);
     session.shutdown().await;

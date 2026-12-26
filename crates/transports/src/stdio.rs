@@ -43,10 +43,19 @@ pub enum TransportError {
     Http(String),
     #[error("upstream JSON-RPC line exceeded safety limit ({0} bytes)")]
     LineTooLarge(usize),
-    #[error("JSON error at line {line}, column {column}")]
+    #[error("JSON error{location}", location = json_location(*.line, *.column))]
     Serde { line: usize, column: usize },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+fn json_location(line: usize, column: usize) -> String {
+    // Deserialization from a Value has no source position.
+    if line == 0 {
+        String::new()
+    } else {
+        format!(" at line {line}, column {column}")
+    }
 }
 
 // Serde data errors can quote untrusted field values, including credentials.
@@ -177,7 +186,11 @@ impl StdioSession {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
-    pub async fn notify(&mut self, method: &str, params: Option<Value>) -> Result<(), TransportError> {
+    pub async fn notify(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<(), TransportError> {
         self.last_used = Instant::now();
         let req = JsonRpcRequest::notification(method, params);
         let mut line = serde_json::to_string(&req)?;
