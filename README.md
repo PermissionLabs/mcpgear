@@ -1,4 +1,4 @@
-> **Status:** `mcpgear` **v0.3** is implemented as a 6-crate Rust workspace (default build + optional `--features tailnet-gateway`). Build from source with `cargo build --release` or run the zero-pollution Day-0 sandbox via `./scripts/day0-smoke.sh`.
+> **Published release v0.3.3** has no `--repo` option. Checkout-specific servers require the **unreleased 0.4.0 source candidate**. See [installation and verification](#installation) before using the project examples.
 
 ```text
   ███╗   ███╗ ██████╗██████╗  ██████╗ ███████╗ █████╗ ██████╗ 
@@ -11,7 +11,7 @@
 
 **Ultra-lightweight Rust switchgear for MCP — unify Claude Code, Codex CLI, Antigravity, Cursor, Gemini CLI, OpenCode, and Windsurf across every machine.**
 
-[![Status](https://img.shields.io/badge/status-v0.3-7c3aed?style=flat-square)](#cli-reference)
+[![Status](https://img.shields.io/badge/source-0.4.0%20candidate-7c3aed?style=flat-square)](#cli-reference)
 [![Language](https://img.shields.io/badge/built%20with-Rust-f97316?style=flat-square)](#installation)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-2563eb?style=flat-square)](#license)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-475569?style=flat-square)](#installation)
@@ -90,18 +90,32 @@ Read the complete specification, security boundaries, and 6-crate dependency gra
 
 ## Installation
 
-### Build From Source (Available Now)
+### Build and verify the local 0.4.0 candidate
+
+Start in a checkout containing the candidate changes. The workspace version in
+`Cargo.toml` must be `0.4.0`. The candidate has no published tag, binary or
+Homebrew formula. Use the explicit binary path to avoid testing an older
+installation on your PATH.
 
 ```bash
-git clone https://github.com/PermissionLabs/mcpgear.git
-cd mcpgear
-cargo build --release
-# Install single static binary (~6 MB on Apple Silicon)
-cp target/release/mcpgear ~/.local/bin/mcpgear
-mcpgear --version
+cargo build --locked --release -p mcpgear
+bin="$PWD/target/release/mcpgear"
+"$bin" --version                   # mcpgear 0.4.0 (short commit in Git builds)
+git rev-parse --short HEAD          # compare with the reported commit
+for cmd in add remove status sync rollback; do
+  "$bin" "$cmd" --help | grep -F -- '--repo <PATH>' || exit 1
+done
+MCPGEAR_BIN="$bin" ./scripts/day0-smoke.sh
 ```
 
-### Release Channels
+For a separate local installation, run `cargo install --locked --path crates/cli --root "$HOME/.local/mcpgear-candidate"`.
+Put its `bin` directory first on PATH for the CLI and any editor launching
+`mcpgear proxy`. Check `command -v mcpgear` and `mcpgear --version` in that
+environment. Stop an older daemon with `mcpgear daemon stop` before switching
+versions. The next call starts the matching daemon with default settings.
+See the [candidate checks and change log](docs/RELEASING.md) for both builds.
+
+### Published release channels (v0.3.3, no `--repo`)
 
 > Tagged `v*` releases under **PermissionLabs** (`PermissionLabs/mcpgear`) publish **SHA-256 checksum-verified prebuilt binaries** (macOS ARM64/x86_64 & Linux x86_64, built with `--features tailnet-gateway`) via [GitHub Releases](https://github.com/PermissionLabs/mcpgear/releases) — never unverified `curl | sh` scripts for a credential-handling daemon.
 
@@ -268,7 +282,8 @@ mcpgear auth login linear --headless
 
 ### Keep MCP servers local to a Git checkout
 
-The source build supports one global catalog with checkout-specific grants. For
+**Requires 0.4.0 (unreleased).** The published v0.3.3 CLI does not accept
+`--repo`. The candidate supports one global catalog with checkout-specific grants. For
 example, keep an existing global `github` server and enroll two local servers
 from a directory containing the `alpha` and `beta` checkouts. Replace the
 example binaries with trusted executables on your PATH. Enrollment and removal
@@ -466,21 +481,25 @@ lock_write = false
 
 ## CLI Reference
 
-| Command | Version | Description |
+All 0.4.0 entries refer to the local source candidate. Global `sync --json`
+and `status --json` already exist in v0.3.3. `rollback --json` requires
+`--repo`. `uninstall` has no checkout option.
+
+| Command | Minimum version | Description |
 |---|---|---|
 | `mcpgear init` | v0.1 | Create machine-local `machine.toml` trust root and `~/.config/mcpgear` |
-| `mcpgear add <id> [--repo <path>] ...` / `remove <id> [--repo <path>]` | Source | Enroll or remove a global or checkout-specific server with human approval. Both support `--dry-run`. |
+| `mcpgear add <id> [--repo <path>] ...` / `remove <id> [--repo <path>]` | v0.3.0 global, 0.4.0 for `--repo` | Enroll or remove a global or checkout-specific server with human approval. Both support `--dry-run`. |
 | `mcpgear import --from <agent> [--path <file>] [--credential-class ...] [--dry-run] [--json]` | v0.3 | Migrate existing MCP servers from Claude/Codex/Antigravity/etc. (strips env/header secrets & skips secret-bearing args/URLs) |
 | `mcpgear validate [--json]` | v0.1 | Validate trust root, mandatory bindings, gateway config, and catalog schema |
 | `mcpgear daemon start \| stop \| service-unit` | v0.1 / v0.3 | Run or stop `mcpgeard`, or print macOS `launchd` / Linux `systemd --user` unit templates |
 | `mcpgear proxy <server>` | v0.1 | Native stdio bridge invoked by coding agents over `data.sock` (auto-starts daemon if needed) |
-| `mcpgear sync [--repo <path>] [--dry-run] [--force <id>] [--json]` | v0.1 | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
+| `mcpgear sync [--repo <path>] [--dry-run] [--force <id>] [--json]` | v0.1 global, 0.4.0 for `--repo` | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
 | `mcpgear adopt <id> --agent <agent>` | v0.1 | Explicitly transfer an unmanaged provider entry into `mcpgear` ownership |
-| `mcpgear status [--repo <path>] [--json]` | v0.1 | Show exposure mode, policy status, and daemon health |
+| `mcpgear status [--repo <path>] [--json]` | v0.1 base command, 0.4.0 for `--repo` | Show exposure mode, policy status, and daemon health |
 | `mcpgear brief [--for <agent>] [--server <id>] [--json \| --markdown]` | v0.1 | Emit sanitized, bounded healthy-MCP summary & child-agent handoff hints |
 | `mcpgear on <id>` / `off <id>` | v0.1 / v0.2 | Local toggle via `local.override.yaml` (`on` for non-public servers requires OS human presence) |
 | `mcpgear call <server> <tool> [--json \| --stdin \| --arg k=v]` | v0.1 / v0.2 | Invoke a Mode B tool (`--fields`, `--max-bytes`, `--compact`, `--envelope`, `--raw`, `--ticket`) |
-| `mcpgear rollback [--repo <path> [--json]]` / `uninstall` | v0.1 / v0.2 | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
+| `mcpgear rollback [--repo <path> [--json]]` / `uninstall` | v0.1 rollback, v0.2 uninstall, 0.4.0 for `--repo` and rollback `--json` | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
 | `mcpgear doctor [--json]` | v0.1 | Verify daemon health, trust root, `.mcp.json` shadowing, foreign skills, and sandbox socket path |
 | `mcpgear auth login <id \| --all> [--headless]` / `status` / `revoke` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification + RFC 7009 revocation |
 | `mcpgear diff <id>` / `lock --approve <id> --key <ssh_key>` | v0.2 | Inspect upstream catalog drift and SSH-sign `locks/<id>.json` |
@@ -543,6 +562,7 @@ Coding agents operating in environments with `mcpgear` should follow [`AGENTS.md
 - [x] **v0.3.1:** Hardened macOS `Tailscale.app` WhoIs fallback + dynamic Linux socket probing, safe `adopt --agent all` preflight + PreToolUse guard, fail-closed OAuth discovery with `User-Agent` + strict RFC 6749 scope validation, safe `~` path expansion, commit-tagged `--version`
 - [x] **v0.3.2:** RFC 8414/7591 DCR `grant_types` negotiation & response validation, static `--oauth-client-id` / `--oauth-cimd-url` / `--oauth-quirk` (`[providers.expo]`), login-before-write `add` with config/token lock serialization & CAS, `auth_required` vs `store_locked` separation, OAuth stdin hang & synthetic SSH fixes, and Linux `clippy` fixes
 - [x] **v0.3.3:** Open `mcpgear proxy` sessions refresh expired OAuth tokens and reconnect after a daemon restart, without ever re-sending a dispatched call; `mcpgear-auth` packaging fix for crates.io
+- [ ] **0.4.0 (local candidate)** includes checkout-specific enrollment, policy, sync and rollback recovery, plus explicit HTTP body failures. See the [change log](docs/RELEASING.md).
 
 ---
 

@@ -2,6 +2,7 @@
 //! zero redirect following, reserved transport header protection, bounded error reads,
 //! `notifications/initialized`, and ID-matched multi-line SSE event parsing.
 
+use crate::body::{discard_error, read_success};
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION_2025_11_25, McpCallResult, McpPrompt,
     McpResource, McpResourceContent, McpTool, initialize_params,
@@ -14,7 +15,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const RESERVED_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -129,7 +129,7 @@ impl HttpMcpSession {
             .json(&req_body)
             .send()
             .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
+            .map_err(|e| TransportError::Http(e.without_url().to_string()))?;
         if resp.status().is_redirection() {
             return Err(TransportError::Http(format!(
                 "refused HTTP redirect ({}) to protect pinned origin",
@@ -156,7 +156,7 @@ impl HttpMcpSession {
             .json(&req_body)
             .send()
             .await
-            .map_err(|e| TransportError::Http(e.to_string()))?;
+            .map_err(|e| TransportError::Http(e.without_url().to_string()))?;
 
         let status = resp.status();
         if status.is_redirection() {
@@ -184,17 +184,16 @@ impl HttpMcpSession {
             .to_string();
 
         if !status.is_success() {
-            let text = read_bounded_text(resp, MAX_ERROR_BODY_BYTES).await;
+            discard_error(resp).await;
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 return Err(TransportError::AuthRejected {
                     status: status.as_u16(),
-                    body: text,
                 });
             }
-            return Err(TransportError::Http(format!("HTTP {status}: {text}")));
+            return Err(TransportError::Http(format!("HTTP {status}")));
         }
 
-        let text = read_bounded_text(resp, 16 * 1024 * 1024).await;
+        let text = read_success(resp).await?;
         let rpc_resp: JsonRpcResponse = if content_type.contains("text/event-stream") {
             extract_sse_jsonrpc_for_id(&text, &json!(id))?
         } else {
@@ -202,10 +201,7 @@ impl HttpMcpSession {
         };
 
         if let Some(err) = rpc_resp.error {
-            return Err(TransportError::Rpc {
-                code: err.code,
-                message: err.message,
-            });
+            return Err(TransportError::Rpc { code: err.code });
         }
         Ok(rpc_resp.result.unwrap_or(Value::Null))
     }
@@ -322,19 +318,6 @@ impl HttpMcpSession {
         }
         Ok(prompts)
     }
-}
-
-async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
-    let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-    }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Joins multi-line SSE `data:` fields per event block and returns ONLY the JSON-RPC

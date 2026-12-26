@@ -25,22 +25,38 @@ pub enum TransportError {
     Closed,
     #[error("upstream request timed out after {0}ms")]
     Timeout(u64),
-    #[error("JSON-RPC protocol error ({code}): {message}")]
-    Rpc { code: i64, message: String },
-    #[error("HTTP authentication rejected ({status}): {body}")]
-    AuthRejected { status: u16, body: String },
-    #[error("gateway policy denied ({status}): {body}")]
-    PolicyDenied { status: u16, body: String },
-    #[error("gateway rejected invalid arguments ({status}): {body}")]
-    InvalidArguments { status: u16, body: String },
+    #[error("JSON-RPC protocol error ({code})")]
+    Rpc { code: i64 },
+    #[error("HTTP authentication rejected ({status})")]
+    AuthRejected { status: u16 },
+    #[error("gateway policy denied ({status})")]
+    PolicyDenied { status: u16 },
+    #[error("gateway rejected invalid arguments ({status})")]
+    InvalidArguments { status: u16 },
+    #[error("HTTP response body exceeded safety limit ({0} bytes)")]
+    BodyTooLarge(usize),
+    #[error("HTTP response body read failed before completion")]
+    BodyReadFailed,
+    #[error("HTTP response body was not valid UTF-8")]
+    InvalidUtf8,
     #[error("HTTP transport error: {0}")]
     Http(String),
     #[error("upstream JSON-RPC line exceeded safety limit ({0} bytes)")]
     LineTooLarge(usize),
-    #[error("serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    #[error("JSON error at line {line}, column {column}")]
+    Serde { line: usize, column: usize },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+// Serde data errors can quote untrusted field values, including credentials.
+impl From<serde_json::Error> for TransportError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serde {
+            line: error.line(),
+            column: error.column(),
+        }
+    }
 }
 
 pub struct StdioSession {
@@ -238,10 +254,7 @@ impl StdioSession {
                     continue;
                 }
                 if let Some(err) = msg.error {
-                    return Err(TransportError::Rpc {
-                        code: err.code,
-                        message: err.message,
-                    });
+                    return Err(TransportError::Rpc { code: err.code });
                 }
                 return Ok(msg.result.unwrap_or(Value::Null));
             }

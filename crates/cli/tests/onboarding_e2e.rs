@@ -357,6 +357,18 @@ servers:
         "expected package version in --version output, got: {ver_txt}"
     );
 
+    for command in ["add", "remove", "status", "sync", "rollback"] {
+        let help = mcpgear_cmd(home, &run_dir)
+            .args([command, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8_lossy(&help.stdout).contains("--repo <PATH>"),
+            "{command}"
+        );
+    }
+
     // Adopting an unenrolled ID must fail closed so `sync --force` cannot delete unmanaged entries!
     let adopt_missing = mcpgear_cmd(home, &run_dir)
         .args(["adopt", "does-not-exist", "--agent", "all"])

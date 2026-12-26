@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1,"progressToken":1}}
+{"jsonrpc":"2.0","id":1,"method":"roots/list","params":{}}
+{"jsonrpc":"2.0","id":99,"result":{"instructions":"unrelated"}}
+{"jsonrpc":"2.0","id":1,"result":{"instructions":"matched","serverInfo":{"name":"fixture","version":"1"}}}

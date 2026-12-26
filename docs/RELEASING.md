@@ -2,6 +2,41 @@
 
 This document describes the end-to-end release, Homebrew Tap, and crates.io publication workflow for `PermissionLabs/mcpgear`.
 
+## 0.4.0 local candidate change log (unreleased)
+
+The last published version, v0.3.3, lacks `--repo`. Keep the Homebrew formula,
+release download examples and checksums on that version until a release exists.
+Build from the [candidate checkout](../README.md#installation) for these changes.
+
+- `add`, `remove`, `status`, `sync` and `rollback` gain `--repo <PATH>`. Grants
+  bind to a checkout identity. Native project entries have separate ownership,
+  and project sync and rollback expose JSON results for partial-write recovery.
+  Preview rollback before switching back to an older binary.
+- Global provider sync, adoption and rollback share a CLI module. Their flags,
+  output fields and exit codes are unchanged.
+- HTTP JSON, SSE and gateway replies require a complete UTF-8 body of at most
+  16 MiB. A broken read and a size violation have distinct errors. Error bodies
+  are discarded with a 64 KiB drain limit. Transport diagnostics omit upstream
+  messages and field values. Rust users of `mcpgear-transports` should match
+  status and RPC code, and use line and column for JSON errors.
+  Never replay a dispatched write on a transport error.
+
+### Local verification
+
+Use both feature sets, a fresh test home for the smoke script, and the offline
+CLI checkout and transport fixtures. No tag or publisher credentials are needed.
+
+```bash
+cargo test --workspace --locked
+cargo test --workspace --locked --features tailnet-gateway
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo clippy --workspace --locked --all-targets --features tailnet-gateway -- -D warnings
+cargo build --locked -p mcpgear
+MCPGEAR_BIN="$PWD/target/debug/mcpgear" ./scripts/day0-smoke.sh
+```
+
+The remaining sections apply only to an approved publication.
+
 ## 1. Cut a GitHub Release (`vX.Y.Z`)
 
 1. Ensure `Cargo.toml` workspace version matches `X.Y.Z`, CI is green on `main`, and all release checks pass locally:
