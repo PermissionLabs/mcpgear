@@ -14,7 +14,7 @@ pub struct ManagedState {
     pub pending_journal: BTreeMap<String, PendingWriteIntent>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetLedger {
     /// Exact semantically normalized map of `server_id -> rendered JSON entry` last written by mcpgear.
     pub owned_entries: BTreeMap<String, Value>,

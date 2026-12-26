@@ -1,6 +1,8 @@
 //! Explicit, checkout-only provider sync. No project skills, hooks or global writes.
 use super::*;
 use mcpgear_agent_adapters::project::{project_path, sync_project_target};
+use mcpgear_agent_adapters::{AdapterError, TargetSyncReport};
+use serde::Serialize;
 use std::os::unix::fs::OpenOptionsExt;
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -145,76 +147,206 @@ pub(super) async fn cmd_project(
         if !owned && !desired {
             continue;
         }
-        if global_paths.iter().any(|p| same_path(p, &target)) {
-            bail!(
-                "project target {} overlaps a global provider path",
-                target.display()
-            );
-        }
-        targets.push(kind);
+        targets.push((kind, target));
     }
 
-    // Preflight every participating file before the first write. Re-read on apply
-    // and persist per target so a later I/O failure does not orphan prior writes.
     let mut reports = Vec::new();
-    for kind in &targets {
-        reports.push(sync_project_target(
-            *kind, &repo, &servers, &mut state, &force, true,
-        )?);
-    }
-    let mut conflicts = reports.iter().any(|r| !r.conflicts.is_empty());
-    let mut unprocessed = Vec::new();
-    if !dry_run && !conflicts {
+    let mut completed = 0;
+    let mut saved = false;
+    // Preview every target before writing. On apply, re-read each file and
+    // retain its report even if the subsequent ownership save fails.
+    let mut run_pass = |preview: bool| -> Result<bool, ProjectError> {
         reports.clear();
-        for &kind in &targets {
-            let report = sync_project_target(kind, &repo, &servers, &mut state, &force, false)?;
+        let mut conflicts = false;
+        for (kind, path) in &targets {
+            let failure = |message| ProjectError {
+                stage: if preview { "preflight" } else { "apply" },
+                agent: *kind,
+                path: path.clone(),
+                message,
+            };
+            if global_paths.iter().any(|p| same_path(p, path)) {
+                return Err(failure(
+                    "project target overlaps a global provider path".into(),
+                ));
+            }
+            // Adapters can drop stale ownership without writing the provider file.
+            let key = path.display().to_string();
+            let prior = if preview {
+                None
+            } else {
+                state.targets.get(&key).cloned()
+            };
+            let report = sync_project_target(*kind, &repo, &servers, &mut state, &force, preview)
+                .map_err(|e| failure(describe_error(e)))?;
             conflicts |= !report.conflicts.is_empty();
+            let changed = report.wrote || (!preview && prior.as_ref() != state.targets.get(&key));
             reports.push(report);
-            state.save(&ledger)?;
+            if preview {
+                continue;
+            }
             if conflicts {
-                unprocessed.extend_from_slice(&targets[reports.len()..]);
                 break;
             }
+            if changed {
+                state.save(&ledger).map_err(|e| ProjectError {
+                    stage: "ledger",
+                    agent: *kind,
+                    path: ledger.clone(),
+                    message: e.to_string(),
+                })?;
+                saved = true;
+            }
+            completed += 1;
         }
-    }
+        Ok(conflicts)
+    };
+
+    let preview = run_pass(true);
+    let blocked = !matches!(preview, Ok(false));
+    let error = if dry_run || blocked {
+        preview.err()
+    } else {
+        run_pass(false).err()
+    };
+    // A parser error may follow a conflict on another file.
+    let conflicts = reports.iter().any(|r| !r.conflicts.is_empty());
+    let failed = conflicts || error.is_some();
+    let wrote = reports.iter().any(|r| r.wrote);
+    let status = if blocked {
+        "preflight_blocked"
+    } else if failed {
+        if saved || wrote { "partial" } else { "failed" }
+    } else if dry_run {
+        "dry_run"
+    } else {
+        "applied"
+    };
+    let unprocessed: Vec<_> = if failed {
+        targets[completed..].iter().map(|(kind, _)| *kind).collect()
+    } else {
+        Vec::new()
+    };
+    let operation = if rollback { "rollback" } else { "sync" };
+    let recovery = failed.then(|| {
+        let advice = if error.as_ref().is_some_and(|e| e.stage == "ledger") {
+            if !reports.last().is_some_and(|r| r.wrote) {
+                "Ownership was not saved. This provider file stayed unchanged. Repair state storage and retry the ownership update."
+            } else if rollback {
+                "Ownership was not saved after removal. Check the provider file for removed entries. Repair state storage and retry rollback to clear stale ownership."
+            } else {
+                "Ownership was not saved after a file change. Check this provider's changes. New entries may be unmanaged and edits or deletions may leave stale ownership. Repair state storage before retrying."
+            }
+        } else if blocked {
+            "No project files were changed. Inspect the reported files and resolve errors or conflicting IDs without overwriting user edits."
+        } else if wrote {
+            "Earlier writes remain in place. Inspect the reported files and resolve the failure before retrying."
+        } else if saved {
+            "Earlier ownership updates remain saved. No project files were written. Inspect the reported failure before retrying."
+        } else {
+            "No project files were written. Inspect the reported failure before retrying."
+        };
+        format!("{advice} From the checkout, preview with `mcpgear {operation} --repo . --dry-run`.")
+    });
+
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "repo": repo.root,
+                "operation": operation,
+                "status": status,
                 "dry_run": dry_run,
                 "has_conflicts": conflicts,
                 "targets": reports,
                 "unsupported_providers": unsupported,
                 "unprocessed_providers": unprocessed,
+                "error": error,
+                "recovery": recovery,
             }))?
         );
     } else {
-        println!("Project {} (dry-run={dry_run})", repo.root.display());
-        for kind in unprocessed {
-            eprintln!("{} was not applied due to an earlier conflict", kind.as_str());
-        }
+        println!(
+            "Project {operation} {} (dry-run={dry_run}, status={status})",
+            repo.root.display()
+        );
         for kind in unsupported {
-            eprintln!("{} does not support project sync", kind.as_str());
+            eprintln!("{} does not support project {operation}", kind.as_str());
         }
         for report in reports {
-            println!(
-                "[{}] {} (wrote={})",
-                report.agent.as_str(),
-                report.target_path.display(),
-                report.wrote
+            print_target(&report);
+        }
+        if let Some(e) = error {
+            eprintln!(
+                "ERROR [{}] {} {}: {}",
+                e.agent.as_str(),
+                e.stage,
+                e.path.display(),
+                e.message
             );
-            for change in report.changes {
-                println!("  {change:?}");
-            }
-            for conflict in report.conflicts {
-                eprintln!("  CONFLICT {conflict:?}. Inspect the project file before retrying.");
+        }
+        if !blocked {
+            for kind in unprocessed {
+                eprintln!("{} did not complete", kind.as_str());
             }
         }
+        if let Some(hint) = recovery {
+            eprintln!("{hint}");
+        }
     }
-    Ok(if conflicts {
+    Ok(if failed {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
     })
+}
+
+#[derive(Serialize)]
+struct ProjectError {
+    stage: &'static str,
+    agent: AgentKind,
+    path: PathBuf,
+    message: String,
+}
+
+// Parser diagnostics can quote arbitrary lines of a provider configuration.
+fn describe_error(error: AdapterError) -> String {
+    match error {
+        AdapterError::Io { source, .. } => source.to_string(),
+        AdapterError::Json { source, .. } => format!(
+            "invalid JSON at line {}, column {}",
+            source.line(),
+            source.column()
+        ),
+        AdapterError::Toml { .. } => "invalid TOML".into(),
+        AdapterError::InvalidStructure { reason, .. } => reason,
+    }
+}
+
+fn print_target(report: &TargetSyncReport) {
+    let plan_only = report.dry_run || !report.conflicts.is_empty();
+    let label = if plan_only {
+        "plan only"
+    } else if report.wrote {
+        "written"
+    } else {
+        "unchanged"
+    };
+    println!(
+        "[{}] {} ({label}, wrote={})",
+        report.agent.as_str(),
+        report.target_path.display(),
+        report.wrote
+    );
+    for change in &report.changes {
+        let prefix = if plan_only { "plan only: " } else { "" };
+        println!("  {prefix}{change:?}");
+    }
+    for conflict in &report.conflicts {
+        eprintln!(
+            "  CONFLICT [{}] {}: {conflict:?}",
+            report.agent.as_str(),
+            report.target_path.display()
+        );
+    }
 }

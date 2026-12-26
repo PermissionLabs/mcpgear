@@ -515,6 +515,9 @@ enum Commands {
         repo: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
+        /// Report project rollback results as JSON
+        #[arg(long, requires = "repo")]
+        json: bool,
     },
     /// Remove all mcpgear-owned provider configs and generated SKILL.md copies
     Uninstall {
@@ -908,8 +911,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         },
         Commands::Profile { action } => cmd_profile(&paths, action).await,
         Commands::Trust { repo_path } => cmd_trust(&paths, &repo_path).await,
-        Commands::Rollback { repo, dry_run } => match repo {
-            Some(path) => cmd_project(&paths, &path, dry_run, true, vec![], false).await,
+        Commands::Rollback { repo, dry_run, json } => match repo {
+            Some(path) => cmd_project(&paths, &path, dry_run, true, vec![], json).await,
             None => cmd_rollback(&paths, dry_run, false).await,
         },
         Commands::Uninstall { dry_run } => cmd_rollback(&paths, dry_run, true).await,

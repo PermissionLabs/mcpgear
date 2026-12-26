@@ -349,11 +349,35 @@ Project sync uses root policy, performs a three-way merge and keeps a separate
 ownership ledger under the local state directory. It rejects linked project
 targets and malformed files. Resolve unmanaged collisions manually. A forced
 sync still needs approval and only affects previously managed IDs. Each file
-is replaced atomically. If a later write fails, inspect the reported error and
-rerun the preview.
+is replaced atomically. The whole set of files is not a single transaction.
+
+Both `sync --repo` and `rollback --repo` accept `--json`. Setup errors before target selection (including invalid checkouts or unreadable ownership state) can exit with diagnostics on stderr and no JSON. Once project targets
+are selected, read `status` alongside the exit code and each target's `wrote`
+flag. A listed change can be a plan, including when a real run is blocked.
+
+| Status | Meaning |
+|---|---|
+| `dry_run` | Preview succeeded. No files were written. |
+| `preflight_blocked` | A conflict or invalid target blocked the entire run, including clean providers. No project files changed. |
+| `applied` | All selected providers completed. Unchanged files have `wrote: false`. |
+| `failed` | No provider file or ownership update was saved before the failure. |
+| `partial` | Processing stopped after a provider file or ownership update was written. Earlier changes remain in place. |
+
+On failure (exit 1), `unprocessed_providers` includes every incomplete provider,
+including the one that failed. Review `targets[].conflicts`, `error` and
+`recovery`. Resolve collisions without discarding user edits, then repeat the
+same operation with `--dry-run` from the checkout. To undo recorded sync
+writes, preview `rollback --repo` first. It covers **all** entries managed in
+that checkout, including earlier runs. If `error.stage` is `ledger`, a file
+may have been written without recording ownership. Check the failed provider's
+`target_path` and `wrote` flag. Repair the storage at `error.path` first.
+New entries can appear unmanaged, while updates and removals can leave stale
+ownership. Preview the same operation again. Retrying rollback can clear
+stale ownership after a removal, even when no file needs rewriting.
+MCPGear does not create a backup of your entire provider file.
 
 ```bash
-mcpgear rollback --repo ./alpha --dry-run
+mcpgear rollback --repo ./alpha --dry-run --json
 mcpgear rollback --repo ./alpha          # remove managed entries, keep enrollment
 mcpgear remove alpha-tools --repo ./alpha --dry-run
 mcpgear remove alpha-tools --repo ./alpha
@@ -450,13 +474,13 @@ lock_write = false
 | `mcpgear validate [--json]` | v0.1 | Validate trust root, mandatory bindings, gateway config, and catalog schema |
 | `mcpgear daemon start \| stop \| service-unit` | v0.1 / v0.3 | Run or stop `mcpgeard`, or print macOS `launchd` / Linux `systemd --user` unit templates |
 | `mcpgear proxy <server>` | v0.1 | Native stdio bridge invoked by coding agents over `data.sock` (auto-starts daemon if needed) |
-| `mcpgear sync [--repo <path>] [--dry-run] [--force <id>]` | v0.1 | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
+| `mcpgear sync [--repo <path>] [--dry-run] [--force <id>] [--json]` | v0.1 | Enforce bindings & policy gate, 3-way merge native configs, materialize flat Mode B skills |
 | `mcpgear adopt <id> --agent <agent>` | v0.1 | Explicitly transfer an unmanaged provider entry into `mcpgear` ownership |
 | `mcpgear status [--repo <path>] [--json]` | v0.1 | Show exposure mode, policy status, and daemon health |
 | `mcpgear brief [--for <agent>] [--server <id>] [--json \| --markdown]` | v0.1 | Emit sanitized, bounded healthy-MCP summary & child-agent handoff hints |
 | `mcpgear on <id>` / `off <id>` | v0.1 / v0.2 | Local toggle via `local.override.yaml` (`on` for non-public servers requires OS human presence) |
 | `mcpgear call <server> <tool> [--json \| --stdin \| --arg k=v]` | v0.1 / v0.2 | Invoke a Mode B tool (`--fields`, `--max-bytes`, `--compact`, `--envelope`, `--raw`, `--ticket`) |
-| `mcpgear rollback [--repo <path>]` / `uninstall` | v0.1 / v0.2 | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
+| `mcpgear rollback [--repo <path> [--json]]` / `uninstall` | v0.1 / v0.2 | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
 | `mcpgear doctor [--json]` | v0.1 | Verify daemon health, trust root, `.mcp.json` shadowing, foreign skills, and sandbox socket path |
 | `mcpgear auth login <id \| --all> [--headless]` / `status` / `revoke` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification + RFC 7009 revocation |
 | `mcpgear diff <id>` / `lock --approve <id> --key <ssh_key>` | v0.2 | Inspect upstream catalog drift and SSH-sign `locks/<id>.json` |

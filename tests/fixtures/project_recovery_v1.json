@@ -1,0 +1,8 @@
+[
+  {"agent": "claude", "path": ".mcp.json", "global": ".claude.json", "key": "mcpServers", "user": {"type": "stdio", "command": "user"}},
+  {"agent": "codex", "path": ".codex/config.toml", "global": ".codex/config.toml", "key": "mcp_servers", "user": {"command": "user"}},
+  {"agent": "antigravity", "path": ".agents/mcp_config.json", "global": ".gemini/config/mcp_config.json", "key": "mcpServers", "user": {"command": "user", "disabled": true}},
+  {"agent": "cursor", "path": ".cursor/mcp.json", "global": ".cursor/mcp.json", "key": "mcpServers", "user": {"command": "user"}},
+  {"agent": "gemini-cli", "path": ".gemini/settings.json", "global": ".gemini/settings.json", "key": "mcpServers", "user": {"command": "user"}},
+  {"agent": "opencode", "path": "opencode.json", "global": ".config/opencode/opencode.json", "key": "mcp", "user": {"type": "local", "command": ["user"], "enabled": false}}
+]
