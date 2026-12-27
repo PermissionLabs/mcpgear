@@ -100,26 +100,51 @@ installation on your PATH.
 ```bash
 cargo build --locked --release -p mcpgear
 bin="$PWD/target/release/mcpgear"
-"$bin" --version                   # mcpgear 0.4.0 (short commit in Git builds)
-git rev-parse --short HEAD          # compare with the reported commit
-for cmd in add remove status sync rollback; do
-  "$bin" "$cmd" --help | grep -F -- '--repo <PATH>' || exit 1
-done
+python3 -I scripts/candidate-smoke.py "$bin"
 MCPGEAR_BIN="$bin" ./scripts/day0-smoke.sh
+git rev-parse --short HEAD  # compare with the commit printed for Git builds
 ```
 
-For a separate local installation, run `cargo install --locked --path crates/cli --root "$HOME/.local/mcpgear-candidate"`.
-Put its `bin` directory first on PATH for the CLI and any editor launching
-`mcpgear proxy`. Check `command -v mcpgear` and `mcpgear --version` in that
-environment. Stop an older daemon with `mcpgear daemon stop` before switching
-versions. The next call starts the matching daemon with default settings.
-Global provider entries may still point to the old executable by absolute
-path. Preview with the new binary's `mcpgear sync --dry-run`, review the
-changes, then run `mcpgear sync` to refresh those entries. If you installed
-a service unit, regenerate it with `mcpgear daemon service-unit` and update
-the installed unit before restarting. Check the executable path before
-opening an editor.
-See the [candidate checks and change log](docs/RELEASING.md) for both builds.
+Use Python 3.11+ for the candidate runner (`tomllib`), Bash for
+[Day-0](#zero-pollution-day-0-sandbox), and system Git and `/usr/bin/python3`
+for the offline fixtures. Pass the same trusted executable to both commands.
+Each uses a fresh home, local stdio mocks and private daemon sockets. Use a
+host without `/etc/mcpgear/machine.toml`. The candidate runner checks `0.4.0`
+and all five `--repo` commands, previews enrollment and removal, and seeds
+public bindings for two temporary Git checkouts without requesting approval.
+It manages a foreground daemon. Run Day-0 separately to check auto-start.
+See [local verification](docs/RELEASING.md#local-verification) for coverage.
+
+#### Switch builds and check your editor
+
+1. **Prepare.** For a separate install, run
+   `cargo install --locked --path crates/cli --root "$HOME/.local/mcpgear-candidate"`
+   and repeat the smoke with that root's `bin/mcpgear`. On an existing setup,
+   keep the old binary and record its path. Close editors, stop any managed
+   service and run the old binary's `daemon stop`. Privately back up the catalog,
+   local state, generated files and affected editor configs together.
+2. **Activate.** Put the candidate's directory first on PATH for both your shell
+   and editor. Verify `command -v mcpgear` and `mcpgear --version` in each launch
+   environment. For a new setup, follow [Quick Start](#quick-start). For an
+   upgrade, keep your existing configuration, run `mcpgear validate`, review
+   `mcpgear sync --dry-run`, then run `mcpgear sync` to refresh absolute global
+   proxy paths. Regenerate any installed unit with `mcpgear daemon service-unit`
+   for your platform before restarting it. Otherwise the next call starts the daemon.
+3. **Check recognition manually.** After [project sync](#keep-mcp-servers-local-to-a-git-checkout),
+   reopen each trusted checkout separately. Compare the editor's MCP list with
+   `mcpgear status --repo . --json`. In the example, expect `github` in both,
+   `alpha-tools` only in alpha and `beta-tools` only in beta. List tools or run
+   a known read-only test tool in each project. If a server is missing, check
+   project trust, the proxy's working directory and PATH, and `mcpgear doctor`.
+   A successful smoke cannot establish what an editor loaded.
+4. **Return to v0.3.3.** Close editors. With the candidate still active, preview
+   `mcpgear rollback --repo <path> --dry-run --json` for **each** checkout and
+   apply without `--dry-run` after reviewing. Resolve conflicts first. Rollback
+   keeps registrations. Unless restoring a backup, [remove the project grants](#keep-mcp-servers-local-to-a-git-checkout)
+   with the candidate. Stop its service and daemon. If using a backup, restore
+   the matching pre-upgrade files together, preserving any newer user edits.
+   Never run v0.3.3 against repo-only grants. Restore the old PATH and service
+   unit, validate, preview global sync, then sync and recheck the editor.
 
 ### Published release channels (v0.3.3, no `--repo`)
 

@@ -53,3 +53,52 @@ pub(crate) async fn discard_error(mut response: Response) {
     })
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body::{Body, Frame};
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    struct Chunks {
+        sizes: std::vec::IntoIter<usize>,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Body for Chunks {
+        type Data = &'static [u8];
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let size = self.sizes.next().expect("read past the 64 KiB limit");
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            Poll::Ready(Some(Ok(Frame::data(&[0; 32768][..size]))))
+        }
+    }
+
+    #[tokio::test]
+    async fn error_drain_stops_on_the_chunk_reaching_or_crossing_64_kib() {
+        // Every frame is ready. At 65535 bytes we must poll once more, then
+        // stop without even probing for EOF, independently of the timer.
+        let cases: Vec<Vec<usize>> = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/transport_error_drain_v1.json"
+        ))
+        .unwrap();
+        for sizes in cases {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let body = reqwest::Body::wrap(Chunks {
+                sizes: sizes.into_iter(),
+                polls: polls.clone(),
+            });
+            discard_error(http::Response::new(body).into()).await;
+            assert_eq!(polls.load(Ordering::Relaxed), 3);
+        }
+    }
+}

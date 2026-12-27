@@ -23,8 +23,10 @@ Build from the [candidate checkout](../README.md#installation) for these changes
 
 ### Local verification
 
-Use both feature sets, a fresh test home for the smoke script, and the offline
-CLI checkout and transport fixtures. No tag or publisher credentials are needed.
+Use Python 3.11+ for the candidate runner and its regression tests, Bash for
+Day-0, and system Git and `/usr/bin/python3` for the fixtures. Use a host
+without `/etc/mcpgear/machine.toml`. Each smoke creates its own temporary home.
+No tag or publisher credentials are needed.
 
 ```bash
 cargo test --workspace --locked
@@ -32,12 +34,27 @@ cargo test --workspace --locked --features tailnet-gateway
 cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo clippy --workspace --locked --all-targets --features tailnet-gateway -- -D warnings
 cargo build --locked -p mcpgear
-MCPGEAR_BIN="$PWD/target/debug/mcpgear" ./scripts/day0-smoke.sh
+bin="$PWD/target/debug/mcpgear"
+python3 -I scripts/candidate-smoke.py "$bin"
+MCPGEAR_BIN="$bin" ./scripts/day0-smoke.sh
+python3 -I tests/candidate_smoke.py "$bin"
 cargo build --locked --release -p mcpgear --features tailnet-gateway
+bin="$PWD/target/release/mcpgear"
+python3 -I scripts/candidate-smoke.py "$bin"
+MCPGEAR_BIN="$bin" ./scripts/day0-smoke.sh
 ```
 
-The Day-0 script checks global use. The workspace tests include
-`repo_scope_e2e` for project isolation, sync and rollback.
+Pass a trusted binary by explicit path. Day-0 independently tests onboarding
+and daemon auto-start. The candidate runner disables auto-start, starts
+`daemon start` in the foreground, waits for readiness and reaps it on exit.
+It reuses the `repo_scope_e2e` stdio fixture for global and checkout calls,
+cross-checkout denials, write-free previews and repeat project sync. It checks
+Claude, Codex and Antigravity configs after each operation, including global
+rollback while the second checkout remains active. The regression tests inject
+bad files, misleading reports and process failures into real candidate runs.
+Human approval and [editor recognition](../README.md#switch-builds-and-check-your-editor)
+remain manual checks. The workspace suite covers additional providers and partial
+write recovery.
 
 The remaining sections apply only to an approved publication.
 
