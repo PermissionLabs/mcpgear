@@ -14,4 +14,4 @@ pub use human_presence::*;
 pub use oauth::*;
 pub use quirks::*;
 pub use secret::*;
-pub use token_store::{MigrationGuard, TokenStoreReport, TokenVault, VaultError};
+pub use token_store::{MigrationGuard, TokenStoreReport, TokenVault, VaultError, build_id};

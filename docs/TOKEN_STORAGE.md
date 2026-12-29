@@ -90,7 +90,8 @@ All steps run under the existing `oauth-tokens.lock` file lock.
   tokens. If the keychain cannot be written, the file stays as it was and its tokens are not used.
 - **A running daemon blocks a move or takeover.** It could be waiting for a new refresh token and
   would lose it. `mcpgear auth unlock` stops it first. A stopping daemon starts no new refresh, waits
-  up to 18 seconds for one in flight and saves the result before it gives up its lock. Version 0.3.3
+  up to 18 seconds for one in flight and saves the result before it gives up its lock. It accepts no
+  calls in that time. A new call waits for the lock and then starts the next daemon. Version 0.3.3
   does not wait, so stopping it during a refresh can cost that one login.
 - **A refresh that cannot be saved** (the keychain locked during the request) stays in the daemon's
   memory. The daemon tries again every 30 seconds and before the next use, and does not exit for
@@ -114,8 +115,18 @@ All steps run under the existing `oauth-tokens.lock` file lock.
 - **The saved item is missing,** for example after the login keychain was replaced. `mcpgear` stops
   instead of treating this as "no logins", because the next save would drop all of them. Restore the
   keychain, or start over.
-- **The item or `oauth-tokens.json` is damaged.** The error shows only the position, not the content.
-  Restore it, or start over.
+- **The state directory was moved or renamed.** The item belongs to its old path. Move the directory
+  back. The error says so if the keychain has tokens for another state directory.
+- **`oauth-tokens.json` is damaged, but the tokens are still in the keychain.** Do not delete the
+  file. Replace its content with this marker, and the newest item is used again:
+
+  ```json
+  {"schema_version":2,"families":{},"keychain":{"revision":0,"has_item":true}}
+  ```
+- **The item is damaged, or the file is and the keychain has no tokens.** The error shows only the
+  position, not the content. Restore it, or start over.
+- **The daemon started with `headless = true`,** which was turned off later. Run
+  `mcpgear auth unlock`, which restarts it.
 
 To start over, delete `oauth-tokens.json` in `~/.local/state/mcpgear` and log in to each server
 again. The next login also deletes the old item. To delete it yourself, repeat this until it finds

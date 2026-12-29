@@ -6,8 +6,10 @@
 use mcpgear_auth::{compute_family_id, compute_identity_digest};
 use mcpgear_core::config::ExpectedIdentity;
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const NEW: &str = env!("CARGO_BIN_EXE_mcpgear");
@@ -43,6 +45,46 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// A token endpoint whose answer the test controls.
+struct Issuer(TcpListener);
+
+impl Issuer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://{}/token", self.0.local_addr().unwrap())
+    }
+
+    fn request(&self) -> TcpStream {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.0.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    return socket;
+                }
+                Err(_) => assert!(Instant::now() < end, "no token request"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn reply(mut request: TcpStream) {
+        let _ = request.read(&mut [0; 4096]).unwrap();
+        let reply = r#"{"access_token":"fake-access-token-0002","refresh_token":"fake-refresh-token-0002","token_type":"Bearer","expires_in":3600}"#;
+        write!(
+            request,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+        .unwrap();
     }
 }
 
@@ -163,6 +205,11 @@ servers:
             .spawn()
             .unwrap();
         let daemon = Daemon(child);
+        self.wait_until_running(exe);
+        daemon
+    }
+
+    fn wait_until_running(&self, exe: &Path) {
         let end = Instant::now() + Duration::from_secs(20);
         while !run(&mut self.mcpgear(exe, &["doctor"]))
             .1
@@ -171,7 +218,6 @@ servers:
             assert!(Instant::now() < end, "the daemon did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        daemon
     }
 
     /// Writes the file as a version without keychain support would.
@@ -221,10 +267,84 @@ servers:
     fn call(&self) -> (i32, String) {
         self.new_build(&["call", "mock", "echo", "--json", "{}"])
     }
+
+    /// Runs `during` while the daemon has stopped serving but still waits for a token response.
+    /// The response arrives after `delay`. Nothing else runs at the end.
+    fn while_daemon_drains<T: Send>(
+        &self,
+        delay: Duration,
+        during: impl FnOnce() -> T + Send,
+    ) -> T {
+        let issuer = Issuer::start();
+        self.write_plaintext_tokens_with(&issuer.endpoint(), Some("2026-01-01T00:00:00Z"));
+        let mut daemon = self.start_daemon(Path::new(NEW));
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| self.call());
+            let request = issuer.request();
+            // Not `daemon stop`, which would wait.
+            run_ok(Command::new("/bin/kill").arg(daemon.0.id().to_string()));
+            std::thread::sleep(Duration::from_millis(300));
+            // Otherwise a request could be sent that nobody will read.
+            assert!(!self.state("run/data.sock").exists());
+            let during = scope.spawn(during);
+            std::thread::sleep(delay);
+            assert!(daemon.0.try_wait().unwrap().is_none());
+            Issuer::reply(request);
+            during.join().unwrap()
+        });
+        daemon.wait();
+        result
+    }
+
+    /// A process that answers like the daemon of version 0.3.3, which knows no keychain.
+    fn start_old_daemon(&self, mode: &str) -> Daemon {
+        let script = r#"
+import fcntl, json, os, signal, socket, struct, sys, threading
+state, mode = sys.argv[1:]
+run = os.path.join(state, "run")
+os.makedirs(run, exist_ok=True)
+if mode == "unlocked":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    lock = open(os.path.join(run, "data.sock.lock"), "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+def serve(name):
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(os.path.join(run, name))
+    listener.listen()
+    while True:
+        conn = listener.accept()[0]
+        data = conn.makefile("rb")
+        size = data.read(4)
+        if len(size) < 4:
+            continue
+        op = json.loads(data.read(struct.unpack(">I", size)[0]))["op"]
+        reply = {
+            "ping": {"kind": "pong", "version": "0.3.3", "machine_id": "test"},
+            "status": {"kind": "status", "data": {"pid": os.getpid()}},
+            "auth_status": {"kind": "control_ok", "data": {"families": []}},
+        }[op]
+        raw = json.dumps(reply).encode()
+        conn.sendall(struct.pack(">I", len(raw)) + raw)
+threading.Thread(target=serve, args=("control.sock",), daemon=True).start()
+serve("data.sock")
+"#;
+        let child = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", script])
+            .arg(self.state(""))
+            .arg(mode)
+            .spawn()
+            .unwrap();
+        let daemon = Daemon(child);
+        self.wait_until_running(Path::new(NEW));
+        daemon
+    }
 }
 
 impl Drop for Home {
     fn drop(&mut self) {
+        // One that a call started by itself is not a child of this process.
+        let _ = self.mcpgear(Path::new(NEW), &["daemon", "stop"]).output();
         let _ = Command::new("/usr/bin/security")
             .arg("delete-keychain")
             .arg(self.keychain())
@@ -314,35 +434,17 @@ fn a_locked_keychain_fails_the_call_and_works_again_when_unlocked() {
 #[test]
 fn stopping_the_daemon_during_a_refresh_keeps_the_new_token() {
     let home = Home::new();
-    let issuer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    issuer.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/token", issuer.local_addr().unwrap());
-    home.write_plaintext_tokens_with(&endpoint, Some("2026-01-01T00:00:00Z"));
+    let issuer = Issuer::start();
+    home.write_plaintext_tokens_with(&issuer.endpoint(), Some("2026-01-01T00:00:00Z"));
     let mut daemon = home.start_daemon(Path::new(NEW));
 
     std::thread::scope(|scope| {
         scope.spawn(|| home.call());
-        let end = Instant::now() + Duration::from_secs(20);
-        let mut request = loop {
-            match issuer.accept() {
-                Ok((socket, _)) => break socket,
-                Err(_) => assert!(Instant::now() < end, "no token request"),
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let request = issuer.request();
         let stop = scope.spawn(|| home.new_build(&["daemon", "stop"]));
         std::thread::sleep(Duration::from_millis(500));
         assert!(!stop.is_finished(), "stop must wait for the daemon");
-
-        request.set_nonblocking(false).unwrap();
-        let _ = request.read(&mut [0; 4096]).unwrap();
-        let reply = r#"{"access_token":"fake-access-token-0002","refresh_token":"fake-refresh-token-0002","token_type":"Bearer","expires_in":3600}"#;
-        write!(
-            request,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-            reply.len()
-        )
-        .unwrap();
+        Issuer::reply(request);
         assert_eq!(stop.join().unwrap().0, 0);
     });
     daemon.wait();
@@ -351,5 +453,101 @@ fn stopping_the_daemon_during_a_refresh_keeps_the_new_token() {
     let _daemon = home.start_daemon(Path::new(NEW));
     let (code, text) = home.call();
     assert_eq!(code, 6, "{text}");
-    assert!(issuer.accept().is_err(), "the spent refresh token was sent");
+    assert!(
+        issuer.0.accept().is_err(),
+        "the spent refresh token was sent"
+    );
+}
+
+#[test]
+fn stopping_returns_although_another_daemon_starts_at_once() {
+    let home = Home::new();
+    let mut first = home.start_daemon(Path::new(NEW));
+    let stopped = AtomicBool::new(false);
+    let elapsed = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !stopped.load(Ordering::SeqCst) {
+                    // Returns at once while another daemon runs, else serves until it is stopped.
+                    // The idle limit ends the last one even if the cleanup below misses it.
+                    let args = ["daemon", "start", "--idle-exit-secs", "1"];
+                    run(&mut home.mcpgear(Path::new(NEW), &args));
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        let (code, text) = home.new_build(&["daemon", "stop"]);
+        let elapsed = start.elapsed();
+        stopped.store(true, Ordering::SeqCst);
+        first.wait();
+        // Ends the daemon that took over, so that its starter returns.
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            let _ = home.new_build(&["daemon", "stop"]);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(code, 0, "{text}");
+        elapsed
+    });
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+}
+
+#[test]
+fn stopping_a_daemon_without_a_lock_is_not_slower_than_before() {
+    let home = Home::new();
+    // Like a socket-activated daemon, this one holds no lock. It also ignores the signal.
+    let _daemon = home.start_old_daemon("unlocked");
+    let start = Instant::now();
+    home.new_build(&["daemon", "stop"]);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed > Duration::from_secs(1) && elapsed < Duration::from_secs(4),
+        "{elapsed:?}"
+    );
+}
+
+#[test]
+fn unlock_waits_for_a_daemon_that_is_already_stopping() {
+    let home = Home::new();
+    let (code, text) = home.while_daemon_drains(Duration::from_secs(4), || {
+        home.write_plaintext_tokens();
+        home.new_build(&["auth", "unlock"])
+    });
+    assert!(
+        code == 0 && text.contains("keychain (ready)"),
+        "{code} {text}"
+    );
+    home.assert_moved();
+}
+
+#[test]
+fn a_call_made_while_the_daemon_stops_starts_the_next_one() {
+    let home = Home::new();
+    let (code, text) = home.while_daemon_drains(Duration::from_secs(4), || {
+        run(home
+            .mcpgear(Path::new(NEW), &["call", "mock", "echo", "--json", "{}"])
+            .env_remove("MCPGEAR_NO_AUTOSTART"))
+    });
+    // The call got as far as the upstream server, which does not exist.
+    assert!(code == 6 && !text.contains("auto-start"), "{code} {text}");
+    let (_, text) = home.new_build(&["doctor"]);
+    assert!(text.contains("daemon:       running"), "{text}");
+}
+
+#[test]
+fn unlock_stops_a_daemon_of_a_version_without_keychain_support() {
+    let home = Home::new();
+    let mut daemon = home.start_old_daemon("locked");
+    let (code, text) = home.new_build(&["auth", "unlock"]);
+    assert!(
+        code == 0 && text.contains("Stopped mcpgeard"),
+        "{code} {text}"
+    );
+    daemon.wait();
+
+    // A daemon of this build keeps running.
+    let _daemon = home.start_daemon(Path::new(NEW));
+    let (code, text) = home.new_build(&["auth", "unlock"]);
+    assert!(code == 0 && !text.contains("Stopped"), "{code} {text}");
 }

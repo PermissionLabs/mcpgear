@@ -26,7 +26,7 @@ use mcpgear_agent_adapters::skills::detect_foreign_host_skills;
 use mcpgear_auth::{
     GateAvailability, HumanPresenceGate, MigrationGuard, OAuthError, OAuthFamilyManager,
     OAuthQuirkRegistry, PresenceOutcome, PresencePrompt, TokenStoreReport, build_oauth_http_client,
-    disable_core_dumps,
+    build_id, disable_core_dumps,
     collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
     execute_oauth_login_record, is_valid_oauth_scope_token, probe_oauth_discovery,
     sanitize_account_label, sanitize_remote_display,
@@ -1174,33 +1174,52 @@ async fn ping_daemon_bounded(sock: &Path) -> bool {
     )
 }
 
+async fn daemon_status(sock: &Path) -> Option<Value> {
+    let status = send_daemon_request(sock, &DaemonRequest::Status { cwd: None });
+    match tokio::time::timeout(std::time::Duration::from_millis(500), status).await {
+        Ok(Ok(DaemonResponse::Status { data })) => Some(data),
+        _ => None,
+    }
+}
+
+fn daemon_pid(status: &Value) -> Option<i32> {
+    let pid = i32::try_from(status["pid"].as_u64()?).ok()?;
+    (pid > 1).then_some(pid)
+}
+
+/// Longer than a stopping daemon keeps its lock to save the tokens of a refresh in flight.
+const DAEMON_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Stops the daemon that answers now and waits until it is gone. Another one may already run then.
 async fn stop_daemon_if_running(paths: &McpgearPaths) -> Result<bool> {
     let sock = paths.data_socket();
-    let status_res = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        send_daemon_request(&sock, &DaemonRequest::Status { cwd: None }),
-    )
-    .await;
-    let Ok(Ok(DaemonResponse::Status { data })) = status_res else {
+    let Some(pid) = daemon_status(&sock).await.as_ref().and_then(daemon_pid) else {
         return Ok(false);
     };
-    let Some(pid) = data["pid"].as_u64().and_then(|p| i32::try_from(p).ok()) else {
-        return Ok(false);
-    };
-    if pid <= 1 {
-        return Ok(false);
-    }
     #[cfg(unix)]
     {
+        // A socket-activated daemon holds no lock, and asking its socket would start the next one.
+        let holds_lock = !daemon_lock_is_free(paths);
         unsafe {
             let _ = libc::kill(pid, libc::SIGTERM);
         }
-        // A stopping daemon stops answering first and gives up its lock last, after it has saved
-        // the tokens of a refresh in flight. That can take as long as one token request.
-        for _ in 0..500 {
+        let limit = if holds_lock {
+            DAEMON_STOP_TIMEOUT
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        let end = tokio::time::Instant::now() + limit;
+        while tokio::time::Instant::now() < end {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if daemon_lock_is_free(paths) && !ping_daemon_bounded(&sock).await {
-                return Ok(true);
+            // The number may already belong to an unrelated process, so its end is not the only sign.
+            if unsafe { libc::kill(pid, 0) } != 0
+                || holds_lock
+                    && (daemon_lock_is_free(paths)
+                        || daemon_status(&sock)
+                            .await
+                            .is_some_and(|status| daemon_pid(&status) != Some(pid)))
+            {
+                break;
             }
         }
     }
@@ -1224,24 +1243,35 @@ async fn unlock_token_store(
     // First the keychain, so that a running daemon can still save what it holds.
     oauth_mgr.unlock_keychain_with_prompt().await?;
     let mut stopped = false;
-    let mut attempt = 0;
+    let end = tokio::time::Instant::now() + DAEMON_STOP_TIMEOUT;
     let report = loop {
         if oauth_mgr.takeover_pending().await? {
             stopped |= stop_daemon_if_running(paths).await?;
         }
         match oauth_mgr.unlock_with_prompt().await {
-            // An agent's call can start the daemon again right after it stopped.
-            Err(OAuthError::DaemonRunning) if attempt < 3 => attempt += 1,
+            // A daemon that is starting or already stopping does not answer, and an agent's call
+            // can start one again right after it stopped.
+            Err(OAuthError::DaemonRunning) if tokio::time::Instant::now() < end => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(OAuthError::DaemonRunning) => bail!(
+                "an mcpgear daemon keeps running, so its tokens were not taken over. Close the programs that use mcpgear and run `mcpgear auth unlock` again"
+            ),
             result => break result?,
         }
     };
-    // A daemon of another build cannot read tokens that this build saved.
+    // A daemon of another build cannot read tokens that this build saved. One that started before
+    // the tokens moved reports an error.
+    let other_build = report.backend == "keychain"
+        && daemon_status(&paths.data_socket())
+            .await
+            .is_some_and(|status| status["build"] != build_id());
     let daemon_auth = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         send_control_request(&paths.control_socket(), &ControlRequest::AuthStatus),
     )
     .await;
-    if matches!(daemon_auth, Ok(Ok(DaemonResponse::Error { .. }))) {
+    if other_build || matches!(daemon_auth, Ok(Ok(DaemonResponse::Error { .. }))) {
         stopped |= stop_daemon_if_running(paths).await?;
     }
     if stopped {
@@ -1297,6 +1327,26 @@ async fn ensure_daemon_running(paths: &McpgearPaths) -> Result<()> {
             sock.display()
         );
     }
+    // A stopping daemon keeps its lock until its tokens are saved, and one started before that would
+    // give up. Nothing has been sent to a daemon yet, so waiting repeats no request.
+    let end = tokio::time::Instant::now() + DAEMON_STOP_TIMEOUT;
+    loop {
+        while !daemon_lock_is_free(paths) && tokio::time::Instant::now() < end {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if ping_daemon_bounded(&sock).await {
+                return Ok(());
+            }
+        }
+        match start_daemon(paths).await {
+            // Another daemon got the lock first and may be stopping by now.
+            Err(_) if !daemon_lock_is_free(paths) && tokio::time::Instant::now() < end => {}
+            result => return result,
+        }
+    }
+}
+
+async fn start_daemon(paths: &McpgearPaths) -> Result<()> {
+    let sock = paths.data_socket();
     let exe = std::env::current_exe().context("failed to locate mcpgear executable")?;
     std::fs::create_dir_all(&paths.state_dir)?;
     let log_path = paths.state_dir.join("mcpgeard.log");

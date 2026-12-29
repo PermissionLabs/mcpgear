@@ -1200,7 +1200,16 @@ pub async fn run_daemon(
             (true, None, dl, cl)
         } else {
             // Hold exclusive startup lock through bind AND shutdown cleanup to prevent stale-socket races!
-            let lf = match acquire_exclusive_lock(&lock_path) {
+            let mut lock = acquire_exclusive_lock(&lock_path);
+            for _ in 0..3 {
+                if lock.is_ok() {
+                    break;
+                }
+                // A command that only checks the lock holds it for an instant.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                lock = acquire_exclusive_lock(&lock_path);
+            }
+            let lf = match lock {
                 Ok(f) => f,
                 Err(e) => {
                     // If another healthy mcpgeard is already serving this socket, exit 0 cleanly
@@ -1384,6 +1393,13 @@ pub async fn run_daemon(
         let _ = tx.send(());
     }
     reaper_handle.abort();
+    // Nobody accepts connections from here on. Without the sockets a caller sees that at once and
+    // waits for the next daemon. With socket activation, systemd keeps them for that daemon.
+    drop((listener, ctrl_listener));
+    if !inherited {
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&ctrl_sock_path);
+    }
     // The next daemon may be another build, so finish token refreshes while the lock is held.
     let saved = tokio::time::timeout(REFRESH_DRAIN_TIMEOUT, state.oauth.stop_refreshing()).await;
     if saved != Ok(true) {
@@ -1392,10 +1408,6 @@ pub async fn run_daemon(
         );
     }
     state.mode_b_pool.shutdown_all().await;
-    if !inherited {
-        let _ = std::fs::remove_file(&sock_path);
-        let _ = std::fs::remove_file(&ctrl_sock_path);
-    }
     Ok(())
 }
 
@@ -1514,6 +1526,7 @@ async fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> std::
             }
             let data = json!({
                 "pid": std::process::id(),
+                "build": mcpgear_auth::build_id(),
                 "machine_id": state.machine.machine_id,
                 "trust_tier": state.machine.trust_tier,
                 "machine_toml_sha256": &state.machine_hash[..12],

@@ -158,6 +158,13 @@ impl TokenStore {
         match self {
             Self::File => {
                 let file = OAuthTokenStoreFile::load(path)?;
+                // A Mac with this marker uses the keychain, so it appeared after this process started.
+                if file.keychain.is_some() && cfg!(target_os = "macos") {
+                    return Err(OAuthError::StoreUnavailable(
+                        "the tokens were moved to the macOS keychain while this daemon was running. Ask the user to run `mcpgear auth unlock` in Terminal on this Mac, which restarts it"
+                            .into(),
+                    ));
+                }
                 if file.keychain.is_some() {
                     return Err(OAuthError::StoreUnavailable(format!(
                         "the tokens were moved to the macOS keychain and will not be written to a file again. To start over with a file, delete {} and log in again",
@@ -197,6 +204,15 @@ impl TokenStore {
     }
 }
 
+/// Differs whenever the keychain may treat two mcpgear binaries as different programs.
+pub fn build_id() -> String {
+    #[cfg(target_os = "macos")]
+    let code_hash = crate::macos_keychain::code_hash().unwrap_or_default();
+    #[cfg(not(target_os = "macos"))]
+    let code_hash = "";
+    format!("{}+{code_hash}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Whether a machine without stored tokens should put them in the keychain.
 fn wants_keychain(machine: &MachineConfig) -> bool {
     machine.trust_tier == TrustTier::Personal && !machine.headless
@@ -230,6 +246,21 @@ impl VaultStore {
         Self { vault, guard }
     }
 
+    /// The file with the marker or with an older version's tokens.
+    fn read_file(&self, path: &Path) -> Result<Option<OAuthTokenStoreFile>, OAuthError> {
+        OAuthTokenStoreFile::load_if_present(path).map_err(|e| {
+            // Deleting a damaged file would give up tokens that the keychain still has.
+            let damaged = matches!(e, OAuthError::StoreUnavailable(_));
+            if !damaged || !self.items(path).is_ok_and(|items| !items.is_empty()) {
+                return e;
+            }
+            OAuthError::StoreUnavailable(
+                r#"oauth-tokens.json in the mcpgear state directory is damaged, but the tokens are still in the login keychain. Ask the user not to delete the file and to replace its content with `{"schema_version":2,"families":{},"keychain":{"revision":0,"has_item":true}}`"#
+                    .into(),
+            )
+        })
+    }
+
     /// Our items as `(account, revision)`. The random suffix keeps a new item from colliding with
     /// one that somebody else planted.
     fn items(&self, path: &Path) -> Result<Vec<CurrentItem>, OAuthError> {
@@ -259,6 +290,13 @@ impl VaultStore {
             .filter(|i| i.revision >= oldest_valid)
             .max_by_key(|i| i.revision);
         if item.is_none() && marker.is_some_and(|m| m.has_item) {
+            let prefix = account_prefix(path);
+            if self.vault.list()?.iter().any(|a| !a.starts_with(&prefix)) {
+                return Err(OAuthError::StoreUnavailable(
+                    "the login keychain has no tokens for this mcpgear state directory, but it has some for another state directory. If the user moved or renamed the directory, ask them to move it back. Otherwise ask them to restore the keychain, or to delete oauth-tokens.json in the state directory and log in to every server again"
+                        .into(),
+                ));
+            }
             return Err(OAuthError::StoreUnavailable(
                 "the login keychain no longer has the tokens that mcpgear saved there. Ask the user to restore the keychain, or to delete oauth-tokens.json in the mcpgear state directory and log in to every server again"
                     .into(),
@@ -279,7 +317,7 @@ impl VaultStore {
     ) -> Result<OAuthTokenStoreFile, OAuthError> {
         // No file: nothing was ever stored here, or the user deleted it to start over.
         let mut families = Families::new();
-        if let Some(file) = OAuthTokenStoreFile::load_if_present(path)? {
+        if let Some(file) = self.read_file(path)? {
             if let Some(item) = self.current_item(path, &file)? {
                 families = parse_families(&self.vault.read(&item.account)?)?;
             }
@@ -317,7 +355,8 @@ impl VaultStore {
     }
 
     fn save(&self, path: &Path, families: &Families) -> Result<(), OAuthError> {
-        let marker = OAuthTokenStoreFile::load_if_present(path)?
+        let marker = self
+            .read_file(path)?
             .and_then(|f| f.keychain)
             .map_or(0, |m| m.revision);
         let old = self.items(path)?;
@@ -373,7 +412,7 @@ impl VaultStore {
 
     /// The item that only another build of mcpgear can read, if any.
     pub(crate) fn unapproved_account(&self, path: &Path) -> Result<Option<String>, OAuthError> {
-        let Some(file) = OAuthTokenStoreFile::load_if_present(path)? else {
+        let Some(file) = self.read_file(path)? else {
             return Ok(None);
         };
         let Some(item) = self.current_item(path, &file)? else {
@@ -388,7 +427,8 @@ impl VaultStore {
 
     /// Whether tokens would change hands: from another build, or from the plaintext file.
     pub(crate) fn takeover_pending(&self, path: &Path) -> Result<bool, OAuthError> {
-        let plaintext = OAuthTokenStoreFile::load_if_present(path)?
+        let plaintext = self
+            .read_file(path)?
             .is_some_and(|file| !file.families.is_empty());
         Ok(plaintext || self.unapproved_account(path)?.is_some())
     }
@@ -432,7 +472,7 @@ impl VaultStore {
             }
             other => other?,
         }
-        let Some(file) = OAuthTokenStoreFile::load_if_present(path)? else {
+        let Some(file) = self.read_file(path)? else {
             return Ok(("empty", None));
         };
         let current = self.current_item(path, &file)?;
@@ -1357,9 +1397,13 @@ mod tests {
             std::fs::write(home.path(), text).unwrap();
             let guard = MigrationGuard::TakeDaemonLock(home.daemon_lock());
             // The daemon must start for servers without OAuth.
-            let mgr =
+            let mut mgr =
                 OAuthFamilyManager::for_machine(home.path(), &machine("personal", headless), guard)
                     .unwrap();
+            if !headless {
+                // Not the keychain of the machine that runs the test.
+                mgr = home.process();
+            }
             let err = mgr.list_records().await.unwrap_err().to_string();
             assert!(!err.contains("fake-secret"), "{err}");
             let report = mgr.store_report().await.unwrap();
@@ -1367,6 +1411,58 @@ mod tests {
             assert!(!format!("{report:?}").contains("fake-secret"));
             assert_eq!(home.file_text(), text);
         }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_marker_does_not_send_the_user_to_a_new_login() {
+        let home = Home::new();
+        let mgr = home.process();
+        mgr.commit_record(record("fam", "a"), None).await.unwrap();
+        std::fs::write(home.path(), "{").unwrap();
+
+        let err = mgr.list_records().await.unwrap_err().to_string();
+        assert!(err.contains("still in the login keychain"), "{err}");
+        assert!(!err.contains("log in again"), "{err}");
+        // The content that the message names brings the tokens back.
+        let content = err.split('`').nth(1).unwrap();
+        std::fs::write(home.path(), content).unwrap();
+        assert_eq!(mgr.list_records().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_moved_state_directory_does_not_send_the_user_to_a_new_login() {
+        let (home, mut moved) = (Home::new(), Home::new());
+        let mgr = home.process();
+        mgr.commit_record(record("fam", "a"), None).await.unwrap();
+        std::fs::copy(home.path(), moved.path()).unwrap();
+        moved.vault = home.vault.clone();
+
+        let err = moved
+            .process()
+            .list_records()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("another state directory"), "{err}");
+        assert!(err.contains("move it back"), "{err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_daemon_started_with_headless_only_needs_a_restart() {
+        let home = Home::new();
+        let guard = MigrationGuard::DaemonLockHeld;
+        let daemon =
+            OAuthFamilyManager::for_machine(home.path(), &machine("personal", true), guard)
+                .unwrap();
+        // `headless` was turned off since, and another process logged in.
+        home.process()
+            .commit_record(record("fam", "a"), None)
+            .await
+            .unwrap();
+        let err = daemon.list_records().await.unwrap_err().to_string();
+        assert!(err.contains("mcpgear auth unlock"), "{err}");
+        assert!(!err.contains("delete"), "{err}");
     }
 
     #[tokio::test]

@@ -22,6 +22,11 @@ uint32_t mcpgear_code_signing_flags(void) {
     return csops(getpid(), 0 /* CS_OPS_STATUS */, &flags, sizeof(flags)) == 0 ? flags : 0;
 }
 
+// The hash that identifies an ad hoc signed build to the keychain.
+int32_t mcpgear_code_hash(uint8_t out[20]) {
+    return csops(getpid(), 5 /* CS_OPS_CDHASH */, out, 20);
+}
+
 // Whether the main program carries the section that makes dyld ignore DYLD_INSERT_LIBRARIES
 // (added by the CLI's build.rs). The kernel sets no flag for it.
 int32_t mcpgear_has_restrict_section(void) {

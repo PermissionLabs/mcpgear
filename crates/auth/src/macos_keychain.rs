@@ -21,6 +21,7 @@ const CS_RUNTIME: u32 = 0x10000;
 
 unsafe extern "C" {
     fn mcpgear_code_signing_flags() -> u32;
+    fn mcpgear_code_hash(out: *mut u8) -> i32;
     fn mcpgear_has_restrict_section() -> i32;
     fn mcpgear_kc_allow_interaction(allowed: i32) -> i32;
     fn mcpgear_kc_status(path: *const c_char, status: *mut u32) -> i32;
@@ -51,6 +52,11 @@ unsafe extern "C" {
         service: *const c_char,
         account: *const c_char,
     ) -> i32;
+}
+
+pub fn code_hash() -> Option<String> {
+    let mut hash = [0u8; 20];
+    (unsafe { mcpgear_code_hash(hash.as_mut_ptr()) } == 0).then(|| hex::encode(hash))
 }
 
 /// How well this running binary resists another process loading code into it. The keychain trusts
