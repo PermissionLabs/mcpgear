@@ -7,7 +7,8 @@
 //! - Issuer, `canonical_origin`, RFC 8707 `resource`, and non-empty `expected_identity`
 //!   pinned against `machine.toml`.
 //! - Interprocess `flock` (`oauth-tokens.lock`) + per-family async mutex + monotonic
-//!   generation CAS on durable `0600` `O_NOFOLLOW` writes.
+//!   generation CAS on durable writes to the macOS keychain or a `0600` `O_NOFOLLOW` file
+//!   (`token_store`).
 //! - Post-login exact `expected_identity` verification (JWT `iss`/`aud`/`exp` or HTTP 2xx
 //!   UserInfo; `email_verified == true` required for `email_domain`): mismatches trigger
 //!   immediate RFC 7009 revocation and deletion.
@@ -17,6 +18,7 @@
 
 use crate::quirks::{OAuthProviderQuirk, RegistrationMode};
 use crate::secret::SecretString;
+use crate::token_store::{KeychainMarker, MigrationGuard, TokenStore, TokenStoreReport};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
@@ -71,6 +73,8 @@ pub enum OAuthError {
     AuthRequired(String),
     #[error("OS CSPRNG error: {0}")]
     Rng(String),
+    #[error("OAuth token store unavailable: {0}")]
+    StoreUnavailable(String),
     #[error("OAuth store I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -352,7 +356,7 @@ impl OAuthTransaction {
     }
 }
 
-/// Durable refresh-token family record stored in `0600` `oauth-tokens.json`.
+/// Durable refresh-token family record, stored in the macOS keychain or `0600` `oauth-tokens.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthFamilyRecord {
     pub family_id: String,
@@ -441,10 +445,34 @@ impl OAuthFamilyRecord {
 pub struct OAuthTokenStoreFile {
     pub schema_version: u32,
     pub families: BTreeMap<String, OAuthFamilyRecord>,
+    /// Set once the families live in the macOS keychain. Versions that predate it ignore it, see
+    /// no families, and ask for a login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain: Option<KeychainMarker>,
 }
 
 impl OAuthTokenStoreFile {
+    pub(crate) fn with_families(families: BTreeMap<String, OAuthFamilyRecord>) -> Self {
+        Self {
+            schema_version: 1,
+            families,
+            keychain: None,
+        }
+    }
+
+    pub(crate) fn keychain_marker(revision: u64) -> Self {
+        Self {
+            schema_version: 2,
+            families: BTreeMap::new(),
+            keychain: Some(KeychainMarker { revision }),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, OAuthError> {
+        Ok(Self::load_if_present(path)?.unwrap_or_else(|| Self::with_families(BTreeMap::new())))
+    }
+
+    pub(crate) fn load_if_present(path: &Path) -> Result<Option<Self>, OAuthError> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -455,16 +483,15 @@ impl OAuthTokenStoreFile {
         let mut f = match opts.open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    schema_version: 1,
-                    families: BTreeMap::new(),
-                });
+                return Ok(None);
             }
             Err(e) => return Err(OAuthError::Io(e)),
         };
         let mut raw = String::new();
         f.read_to_string(&mut raw)?;
-        serde_json::from_str(&raw).map_err(|e| OAuthError::Io(std::io::Error::other(e)))
+        serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| OAuthError::Io(std::io::Error::other(e)))
     }
 
     /// Atomically writes `oauth-tokens.json` with `0600` permissions from creation,
@@ -548,20 +575,77 @@ fn lock_oauth_store_file(store_path: &Path) -> Result<std::fs::File, OAuthError>
 /// with cross-process `flock` and generation compare-and-swap on durable commit.
 pub struct OAuthFamilyManager {
     store_path: PathBuf,
+    store: TokenStore,
+    /// Refreshed records whose commit failed, with the generation they replace. The previous
+    /// refresh token is already spent, so losing one of these would force a new login.
+    uncommitted: Mutex<BTreeMap<String, (OAuthFamilyRecord, u64)>>,
     http: reqwest::Client,
     family_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     file_lock: Mutex<()>,
 }
 
 impl OAuthFamilyManager {
+    /// Keeps tokens in the `0600` file at `store_path`.
     pub fn new(store_path: PathBuf) -> Result<Self, OAuthError> {
+        Self::with_store(store_path, TokenStore::File)
+    }
+
+    /// Keeps tokens where this machine should: the macOS keychain on an interactive personal Mac,
+    /// the `0600` file elsewhere. Existing plaintext tokens move on first use.
+    pub fn for_machine(
+        store_path: PathBuf,
+        machine: &MachineConfig,
+        guard: MigrationGuard,
+    ) -> Result<Self, OAuthError> {
+        let store = TokenStore::for_machine(&store_path, machine, guard)?;
+        Self::with_store(store_path, store)
+    }
+
+    pub(crate) fn with_store(store_path: PathBuf, store: TokenStore) -> Result<Self, OAuthError> {
         let http = build_oauth_http_client()?;
         Ok(Self {
             store_path,
+            store,
+            uncommitted: Mutex::new(BTreeMap::new()),
             http,
             family_locks: Mutex::new(BTreeMap::new()),
             file_lock: Mutex::new(()),
         })
+    }
+
+    /// Moves plaintext tokens if needed and checks that a new token could be saved right now.
+    pub async fn ensure_ready(&self) -> Result<(), OAuthError> {
+        self.list_records().await?;
+        match &self.store {
+            TokenStore::File => Ok(()),
+            TokenStore::Vault(v) => v.check_writable(),
+        }
+    }
+
+    pub async fn store_report(&self) -> Result<TokenStoreReport, OAuthError> {
+        let _file_guard = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
+        Ok(self.store.report(&self.store_path))
+    }
+
+    /// Lets the OS ask the user to unlock the keychain or approve this build. Only for commands
+    /// that a person runs. The store lock is not held while the dialog is open.
+    pub async fn unlock_with_prompt(&self) -> Result<TokenStoreReport, OAuthError> {
+        if let TokenStore::Vault(vault) = &self.store {
+            let blocked = {
+                let _file_guard = self.file_lock.lock().await;
+                let _flock = lock_oauth_store_file(&self.store_path)?;
+                vault.unapproved_account(&self.store_path)?
+            };
+            if let Some(account) = blocked {
+                let families = vault.read_with_prompt(&account)?;
+                let _file_guard = self.file_lock.lock().await;
+                let _flock = lock_oauth_store_file(&self.store_path)?;
+                vault.adopt(&self.store_path, &account, &families)?;
+            }
+            self.ensure_ready().await?;
+        }
+        self.store_report().await
     }
 
     async fn lock_for_family(&self, family_id: &str) -> Arc<Mutex<()>> {
@@ -581,7 +665,7 @@ impl OAuthFamilyManager {
     {
         let _file_guard = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
-        let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let mut store = self.store.load(&self.store_path)?;
         let existing = store.families.get(&record.family_id);
         if !check(existing) {
             return Err(OAuthError::GenerationConflict);
@@ -595,7 +679,7 @@ impl OAuthFamilyManager {
         store
             .families
             .insert(record.family_id.clone(), record.clone());
-        store.save_0600(&self.store_path)?;
+        self.store.save(&self.store_path, &store)?;
         Ok(record)
     }
 
@@ -635,14 +719,14 @@ impl OAuthFamilyManager {
     pub async fn get_record(&self, family_id: &str) -> Result<Option<OAuthFamilyRecord>, OAuthError> {
         let _file_guard = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
-        let store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let store = self.store.load(&self.store_path)?;
         Ok(store.families.get(family_id).cloned())
     }
 
     pub async fn list_records(&self) -> Result<Vec<OAuthFamilyRecord>, OAuthError> {
         let _file_guard = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
-        let store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let store = self.store.load(&self.store_path)?;
         Ok(store.families.into_values().collect())
     }
 
@@ -746,6 +830,7 @@ impl OAuthFamilyManager {
     ) -> Result<(SecretString, Vec<SecretString>), OAuthError> {
         let fam_lock = self.lock_for_family(family_id).await;
         let _guard = fam_lock.lock().await;
+        self.commit_pending_refresh(family_id).await?;
 
         let Some(rec) = self.get_record(family_id).await? else {
             return Err(OAuthError::AuthRequired(family_id.to_string()));
@@ -836,9 +921,35 @@ impl OAuthFamilyManager {
         updated.access_token = tok.access_token.clone();
         updated.refresh_token = new_refresh;
         updated.expires_at = new_expires;
-        self.commit_record(updated, Some(prev_gen)).await?;
+        match self.commit_record(updated.clone(), Some(prev_gen)).await {
+            Ok(_) => {}
+            Err(OAuthError::GenerationConflict) => return Err(OAuthError::GenerationConflict),
+            Err(e) => {
+                self.uncommitted
+                    .lock()
+                    .await
+                    .insert(family_id.to_string(), (updated, prev_gen));
+                return Err(e);
+            }
+        }
 
         Ok((SecretString::new(tok.access_token), secrets_to_scrub))
+    }
+
+    /// Saves a refresh result whose commit failed earlier, before anything reads the stored (spent)
+    /// refresh token. A conflict means a login or a removal has replaced the record since.
+    async fn commit_pending_refresh(&self, family_id: &str) -> Result<(), OAuthError> {
+        let pending = self.uncommitted.lock().await.get(family_id).cloned();
+        let Some((record, prev_gen)) = pending else {
+            return Ok(());
+        };
+        match self.commit_record(record, Some(prev_gen)).await {
+            Ok(_) | Err(OAuthError::GenerationConflict) => {
+                self.uncommitted.lock().await.remove(family_id);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn best_effort_revoke_record(&self, r: &OAuthFamilyRecord) {
@@ -868,10 +979,10 @@ impl OAuthFamilyManager {
 
         let _fg = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
-        let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let mut store = self.store.load(&self.store_path)?;
         let removed = store.families.remove(family_id);
         if removed.is_some() {
-            store.save_0600(&self.store_path)?;
+            self.store.save(&self.store_path, &store)?;
         }
         Ok(removed)
     }
@@ -898,7 +1009,7 @@ impl OAuthFamilyManager {
     ) -> Result<Option<OAuthFamilyRecord>, OAuthError> {
         let _fg = self.file_lock.lock().await;
         let _flock = lock_oauth_store_file(&self.store_path)?;
-        let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+        let mut store = self.store.load(&self.store_path)?;
         let matching_ids: Vec<String> = store
             .families
             .values()
@@ -915,7 +1026,7 @@ impl OAuthFamilyManager {
             1 => {
                 let removed = store.families.remove(&matching_ids[0]);
                 if removed.is_some() {
-                    store.save_0600(&self.store_path)?;
+                    self.store.save(&self.store_path, &store)?;
                 }
                 Ok(removed)
             }
@@ -958,7 +1069,7 @@ impl OAuthFamilyManager {
         let rec = {
             let _fg = self.file_lock.lock().await;
             let _flock = lock_oauth_store_file(&self.store_path)?;
-            let mut store = OAuthTokenStoreFile::load(&self.store_path)?;
+            let mut store = self.store.load(&self.store_path)?;
             let matches = store.families.get(&expected.family_id).is_some_and(|cur| {
                 cur.generation == expected.generation
                     && cur.access_token == expected.access_token
@@ -968,7 +1079,7 @@ impl OAuthFamilyManager {
             if matches {
                 let removed = store.families.remove(&expected.family_id);
                 if removed.is_some() {
-                    store.save_0600(&self.store_path)?;
+                    self.store.save(&self.store_path, &store)?;
                 }
                 removed
             } else {
@@ -1928,8 +2039,8 @@ pub fn verify_expected_identity(
 }
 
 /// Interactive/Headless OAuth 2.1 login orchestrator that exchanges tokens and verifies
-/// `expected_identity`, returning the uncommitted `OAuthFamilyRecord` without modifying
-/// `oauth-tokens.json`.
+/// `expected_identity`, returning the uncommitted `OAuthFamilyRecord` without storing it.
+/// Checks first that the token store is usable, so nobody finishes a login that cannot be saved.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_oauth_login_record(
     manager: &OAuthFamilyManager,
@@ -1944,6 +2055,7 @@ pub async fn execute_oauth_login_record(
     account_label: Option<&str>,
 ) -> Result<OAuthFamilyRecord, OAuthError> {
     let sanitized_label = account_label.map(sanitize_account_label).transpose()?;
+    manager.ensure_ready().await?;
     let expected_issuer = binding
         .issuer
         .as_deref()

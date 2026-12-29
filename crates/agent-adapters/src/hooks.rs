@@ -108,6 +108,7 @@ pub fn export_permissions_for_agent(
         "Bash(mcpgear adopt:*)".to_string(),
         "Bash(mcpgear auth login:*)".to_string(),
         "Bash(mcpgear auth revoke:*)".to_string(),
+        "Bash(mcpgear auth unlock:*)".to_string(),
         "Bash(mcpgear secret:*)".to_string(),
         "Bash(mcpgear sync:*--force*)".to_string(),
         "Bash(mcpgear profile clear:*)".to_string(),

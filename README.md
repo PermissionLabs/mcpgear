@@ -311,6 +311,10 @@ mcpgear auth login --all
 mcpgear auth login linear --headless
 ```
 
+On an interactive personal Mac the tokens are kept in your login keychain. Everywhere else they
+stay in `~/.local/state/mcpgear/oauth-tokens.json` (`0600`). After you update `mcpgear` on such a
+Mac, run `mcpgear auth unlock` once. See [token storage](docs/TOKEN_STORAGE.md).
+
 ### Keep MCP servers local to a Git checkout
 
 **Requires 0.4.0 (unreleased).** The published v0.3.3 CLI does not accept
@@ -533,6 +537,7 @@ and `status --json` already exist in v0.3.3. `rollback --json` requires
 | `mcpgear rollback [--repo <path> [--json]]` / `uninstall` | v0.1 rollback, v0.2 uninstall, 0.4.0 for `--repo` and rollback `--json` | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
 | `mcpgear doctor [--json]` | v0.1 | Verify daemon health, trust root, `.mcp.json` shadowing, foreign skills, and sandbox socket path |
 | `mcpgear auth login <id \| --all> [--headless]` / `status` / `revoke` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification + RFC 7009 revocation |
+| `mcpgear auth unlock` | 0.4 | Let macOS ask you to unlock the keychain or approve an updated `mcpgear` build to read its OAuth tokens |
 | `mcpgear diff <id>` / `lock --approve <id> --key <ssh_key>` | v0.2 | Inspect upstream catalog drift and SSH-sign `locks/<id>.json` |
 | `mcpgear approve <ticket>` | v0.2 | Trigger OS human-presence dialog for a `confirm`-tier tool ticket (`control.sock`) |
 | `mcpgear permissions export --for <agent>` | v0.2 | Emit Claude Code `PreToolUse` / Codex `hooks.json` advisory guardrails |
@@ -570,7 +575,7 @@ For multi-host dev setups where worker nodes connect to a shared dev-only hub ov
 
 ## Non-Goals & Threat Model Limits
 
-- **Not malware isolation:** `mcpgeard` serves same-UID processes over `0600` UDS; it does not defend against arbitrary same-UID malware.
+- **Not malware isolation:** `mcpgeard` serves same-UID processes over `0600` UDS; it does not defend against arbitrary same-UID malware. The macOS keychain stops such a process from copying OAuth tokens, not from calling tools through `data.sock` ([details](docs/TOKEN_STORAGE.md#what-it-does-not-stop)).
 - **Not a prompt-injection firewall for tool outputs:** Catalog integrity pinning (`locks/*.json`) detects unexpected tool-schema/description changes, not prompt injections inside dynamic tool response data.
 - **Scrubber boundaries:** The Output Secret Scrubber cannot redact binary blobs, secrets never registered with `mcpgeard` (e.g., a filesystem MCP reading dotfiles), or a malicious upstream server intentionally transforming a secret before echoing it.
 - **Sandbox implication:** Allowing a sandboxed agent to connect to `data.sock` explicitly grants it the daemon's network capabilities for permitted servers.

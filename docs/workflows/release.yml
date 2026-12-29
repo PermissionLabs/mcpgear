@@ -50,6 +50,7 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/mcpgear dist/mcpgear
           chmod 755 dist/mcpgear
+          if [ "$RUNNER_OS" = macOS ]; then scripts/sign-macos.sh dist/mcpgear; fi
           tar -C dist -czf "${{ matrix.artifact }}.tar.gz" mcpgear
 
       - uses: actions/upload-artifact@v4

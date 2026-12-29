@@ -2,6 +2,14 @@ use std::path::Path;
 use std::process::Command;
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // The keychain hands the OAuth tokens to this binary, so it must not load foreign code.
+        // A __RESTRICT segment makes dyld ignore DYLD_INSERT_LIBRARIES. The ad hoc signature is
+        // the linker default only on arm64, and an unsigned binary has no keychain identity.
+        println!("cargo:rustc-link-arg-bins=-Wl,-sectcreate,__RESTRICT,__restrict,/dev/null");
+        println!("cargo:rustc-link-arg-bins=-Wl,-adhoc_codesign");
+    }
+
     let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
 
     // Only query git when the workspace itself owns `.git` (directory or worktree file).

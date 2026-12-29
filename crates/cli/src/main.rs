@@ -24,8 +24,8 @@ use mcpgear_agent_adapters::import::{
 };
 use mcpgear_agent_adapters::skills::detect_foreign_host_skills;
 use mcpgear_auth::{
-    GateAvailability, HumanPresenceGate, OAuthError, OAuthFamilyManager, OAuthQuirkRegistry,
-    PresenceOutcome, PresencePrompt, build_oauth_http_client,
+    GateAvailability, HumanPresenceGate, MigrationGuard, OAuthError, OAuthFamilyManager,
+    OAuthQuirkRegistry, PresenceOutcome, PresencePrompt, TokenStoreReport, build_oauth_http_client,
     collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
     execute_oauth_login_record, is_valid_oauth_scope_token, probe_oauth_discovery,
     sanitize_account_label, sanitize_remote_display,
@@ -578,6 +578,8 @@ enum AuthAction {
         #[arg(long)]
         json: bool,
     },
+    /// Unlock the macOS keychain or approve an updated mcpgear to read its tokens (OS dialog)
+    Unlock,
     /// Revoke (RFC 7009) and delete stored OAuth tokens for a server
     Revoke { server: String },
 }
@@ -2305,10 +2307,15 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
         &current_workspace()?,
     )?;
     let quirks = OAuthQuirkRegistry::load_builtin()?;
-    let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+    let oauth_mgr = open_oauth_manager(paths, &machine)?;
 
     match action {
         AuthAction::Discover { .. } => unreachable!("handled before config load"),
+        AuthAction::Unlock => {
+            let report = oauth_mgr.unlock_with_prompt().await?;
+            println!("OAuth token store: {} ({})", report.backend, report.state);
+            Ok(ExitCode::SUCCESS)
+        }
         AuthAction::Status { json: as_json } => {
             let records = oauth_mgr.list_records().await?;
             let items: Vec<Value> = records
@@ -2836,8 +2843,17 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
     let mut workspace_error = None;
     let mut gate_status = "unknown".to_string();
     let mut gate_detail: Option<String> = None;
+    let mut token_store: Option<TokenStoreReport> = None;
+    let mut token_store_error = None;
 
     if let Ok(machine) = &machine_res {
+        match open_oauth_manager(paths, machine) {
+            Ok(mgr) => match mgr.store_report().await {
+                Ok(report) => token_store = Some(report),
+                Err(e) => token_store_error = Some(e.to_string()),
+            },
+            Err(e) => token_store_error = Some(e.to_string()),
+        }
         match validate_machine_trust_root(machine, &paths.machine_toml, true) {
             Ok(()) => trust_ok = true,
             Err(e) => trust_err = Some(e.to_string()),
@@ -2887,6 +2903,8 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         "trust_root_error": trust_err,
         "human_presence_gate": gate_status,
         "human_presence_detail": gate_detail,
+        "oauth_token_store": token_store,
+        "oauth_token_store_error": token_store_error,
         "workspace_error": workspace_error,
         "mcpjson_shadows_in_cwd": mcpjson_shadows,
         "foreign_host_skills": foreign_skills.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
@@ -2917,6 +2935,18 @@ async fn cmd_doctor(paths: &McpgearPaths, as_json: bool) -> Result<ExitCode> {
         }
         if let Some(error) = &workspace_error {
             println!("  Workspace error: {error}");
+        }
+        if let Some(store) = &token_store {
+            println!("  OAuth tokens: {} ({})", store.backend, store.state);
+            if let Some(detail) = &store.detail {
+                println!("    {detail}");
+            }
+            if let Some(protection) = store.binary_protection {
+                println!("    binary protection: {protection}");
+            }
+        }
+        if let Some(error) = &token_store_error {
+            println!("  OAuth token store error: {error}");
         }
         if !mcpjson_shadows.is_empty() {
             println!("  WARNING: .mcp.json in CWD shadows managed servers: {:?}", mcpjson_shadows);
@@ -3316,6 +3346,18 @@ fn resolve_server_oauth_target(
         identity_digest,
         excluded: collect_other_pinned_oauth_families(server, machine, catalog),
     })
+}
+
+fn open_oauth_manager(paths: &McpgearPaths, machine: &MachineConfig) -> Result<OAuthFamilyManager> {
+    if cfg!(test) {
+        // Unit tests must never reach the login keychain of the machine that runs them.
+        return Ok(OAuthFamilyManager::new(paths.oauth_tokens_path())?);
+    }
+    Ok(OAuthFamilyManager::for_machine(
+        paths.oauth_tokens_path(),
+        machine,
+        MigrationGuard::TakeDaemonLock(paths.daemon_lock_path()),
+    )?)
 }
 
 async fn preview_server_oauth_target(
@@ -3991,7 +4033,7 @@ async fn cmd_add(
             ),
             _ => (Vec::new(), None, None, None),
         };
-        let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+        let oauth_mgr = open_oauth_manager(paths, &machine)?;
         let quirks = OAuthQuirkRegistry::load_builtin()?;
         let quirk = quirks
             .resolve(quirk_profile, server, binding.issuer.as_deref())
@@ -4162,7 +4204,7 @@ async fn remove_server_and_revoke_oauth_locked(
             Some(spec) if matches!(spec.auth, AuthSpec::Oauth2 { .. }) && has_oauth_binding => {
                 let target = resolve_server_oauth_target(server, &fresh_machine, &fresh_catalog)?;
                 let _ = stop_daemon_if_running(paths).await;
-                let oauth_mgr = OAuthFamilyManager::new(paths.oauth_tokens_path())?;
+                let oauth_mgr = open_oauth_manager(paths, &fresh_machine)?;
                 preview_server_oauth_target(&oauth_mgr, &target)
                     .await?
                     .map(|rec| (oauth_mgr, rec))

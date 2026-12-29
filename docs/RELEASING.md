@@ -21,6 +21,11 @@ Build from the [candidate checkout](../README.md#installation) for these changes
   status and RPC code, and use line and column for JSON errors when available.
   Never replay a dispatched write on a transport error.
 
+- On interactive personal Macs, OAuth tokens move from `oauth-tokens.json` to the
+  login keychain on first start, without a new login. Restart the daemon as part
+  of the update. After each later update, run `mcpgear auth unlock` once. An older
+  binary finds no tokens and asks for a login. See [token storage](TOKEN_STORAGE.md).
+
 ### Local verification
 
 Use Python 3.11+ for the candidate runner and its regression tests, Bash for
@@ -56,7 +61,32 @@ Human approval and [editor recognition](../README.md#switch-builds-and-check-you
 remain manual checks. The workspace suite covers additional providers and partial
 write recovery.
 
+The macOS keychain tests create and delete their own temporary keychain file.
+They never open a dialog and never use the login keychain.
+
 The remaining sections apply only to an approved publication.
+
+### macOS signature
+
+The keychain identifies `mcpgear` by its code signature. `cargo build` already
+gives macOS binaries an ad hoc signature and makes them ignore injected
+libraries. Sign the file that you ship or install with the hardened runtime too,
+which also keeps debuggers out:
+
+```bash
+scripts/sign-macos.sh path/to/mcpgear                      # ad hoc
+scripts/sign-macos.sh path/to/mcpgear "Developer ID Application: NAME (TEAMID)"
+```
+
+- **Before the next release,** a maintainer must copy
+  [`docs/workflows/release.yml`](workflows/release.yml) over
+  `.github/workflows/release.yml`. The copy signs the macOS binaries. Without it a
+  release still works, but `mcpgear doctor` reports
+  `binary protection: library_injection_blocked` instead of `hardened_runtime`.
+- With an ad hoc signature each build is a new program to the keychain, so users
+  approve once per update. A Developer ID certificate (paid Apple Developer
+  Program, private key in the release environment) should remove that step. This has not
+  been tested, because no such certificate was available.
 
 ## 1. Cut a GitHub Release (`vX.Y.Z`)
 

@@ -575,6 +575,11 @@ impl McpgearPaths {
         self.run_dir.join("data.sock")
     }
 
+    /// Held by the running daemon for its whole lifetime.
+    pub fn daemon_lock_path(&self) -> PathBuf {
+        self.run_dir.join("data.sock.lock")
+    }
+
     pub fn control_socket(&self) -> PathBuf {
         self.run_dir.join("control.sock")
     }

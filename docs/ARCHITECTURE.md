@@ -94,6 +94,7 @@ Switching between coding agents (**Claude Code**, **Codex CLI**, **Antigravity**
 ~/.local/state/mcpgear/
 ├── managed-state.json                     # Ownership ledger + pre-write journal
 ├── approvals.json                         # v0.1: Machine-local catalog cache & approved descriptor hashes
+├── oauth-tokens.json                      # OAuth tokens (0600), or only a marker once they are in the macOS keychain
 └── audit.jsonl                            # Caller PID/ancestry, cwd, server, tool, decision, latency
 
 # 5. MATERIALIZED MODE B CATALOG (Plain POSIX files, no FUSE)
@@ -328,7 +329,7 @@ To prevent a broken/unauthenticated MCP from hanging host startup **without** st
 
 | Host / Startup Context | Baseline Credential Store | Known Failure Mode | Supported Unattended Strategy |
 |---|---|---|---|
-| **macOS Laptop (Aqua GUI)** | macOS Keychain (`Security.framework`, prefixed service) | Keychain auto-lock | Standard login / Data Protection keychain in Aqua session |
+| **macOS Laptop (Aqua GUI)** | macOS login keychain. OAuth tokens: one item readable only by the `mcpgear` build that wrote it ([token storage](TOKEN_STORAGE.md)) | Keychain auto-lock; one approval after a binary update (`mcpgear auth unlock`) | Login keychain in the Aqua session. The Data Protection keychain needs a provisioned entitlement that release binaries do not have |
 | **macOS Headless Mini (SSH / `launchd`)** | **Baseline:** Provisioned `exec://` dev broker | Standard LaunchAgent lacks Aqua session; login keychain locked (`errSecInteractionNotAllowed`) | `exec://` dev broker is the unattended baseline; dedicated unlocked macOS keychain support is conditional on daemon-context cold-boot/restart fixtures (never put login-keychain password in plist) |
 | **Linux Desktop (D-Bus)** | Secret Service (`org.freedesktop.secrets`) | Locked keyring after idle | Standard desktop keyring unlock |
 | **Linux Headless (`systemd --user` linger)** | **Baseline:** Provisioned `exec://` dev broker | Lingering does **not** unlock Secret Service | `exec://` dev broker (recommended) or `age` vault with explicit key-owner contract (documented honestly as same-disk obfuscation, not same-UID compromise defense) |
@@ -451,7 +452,7 @@ Because same-UID agents can drive PTYs and connect to any `0600` user socket:
 
 ### 6.3 Explicit Non-Goals
 
-- Defending against arbitrary same-UID malware on the host (use separate OS users or VMs for mutually untrusted local callers).
+- Defending against arbitrary same-UID malware on the host (use separate OS users or VMs for mutually untrusted local callers). Keeping OAuth tokens in the macOS keychain narrows what such a process can take away, not what it can do through `data.sock` ([token storage](TOKEN_STORAGE.md#what-it-does-not-stop)).
 - Defending against indirect prompt injection inside dynamic **tool output payloads**.
 - Replacing enterprise multi-tenant IAM gateways in v0.1–v0.2.
 

@@ -10,7 +10,7 @@ use crate::pool::{ModeBStdioPool, PoolKey};
 use base64::Engine;
 use chrono::Utc;
 use mcpgear_auth::{
-    HumanPresenceGate, OAuthError, OAuthFamilyManager, PresenceOutcome, PresencePrompt,
+    HumanPresenceGate, MigrationGuard, OAuthError, OAuthFamilyManager, PresenceOutcome, PresencePrompt,
     SecretString, collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
     resolve_secret_ref_unregistered,
 };
@@ -1158,7 +1158,16 @@ pub async fn run_daemon(
     let profiles = load_profiles_map(&cfg.paths.config_dir)?;
     let machine_overlay = load_machine_git_overlay(&cfg.paths.config_dir, &machine.machine_id)?;
     let approvals = ApprovalsStore::load(&cfg.paths.approvals_path()).unwrap_or_default();
-    let oauth = OAuthFamilyManager::new(cfg.paths.oauth_tokens_path())?;
+    let oauth = if cfg!(test) {
+        // Unit tests must never reach the login keychain of the machine that runs them.
+        OAuthFamilyManager::new(cfg.paths.oauth_tokens_path())?
+    } else {
+        OAuthFamilyManager::for_machine(
+            cfg.paths.oauth_tokens_path(),
+            &machine,
+            MigrationGuard::DaemonLockHeld,
+        )?
+    };
     let presence = HumanPresenceGate::from_machine(&machine);
 
     // Clean up any expired 0600 spill files on startup
@@ -1173,7 +1182,7 @@ pub async fn run_daemon(
 
     let sock_path = cfg.paths.data_socket();
     let ctrl_sock_path = cfg.paths.control_socket();
-    let lock_path = cfg.paths.run_dir.join("data.sock.lock");
+    let lock_path = cfg.paths.daemon_lock_path();
 
     let (inherited, _lock_file, listener, ctrl_listener) =
         if let Some((dl, cl)) = try_adopt_systemd_listeners() {
@@ -1214,6 +1223,12 @@ pub async fn run_daemon(
             }
             (false, Some(lf), dl, cl)
         };
+
+    // The daemon lock is held, so no older daemon can still be using a plaintext token file.
+    // Reading moves such tokens. A failure affects only OAuth servers, whose calls report it again.
+    if let Err(e) = oauth.list_records().await {
+        eprintln!("mcpgeard: {e}");
+    }
 
     // CRITICAL: Disable HTTP redirects so `header_refs` secrets and POST bodies can NEVER
     // be redirected away from the pinned `canonical_origin`!
@@ -1751,9 +1766,10 @@ async fn handle_control_client(
             }
         }
         ControlRequest::AuthStatus => {
-            let records = state.oauth.list_records().await.unwrap_or_default();
+            let records = state.oauth.list_records().await;
             let sanitized: Vec<Value> = records
-                .into_iter()
+                .iter()
+                .flatten()
                 .map(|r| {
                     json!({
                         "family_id": &r.family_id[..12.min(r.family_id.len())],
@@ -1767,8 +1783,15 @@ async fn handle_control_client(
                     })
                 })
                 .collect();
-            DaemonResponse::ControlOk {
-                data: json!({ "oauth_families": sanitized }),
+            match records {
+                Ok(_) => DaemonResponse::ControlOk {
+                    data: json!({ "oauth_families": sanitized }),
+                },
+                Err(e) => DaemonResponse::Error {
+                    exit_code: 4,
+                    message: e.to_string(),
+                    hint: None,
+                },
             }
         }
     };
