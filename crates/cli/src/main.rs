@@ -26,6 +26,7 @@ use mcpgear_agent_adapters::skills::detect_foreign_host_skills;
 use mcpgear_auth::{
     GateAvailability, HumanPresenceGate, MigrationGuard, OAuthError, OAuthFamilyManager,
     OAuthQuirkRegistry, PresenceOutcome, PresencePrompt, TokenStoreReport, build_oauth_http_client,
+    disable_core_dumps,
     collect_other_pinned_oauth_families, compute_family_id, compute_identity_digest,
     execute_oauth_login_record, is_valid_oauth_scope_token, probe_oauth_discovery,
     sanitize_account_label, sanitize_remote_display,
@@ -606,6 +607,7 @@ enum ProfileAction {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    disable_core_dumps();
     let cli = Cli::parse();
     match run(cli).await {
         Ok(code) => code,
@@ -1193,14 +1195,59 @@ async fn stop_daemon_if_running(paths: &McpgearPaths) -> Result<bool> {
         unsafe {
             let _ = libc::kill(pid, libc::SIGTERM);
         }
-        for _ in 0..40 {
+        // A stopping daemon stops answering first and gives up its lock last, after it has saved
+        // the tokens of a refresh in flight. That can take as long as one token request.
+        for _ in 0..500 {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            if !ping_daemon_bounded(&sock).await {
+            if daemon_lock_is_free(paths) && !ping_daemon_bounded(&sock).await {
                 return Ok(true);
             }
         }
     }
     Ok(true)
+}
+
+#[cfg(unix)]
+fn daemon_lock_is_free(paths: &McpgearPaths) -> bool {
+    use std::os::unix::io::AsRawFd;
+    std::fs::File::open(paths.daemon_lock_path()).map_or(true, |file| {
+        // Closing the file releases the lock again.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    })
+}
+
+/// Gives this build access to the stored tokens, whatever state an update left behind.
+async fn unlock_token_store(
+    paths: &McpgearPaths,
+    oauth_mgr: &OAuthFamilyManager,
+) -> Result<TokenStoreReport> {
+    // First the keychain, so that a running daemon can still save what it holds.
+    oauth_mgr.unlock_keychain_with_prompt().await?;
+    let mut stopped = false;
+    let mut attempt = 0;
+    let report = loop {
+        if oauth_mgr.takeover_pending().await? {
+            stopped |= stop_daemon_if_running(paths).await?;
+        }
+        match oauth_mgr.unlock_with_prompt().await {
+            // An agent's call can start the daemon again right after it stopped.
+            Err(OAuthError::DaemonRunning) if attempt < 3 => attempt += 1,
+            result => break result?,
+        }
+    };
+    // A daemon of another build cannot read tokens that this build saved.
+    let daemon_auth = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send_control_request(&paths.control_socket(), &ControlRequest::AuthStatus),
+    )
+    .await;
+    if matches!(daemon_auth, Ok(Ok(DaemonResponse::Error { .. }))) {
+        stopped |= stop_daemon_if_running(paths).await?;
+    }
+    if stopped {
+        println!("Stopped mcpgeard. It starts again with the next call.");
+    }
+    Ok(report)
 }
 
 fn autostart_disabled_by_env() -> bool {
@@ -2312,7 +2359,7 @@ async fn cmd_auth(paths: &McpgearPaths, action: AuthAction) -> Result<ExitCode> 
     match action {
         AuthAction::Discover { .. } => unreachable!("handled before config load"),
         AuthAction::Unlock => {
-            let report = oauth_mgr.unlock_with_prompt().await?;
+            let report = unlock_token_store(paths, &oauth_mgr).await?;
             println!("OAuth token store: {} ({})", report.backend, report.state);
             Ok(ExitCode::SUCCESS)
         }

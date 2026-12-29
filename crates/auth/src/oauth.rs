@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -75,6 +76,8 @@ pub enum OAuthError {
     Rng(String),
     #[error("OAuth token store unavailable: {0}")]
     StoreUnavailable(String),
+    #[error("an mcpgear daemon is running and may still be using the stored tokens. Ask the user to run `mcpgear auth unlock` in Terminal on this machine, which restarts it safely")]
+    DaemonRunning,
     #[error("OAuth store I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -460,11 +463,11 @@ impl OAuthTokenStoreFile {
         }
     }
 
-    pub(crate) fn keychain_marker(revision: u64) -> Self {
+    pub(crate) fn keychain_marker(revision: u64, has_item: bool) -> Self {
         Self {
             schema_version: 2,
             families: BTreeMap::new(),
-            keychain: Some(KeychainMarker { revision }),
+            keychain: Some(KeychainMarker { revision, has_item }),
         }
     }
 
@@ -491,7 +494,14 @@ impl OAuthTokenStoreFile {
         f.read_to_string(&mut raw)?;
         serde_json::from_str(&raw)
             .map(Some)
-            .map_err(|e| OAuthError::Io(std::io::Error::other(e)))
+            // A serde_json message may quote the value it rejects, so only the position is reported.
+            .map_err(|e| {
+                OAuthError::StoreUnavailable(format!(
+                    "oauth-tokens.json in the mcpgear state directory is damaged (line {}, column {}). Ask the user to restore it, or to delete it and log in again",
+                    e.line(),
+                    e.column()
+                ))
+            })
     }
 
     /// Atomically writes `oauth-tokens.json` with `0600` permissions from creation,
@@ -571,14 +581,22 @@ fn lock_oauth_store_file(store_path: &Path) -> Result<std::fs::File, OAuthError>
     Ok(file)
 }
 
+#[derive(Clone)]
+struct RefreshedRecord {
+    record: OAuthFamilyRecord,
+    replaces: OAuthFamilyRecord,
+}
+
 /// Serializes refresh, reauthorization, and revocation per refresh-token family
 /// with cross-process `flock` and generation compare-and-swap on durable commit.
 pub struct OAuthFamilyManager {
     store_path: PathBuf,
     store: TokenStore,
-    /// Refreshed records whose commit failed, with the generation they replace. The previous
-    /// refresh token is already spent, so losing one of these would force a new login.
-    uncommitted: Mutex<BTreeMap<String, (OAuthFamilyRecord, u64)>>,
+    /// Refreshed records whose commit failed, with the record they replace. The previous refresh
+    /// token is already spent, so losing one of these would force a new login.
+    uncommitted: Mutex<BTreeMap<String, RefreshedRecord>>,
+    /// Set once the daemon stops. No refresh may start after that.
+    stopping: AtomicBool,
     http: reqwest::Client,
     family_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     file_lock: Mutex<()>,
@@ -597,7 +615,7 @@ impl OAuthFamilyManager {
         machine: &MachineConfig,
         guard: MigrationGuard,
     ) -> Result<Self, OAuthError> {
-        let store = TokenStore::for_machine(&store_path, machine, guard)?;
+        let store = TokenStore::for_machine(&store_path, machine, guard);
         Self::with_store(store_path, store)
     }
 
@@ -607,6 +625,7 @@ impl OAuthFamilyManager {
             store_path,
             store,
             uncommitted: Mutex::new(BTreeMap::new()),
+            stopping: AtomicBool::new(false),
             http,
             family_locks: Mutex::new(BTreeMap::new()),
             file_lock: Mutex::new(()),
@@ -622,30 +641,98 @@ impl OAuthFamilyManager {
         }
     }
 
+    /// Moves plaintext tokens into the keychain, if this machine uses it and there are any.
+    pub async fn move_plaintext_tokens(&self) -> Result<(), OAuthError> {
+        if matches!(self.store, TokenStore::Vault(_)) && self.store_path.exists() {
+            self.list_records().await?;
+        }
+        Ok(())
+    }
+
     pub async fn store_report(&self) -> Result<TokenStoreReport, OAuthError> {
         let _file_guard = self.file_lock.lock().await;
-        let _flock = lock_oauth_store_file(&self.store_path)?;
+        // Nothing to protect without a file, and a report should not create one.
+        let _flock = if self.store_path.exists() {
+            Some(lock_oauth_store_file(&self.store_path)?)
+        } else {
+            None
+        };
         Ok(self.store.report(&self.store_path))
     }
 
+    /// Lets the OS ask for the keychain password if the keychain is locked. A running daemon can
+    /// save its pending tokens again after this.
+    pub async fn unlock_keychain_with_prompt(&self) -> Result<(), OAuthError> {
+        match &self.store {
+            TokenStore::File => Ok(()),
+            TokenStore::Vault(vault) => vault.unlock_with_prompt(),
+        }
+    }
+
+    /// Whether [`Self::unlock_with_prompt`] will take tokens over from another build or from the
+    /// plaintext file, and therefore needs the daemon to be stopped.
+    pub async fn takeover_pending(&self) -> Result<bool, OAuthError> {
+        let TokenStore::Vault(vault) = &self.store else {
+            return Ok(false);
+        };
+        let _file_guard = self.file_lock.lock().await;
+        let _flock = lock_oauth_store_file(&self.store_path)?;
+        vault.takeover_pending(&self.store_path)
+    }
+
     /// Lets the OS ask the user to unlock the keychain or approve this build. Only for commands
-    /// that a person runs. The store lock is not held while the dialog is open.
+    /// that a person runs. The store lock is not held while the dialog is open. The daemon lock is,
+    /// because a daemon of the previous build could otherwise refresh a token during the takeover.
     pub async fn unlock_with_prompt(&self) -> Result<TokenStoreReport, OAuthError> {
         if let TokenStore::Vault(vault) = &self.store {
-            let blocked = {
+            self.unlock_keychain_with_prompt().await?;
+            if self.takeover_pending().await? {
+                let stopped = vault.guard.acquire()?;
+                let unapproved = {
+                    let _file_guard = self.file_lock.lock().await;
+                    let _flock = lock_oauth_store_file(&self.store_path)?;
+                    vault.unapproved_account(&self.store_path)?
+                };
+                let approved = match unapproved {
+                    Some(account) => {
+                        let families = vault.read_with_prompt(&account)?;
+                        Some((account, families))
+                    }
+                    None => None,
+                };
                 let _file_guard = self.file_lock.lock().await;
                 let _flock = lock_oauth_store_file(&self.store_path)?;
-                vault.unapproved_account(&self.store_path)?
-            };
-            if let Some(account) = blocked {
-                let families = vault.read_with_prompt(&account)?;
-                let _file_guard = self.file_lock.lock().await;
-                let _flock = lock_oauth_store_file(&self.store_path)?;
-                vault.adopt(&self.store_path, &account, &families)?;
+                if let Some((account, families)) = approved {
+                    vault.adopt(&self.store_path, &account, families, &stopped)?;
+                }
+                vault.load_with(&self.store_path, Some(&stopped))?;
             }
             self.ensure_ready().await?;
         }
         self.store_report().await
+    }
+
+    /// Tries again to save refreshed tokens whose commit failed. Returns whether all are saved.
+    pub async fn save_pending_refreshes(&self) -> bool {
+        let families: Vec<String> = self.uncommitted.lock().await.keys().cloned().collect();
+        let mut all_saved = true;
+        for family_id in families {
+            let fam_lock = self.lock_for_family(&family_id).await;
+            let _guard = fam_lock.lock().await;
+            all_saved &= self.commit_pending_refresh(&family_id).await.is_ok();
+        }
+        all_saved
+    }
+
+    /// Refuses new refreshes, waits for those in flight and saves their tokens. Called by a daemon
+    /// before it gives up its lock. Returns whether every token is saved.
+    pub async fn stop_refreshing(&self) -> bool {
+        self.stopping.store(true, Ordering::SeqCst);
+        let locks: Vec<_> = self.family_locks.lock().await.values().cloned().collect();
+        for lock in locks {
+            let _finished = lock.lock().await;
+        }
+        self.save_pending_refreshes().await
     }
 
     async fn lock_for_family(&self, family_id: &str) -> Arc<Mutex<()>> {
@@ -876,7 +963,13 @@ impl OAuthFamilyManager {
             return Err(OAuthError::AuthRequired(family_id.to_string()));
         };
 
-        let prev_gen = rec.generation;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(OAuthError::StoreUnavailable(
+                "the mcpgear daemon is stopping. Retry the call".into(),
+            ));
+        }
+
+        let replaces = rec.clone();
         let mut secrets_to_scrub = vec![
             SecretString::new(rec.access_token.clone()),
             SecretString::new(refresh_token.clone()),
@@ -921,30 +1014,43 @@ impl OAuthFamilyManager {
         updated.access_token = tok.access_token.clone();
         updated.refresh_token = new_refresh;
         updated.expires_at = new_expires;
-        match self.commit_record(updated.clone(), Some(prev_gen)).await {
-            Ok(_) => {}
-            Err(OAuthError::GenerationConflict) => return Err(OAuthError::GenerationConflict),
-            Err(e) => {
-                self.uncommitted
-                    .lock()
-                    .await
-                    .insert(family_id.to_string(), (updated, prev_gen));
-                return Err(e);
+        let refreshed = RefreshedRecord {
+            record: updated,
+            replaces,
+        };
+        self.uncommitted
+            .lock()
+            .await
+            .insert(family_id.to_string(), refreshed.clone());
+        match self.commit_refresh(refreshed).await {
+            Err(e) if !matches!(e, OAuthError::GenerationConflict) => return Err(e),
+            done => {
+                self.uncommitted.lock().await.remove(family_id);
+                done?;
             }
         }
 
         Ok((SecretString::new(tok.access_token), secrets_to_scrub))
     }
 
+    /// Compares the whole replaced record, because a new login after a revocation starts at the same
+    /// generation again.
+    async fn commit_refresh(&self, refreshed: RefreshedRecord) -> Result<(), OAuthError> {
+        self.commit_record_if_unchanged(refreshed.record, Some(&refreshed.replaces))
+            .await
+            .map(|_| ())
+    }
+
     /// Saves a refresh result whose commit failed earlier, before anything reads the stored (spent)
-    /// refresh token. A conflict means a login or a removal has replaced the record since.
+    /// refresh token. A conflict means a login or a removal has replaced the record since. The
+    /// caller holds the family lock.
     async fn commit_pending_refresh(&self, family_id: &str) -> Result<(), OAuthError> {
         let pending = self.uncommitted.lock().await.get(family_id).cloned();
-        let Some((record, prev_gen)) = pending else {
+        let Some(refreshed) = pending else {
             return Ok(());
         };
-        match self.commit_record(record, Some(prev_gen)).await {
-            Ok(_) | Err(OAuthError::GenerationConflict) => {
+        match self.commit_refresh(refreshed).await {
+            Ok(()) | Err(OAuthError::GenerationConflict) => {
                 self.uncommitted.lock().await.remove(family_id);
                 Ok(())
             }

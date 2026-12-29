@@ -50,6 +50,8 @@ use tokio::sync::{Mutex, RwLock};
 
 const BRIEF_MAX_BYTES: usize = 2048;
 const MAX_DEGRADED_MSG_BYTES: usize = 512;
+/// Longer than one token request (15 s), shorter than the 20 s after which launchd kills a daemon.
+const REFRESH_DRAIN_TIMEOUT: Duration = Duration::from_secs(18);
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -127,6 +129,15 @@ impl SecretResolveError {
             | OAuthError::IdentityMismatch(_)
             | OAuthError::IssuerMismatch { .. } => Self::AuthRequired(err.to_string()),
             other => Self::StoreLocked(other.to_string()),
+        }
+    }
+
+    /// The next step for a `StoreLocked` error.
+    fn store_hint(message: &str) -> String {
+        if message.contains("mcpgear auth unlock") {
+            "Ask the user to run `mcpgear auth unlock` in Terminal on this Mac.".into()
+        } else {
+            "Run `mcpgear doctor` to verify secret broker / keychain state.".into()
         }
     }
 
@@ -1225,8 +1236,8 @@ pub async fn run_daemon(
         };
 
     // The daemon lock is held, so no older daemon can still be using a plaintext token file.
-    // Reading moves such tokens. A failure affects only OAuth servers, whose calls report it again.
-    if let Err(e) = oauth.list_records().await {
+    // A failure affects only OAuth servers, whose calls report it again.
+    if let Err(e) = oauth.move_plaintext_tokens().await {
         eprintln!("mcpgeard: {e}");
     }
 
@@ -1289,6 +1300,7 @@ pub async fn run_daemon(
             interval.tick().await;
             let _ = reaper_state.mode_b_pool.reap_idle().await;
             reaper_state.tickets.lock().await.prune_expired();
+            let _ = reaper_state.oauth.save_pending_refreshes().await;
             let _ = prune_expired_spill_files(
                 &reaper_state.cfg.paths.spill_dir(),
                 DEFAULT_SPILL_TTL_SECS,
@@ -1332,7 +1344,10 @@ pub async fn run_daemon(
                 {
                     let now = Utc::now().timestamp() as u64;
                     let last = state.last_activity_epoch.load(Ordering::Relaxed);
-                    if now.saturating_sub(last) >= max_idle {
+                    // Refreshed tokens that could not be saved yet exist only in this process.
+                    if now.saturating_sub(last) >= max_idle
+                        && state.oauth.save_pending_refreshes().await
+                    {
                         break;
                     }
                 }
@@ -1369,6 +1384,13 @@ pub async fn run_daemon(
         let _ = tx.send(());
     }
     reaper_handle.abort();
+    // The next daemon may be another build, so finish token refreshes while the lock is held.
+    let saved = tokio::time::timeout(REFRESH_DRAIN_TIMEOUT, state.oauth.stop_refreshing()).await;
+    if saved != Ok(true) {
+        eprintln!(
+            "mcpgeard: a refreshed OAuth token could not be saved before exit. If a server asks for it, run `mcpgear auth login <server>`"
+        );
+    }
     state.mode_b_pool.shutdown_all().await;
     if !inherited {
         let _ = std::fs::remove_file(&sock_path);
@@ -2114,10 +2136,10 @@ async fn handle_mode_b_call(
                 SecretResolveError::StoreLocked(_) => (
                     "store_locked",
                     format!(
-                        "Ask the user to unlock the credential store or check broker for '{server_id}'."
+                        "Ask the user to unlock the credential store or check broker for '{server_id}' ({safe_err})."
                     ),
                     "secret_resolution_failed",
-                    "Run `mcpgear doctor` to verify secret broker / keychain state.".to_string(),
+                    SecretResolveError::store_hint(&safe_err),
                 ),
             };
             state
@@ -2962,9 +2984,7 @@ async fn handle_list_resources(
                 SecretResolveError::AuthRequired(_) => Some(format!(
                     "Ask the user to run `mcpgear auth login {server_id}`."
                 )),
-                SecretResolveError::StoreLocked(_) => Some(
-                    "Run `mcpgear doctor` to verify secret broker / keychain state.".into(),
-                ),
+                SecretResolveError::StoreLocked(m) => Some(SecretResolveError::store_hint(m)),
             };
             let safe = state.scrub_and_cap_error(err.as_str()).await;
             return DaemonResponse::Error {
@@ -3111,9 +3131,7 @@ async fn handle_read_resource(
                 SecretResolveError::AuthRequired(_) => Some(format!(
                     "Ask the user to run `mcpgear auth login {server_id}`."
                 )),
-                SecretResolveError::StoreLocked(_) => Some(
-                    "Run `mcpgear doctor` to verify secret broker / keychain state.".into(),
-                ),
+                SecretResolveError::StoreLocked(m) => Some(SecretResolveError::store_hint(m)),
             };
             let safe = state.scrub_and_cap_error(err.as_str()).await;
             return DaemonResponse::Error {
@@ -3296,9 +3314,7 @@ async fn handle_snapshot_catalog(
                 SecretResolveError::AuthRequired(_) => Some(format!(
                     "Ask the user to run `mcpgear auth login {server_id}`."
                 )),
-                SecretResolveError::StoreLocked(_) => Some(
-                    "Run `mcpgear doctor` to verify secret broker / keychain state.".into(),
-                ),
+                SecretResolveError::StoreLocked(m) => Some(SecretResolveError::store_hint(m)),
             };
             let safe = state.scrub_and_cap_error(err.as_str()).await;
             return DaemonResponse::Error {

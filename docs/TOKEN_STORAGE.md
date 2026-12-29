@@ -5,25 +5,41 @@
 | Mac with `trust_tier = "personal"` and `headless = false` | Login keychain, one item, service `io.permissionlabs.mcpgear.oauth` |
 | Everything else: Linux, `headless = true`, `dev-headless`, `ci` | `~/.local/state/mcpgear/oauth-tokens.json`, mode `0600` (unchanged) |
 
-There is no setting for this. Once a Mac has moved its tokens, `oauth-tokens.json` holds only a
-marker, and `mcpgear` refuses to write tokens to a file again even if `machine.toml` changes. To
-start over with a file on a headless Mac, delete `oauth-tokens.json` and log in again.
+There is no setting for this. The keychain is always `~/Library/Keychains/login.keychain-db`, even
+if another keychain is the default. Once a Mac has moved its tokens, `oauth-tokens.json` holds only a
+marker. While that marker exists, `mcpgear` does not write tokens to the file, whatever
+`machine.toml` says.
 
 `mcpgear doctor` shows the store, its state and the binary protection. It never opens a dialog.
+
+## Installing and updating
+
+Run one command after you install or update `mcpgear` on such a Mac:
+
+```bash
+mcpgear auth unlock
+```
+
+It works in any order and may be repeated. It unlocks the keychain if needed, stops a daemon of the
+previous build, takes the tokens over and saves them under the new build. The daemon starts again
+with the next call, or restart it yourself if you use `MCPGEAR_NO_AUTOSTART=1`.
+
+The first version with keychain storage also moves the tokens without this command if its daemon
+starts while no older daemon is running.
 
 ## When macOS asks you something
 
 | Event | Dialog |
 |---|---|
 | Tool calls, token refresh, daemon restart, reboot | None |
-| First start of a version with keychain storage (tokens move over) | None |
+| Moving the tokens from the file to an unlocked keychain | None |
 | Login, removal, revocation | None from the keychain. `auth login` keeps its Touch ID check |
 | After installing another build of `mcpgear` | One, when you run `mcpgear auth unlock` |
-| Keychain locked | One, when you run `mcpgear auth unlock` in a desktop session |
+| Keychain locked | One for the keychain password, when you run `mcpgear auth unlock` in a desktop session. Another may follow after an update |
 
 Only `mcpgear auth unlock` can open a keychain dialog. The daemon and all other commands fail
-instead: `mcpgear call` exits with 4 and names the command to run. In the dialog, enter your login
-password and choose **Allow**. `mcpgear` then saves the tokens again under the new build, so
+instead: `mcpgear call` exits with 4 and names the command to run. In the approval dialog, enter your
+login password and choose **Allow**. `mcpgear` then saves the tokens again under the new build, so
 **Always Allow** is not needed.
 
 ## Access control
@@ -72,23 +88,42 @@ All steps run under the existing `oauth-tokens.lock` file lock.
 
 - **Moving from the file** happens when the daemon starts, or with the first command that needs
   tokens. If the keychain cannot be written, the file stays as it was and its tokens are not used.
-- **An older daemon that is still running blocks the move.** It could be waiting for a new refresh
-  token and would lose it. Restart the daemon after an update.
+- **A running daemon blocks a move or takeover.** It could be waiting for a new refresh token and
+  would lose it. `mcpgear auth unlock` stops it first. A stopping daemon starts no new refresh, waits
+  up to 18 seconds for one in flight and saves the result before it gives up its lock. Version 0.3.3
+  does not wait, so stopping it during a refresh can cost that one login.
 - **A refresh that cannot be saved** (the keychain locked during the request) stays in the daemon's
-  memory and is saved before the next use. It is lost if the daemon stops first, and then a new
-  login is needed.
+  memory. The daemon tries again every 30 seconds and before the next use, and does not exit for
+  being idle until it succeeds. If the daemon is stopped while the keychain is still locked, that
+  login is lost. It never replaces a login or a revocation that happened in the meantime.
 - **Going back to an older version:** it reads the marker as an empty store and asks for a login.
   That login is written to the plaintext file. After updating again, the newer record of each login
-  wins, and the file is emptied.
+  wins, and the file is emptied. A login that you revoked with the older version can come back this
+  way. Revoke it again.
 - Tokens that were once in the file can remain in Time Machine backups and APFS snapshots. Where the
   server rotates refresh tokens, the next refresh replaces them. Otherwise revoke and log in again.
 
-## Locked or missing keychain
+## When the keychain or the tokens are not usable
 
-`mcpgear` reports an error and never falls back to a file. The login keychain normally stays
-unlocked from login until logout, including while the screen is locked. A session without a desktop
-login, such as SSH, can find it locked. Run `security unlock-keychain` there, or set
-`headless = true` before the first login if nobody uses the desktop of that Mac.
+`mcpgear` reports an error and does not fall back to a file. Servers without OAuth keep working.
+
+- **Locked.** The login keychain normally stays unlocked from login until logout, including while the
+  screen is locked. A session without a desktop login, such as SSH, can find it locked. Run
+  `security unlock-keychain login.keychain-db` there, or set `headless = true` before the first login
+  if nobody uses the desktop of that Mac.
+- **The saved item is missing,** for example after the login keychain was replaced. `mcpgear` stops
+  instead of treating this as "no logins", because the next save would drop all of them. Restore the
+  keychain, or start over.
+- **The item or `oauth-tokens.json` is damaged.** The error shows only the position, not the content.
+  Restore it, or start over.
+
+To start over, delete `oauth-tokens.json` in `~/.local/state/mcpgear` and log in to each server
+again. The next login also deletes the old item. To delete it yourself, repeat this until it finds
+nothing:
+
+```bash
+security delete-generic-password -s io.permissionlabs.mcpgear.oauth
+```
 
 ## What it does not stop
 
@@ -99,6 +134,10 @@ The keychain protects the tokens from being copied. It does not decide who may u
   stops, or reach endpoints that `mcpgear` does not expose.
 - Such a process can delete the token item or the marker (forcing a login), replace the `mcpgear`
   binary on disk, or show a convincing dialog. Do not approve an unlock you did not start.
+- `mcpgear` turns off its own core dumps. It cannot prevent another tool with debugging rights from
+  reading the memory of a binary that is not signed with the hardened runtime.
+- The check for a running daemon covers the daemon of the same `MCPGEAR_RUN_DIR`. Do not run two
+  daemons with different run directories and the same state directory during an update.
 - Static `keychain://` secrets are read with `/usr/bin/security` and are not covered by this page.
 
 ### Before you enable tools that save without confirmation

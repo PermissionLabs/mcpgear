@@ -34,9 +34,9 @@ int32_t mcpgear_kc_allow_interaction(int32_t allowed) {
 }
 
 // SecKeychainOpen accepts a path that does not exist, and adding an item to such a reference writes
-// to the login keychain instead. Asking for the status first rejects it.
+// to the default keychain instead. Asking for the status first rejects it.
 static OSStatus open_keychain(const char *path, SecKeychainRef *out) {
-    OSStatus rc = path ? SecKeychainOpen(path, out) : SecKeychainCopyDefault(out);
+    OSStatus rc = SecKeychainOpen(path, out);
     SecKeychainStatus status = 0;
     if (rc == errSecSuccess) rc = SecKeychainGetStatus(*out, &status);
     if (rc != errSecSuccess && *out) {
@@ -55,6 +55,17 @@ int32_t mcpgear_kc_status(const char *path, uint32_t *status) {
         *status = s;
     }
     if (kc) CFRelease(kc);
+    return rc;
+}
+
+// Shows the system password dialog if interaction is allowed.
+int32_t mcpgear_kc_unlock(const char *path) {
+    SecKeychainRef kc = NULL;
+    OSStatus rc = open_keychain(path, &kc);
+    if (rc == errSecSuccess) {
+        rc = SecKeychainUnlock(kc, 0, NULL, FALSE);
+        CFRelease(kc);
+    }
     return rc;
 }
 

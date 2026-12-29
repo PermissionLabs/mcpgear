@@ -14,6 +14,7 @@ const ERR_INTERACTION_NOT_ALLOWED: i32 = -25308;
 const ERR_INTERACTION_REQUIRED: i32 = -25315;
 const ERR_USER_CANCELED: i32 = -128;
 const STATUS_UNLOCKED: u32 = 1;
+const STATUS_WRITABLE: u32 = 4;
 
 const CS_VALID: u32 = 0x1;
 const CS_RUNTIME: u32 = 0x10000;
@@ -23,6 +24,7 @@ unsafe extern "C" {
     fn mcpgear_has_restrict_section() -> i32;
     fn mcpgear_kc_allow_interaction(allowed: i32) -> i32;
     fn mcpgear_kc_status(path: *const c_char, status: *mut u32) -> i32;
+    fn mcpgear_kc_unlock(path: *const c_char) -> i32;
     fn mcpgear_kc_free(data: *mut c_void, len: usize);
     fn mcpgear_kc_list(
         path: *const c_char,
@@ -71,25 +73,24 @@ pub fn binary_protection() -> &'static str {
 static INTERACTION: Mutex<()> = Mutex::new(());
 
 pub struct MacKeychain {
-    /// `None` means the user's default (login) keychain.
-    path: Option<CString>,
+    path: CString,
 }
 
 impl MacKeychain {
+    /// The login keychain by its path. The default keychain is a user setting that build tools
+    /// change, and tokens must neither vanish nor go elsewhere because of that.
     pub fn login() -> Self {
-        Self { path: None }
+        let home = std::env::home_dir().unwrap_or_default();
+        Self::at_path(&home.join("Library/Keychains/login.keychain-db"))
+            .expect("an environment variable has no NUL byte")
     }
 
     /// Uses one specific keychain file. Tests pass a temporary keychain.
     pub fn at_path(path: &Path) -> Result<Self, VaultError> {
         use std::os::unix::ffi::OsStrExt;
         CString::new(path.as_os_str().as_bytes())
-            .map(|p| Self { path: Some(p) })
+            .map(|path| Self { path })
             .map_err(|_| VaultError::Unavailable("invalid keychain path".into()))
-    }
-
-    fn path_ptr(&self) -> *const c_char {
-        self.path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr())
     }
 
     fn check(&self, rc: i32) -> Result<(), VaultError> {
@@ -103,7 +104,7 @@ impl MacKeychain {
             | ERR_INTERACTION_REQUIRED
             | ERR_USER_CANCELED => {
                 let mut status = 0;
-                let rc = unsafe { mcpgear_kc_status(self.path_ptr(), &mut status) };
+                let rc = unsafe { mcpgear_kc_status(self.path.as_ptr(), &mut status) };
                 if rc == 0 && status & STATUS_UNLOCKED != 0 {
                     Err(VaultError::NeedsApproval)
                 } else {
@@ -119,14 +120,23 @@ impl MacKeychain {
         allowed: bool,
         f: impl FnOnce() -> Result<T, VaultError>,
     ) -> Result<T, VaultError> {
-        let _guard = INTERACTION.lock().unwrap_or_else(|e| e.into_inner());
-        let set = |on: bool| unsafe { mcpgear_kc_allow_interaction(i32::from(on)) };
-        self.check(set(allowed))?;
-        let out = f();
-        if allowed {
-            self.check(set(false))?;
+        /// Forbids dialogs again, also after an error or a panic.
+        struct Forbid;
+        impl Drop for Forbid {
+            fn drop(&mut self) {
+                unsafe { mcpgear_kc_allow_interaction(0) };
+            }
         }
-        out
+        let _guard = INTERACTION.lock().unwrap_or_else(|e| e.into_inner());
+        let _forbid = Forbid;
+        self.check(unsafe { mcpgear_kc_allow_interaction(i32::from(allowed)) })?;
+        f()
+    }
+
+    fn unlock(&self, interaction: bool) -> Result<(), VaultError> {
+        self.with_interaction(interaction, || {
+            self.check(unsafe { mcpgear_kc_unlock(self.path.as_ptr()) })
+        })
     }
 
     fn read_raw(&self, account: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
@@ -134,7 +144,7 @@ impl MacKeychain {
         let (mut data, mut len) = (std::ptr::null_mut(), 0usize);
         let rc = unsafe {
             mcpgear_kc_read(
-                self.path_ptr(),
+                self.path.as_ptr(),
                 service.as_ptr(),
                 account.as_ptr(),
                 &mut data,
@@ -162,21 +172,27 @@ fn take_buffer(data: *mut c_void, len: usize) -> Zeroizing<Vec<u8>> {
 
 impl TokenVault for MacKeychain {
     fn check_writable(&self) -> Result<(), VaultError> {
-        let mut status = 0;
-        let rc = unsafe { mcpgear_kc_status(self.path_ptr(), &mut status) };
-        self.check(rc)?;
-        if status & STATUS_UNLOCKED == 0 {
-            return Err(VaultError::Locked);
-        }
-        Ok(())
+        self.with_interaction(false, || {
+            let mut status = 0;
+            let rc = unsafe { mcpgear_kc_status(self.path.as_ptr(), &mut status) };
+            self.check(rc)?;
+            if status & STATUS_UNLOCKED == 0 {
+                return Err(VaultError::Locked);
+            }
+            if status & STATUS_WRITABLE == 0 {
+                return Err(VaultError::Unavailable("read-only".into()));
+            }
+            Ok(())
+        })
     }
 
     fn list(&self) -> Result<Vec<String>, VaultError> {
         self.with_interaction(false, || {
             let service = cstr(SERVICE)?;
             let (mut data, mut len) = (std::ptr::null_mut(), 0usize);
-            let rc =
-                unsafe { mcpgear_kc_list(self.path_ptr(), service.as_ptr(), &mut data, &mut len) };
+            let rc = unsafe {
+                mcpgear_kc_list(self.path.as_ptr(), service.as_ptr(), &mut data, &mut len)
+            };
             let bytes = take_buffer(data, len);
             self.check(rc)?;
             Ok(String::from_utf8_lossy(&bytes)
@@ -194,12 +210,16 @@ impl TokenVault for MacKeychain {
         self.with_interaction(true, || self.read_raw(account))
     }
 
+    fn unlock_with_prompt(&self) -> Result<(), VaultError> {
+        self.unlock(true)
+    }
+
     fn create(&self, account: &str, data: &[u8]) -> Result<(), VaultError> {
         self.with_interaction(false, || {
             let (service, account) = (cstr(SERVICE)?, cstr(account)?);
             self.check(unsafe {
                 mcpgear_kc_create(
-                    self.path_ptr(),
+                    self.path.as_ptr(),
                     service.as_ptr(),
                     account.as_ptr(),
                     data.as_ptr().cast(),
@@ -213,8 +233,34 @@ impl TokenVault for MacKeychain {
         self.with_interaction(false, || {
             let (service, account) = (cstr(SERVICE)?, cstr(account)?);
             self.check(unsafe {
-                mcpgear_kc_delete(self.path_ptr(), service.as_ptr(), account.as_ptr())
+                mcpgear_kc_delete(self.path.as_ptr(), service.as_ptr(), account.as_ptr())
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn unlocking_without_interaction_fails_instead_of_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unlock-test.keychain-db");
+        let security = |args: &[&str]| {
+            let cmd = Command::new("/usr/bin/security")
+                .args(args)
+                .arg(&path)
+                .output();
+            assert!(cmd.unwrap().status.success(), "{args:?}");
+        };
+        security(&["create-keychain", "-p", "fake"]);
+        assert!(path.is_file());
+        let keychain = MacKeychain::at_path(&path).unwrap();
+        assert_eq!(keychain.unlock(false), Ok(()));
+        security(&["lock-keychain"]);
+        assert_eq!(keychain.unlock(false), Err(VaultError::Locked));
+        security(&["delete-keychain"]);
     }
 }

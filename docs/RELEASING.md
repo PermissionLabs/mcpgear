@@ -22,8 +22,8 @@ Build from the [candidate checkout](../README.md#installation) for these changes
   Never replay a dispatched write on a transport error.
 
 - On interactive personal Macs, OAuth tokens move from `oauth-tokens.json` to the
-  login keychain on first start, without a new login. Restart the daemon as part
-  of the update. After each later update, run `mcpgear auth unlock` once. An older
+  login keychain without a new login. Run `mcpgear auth unlock` once after this and
+  each later update. It also stops the daemon of the previous build. An older
   binary finds no tokens and asks for a login. See [token storage](TOKEN_STORAGE.md).
 
 ### Local verification
@@ -61,8 +61,9 @@ Human approval and [editor recognition](../README.md#switch-builds-and-check-you
 remain manual checks. The workspace suite covers additional providers and partial
 write recovery.
 
-The macOS keychain tests create and delete their own temporary keychain file.
-They never open a dialog and never use the login keychain.
+The macOS keychain tests create and delete their own temporary keychain file, some
+of them in a temporary home. They never open a dialog and never use your login
+keychain. The two dialogs of `mcpgear auth unlock` need a manual check.
 
 The remaining sections apply only to an approved publication.
 

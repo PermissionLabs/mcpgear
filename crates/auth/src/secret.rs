@@ -29,6 +29,19 @@ impl std::fmt::Debug for SecretString {
     }
 }
 
+/// Keeps secrets in memory out of crash dumps. Only the soft limit changes, so a child process can
+/// raise it again for itself.
+pub fn disable_core_dumps() {
+    #[cfg(unix)]
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) == 0 {
+            limit.rlim_cur = 0;
+            libc::setrlimit(libc::RLIMIT_CORE, &limit);
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("secret_ref '{0}' is not allowed by machine binding")]

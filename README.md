@@ -312,8 +312,8 @@ mcpgear auth login linear --headless
 ```
 
 On an interactive personal Mac the tokens are kept in your login keychain. Everywhere else they
-stay in `~/.local/state/mcpgear/oauth-tokens.json` (`0600`). After you update `mcpgear` on such a
-Mac, run `mcpgear auth unlock` once. See [token storage](docs/TOKEN_STORAGE.md).
+stay in `~/.local/state/mcpgear/oauth-tokens.json` (`0600`). After you install or update `mcpgear` on
+such a Mac, run `mcpgear auth unlock` once. It also replaces a daemon of the previous version. See [token storage](docs/TOKEN_STORAGE.md).
 
 ### Keep MCP servers local to a Git checkout
 
@@ -537,7 +537,7 @@ and `status --json` already exist in v0.3.3. `rollback --json` requires
 | `mcpgear rollback [--repo <path> [--json]]` / `uninstall` | v0.1 rollback, v0.2 uninstall, 0.4.0 for `--repo` and rollback `--json` | Cleanly remove `mcpgear`-owned entries without touching unmanaged entries, or full uninstall |
 | `mcpgear doctor [--json]` | v0.1 | Verify daemon health, trust root, `.mcp.json` shadowing, foreign skills, and sandbox socket path |
 | `mcpgear auth login <id \| --all> [--headless]` / `status` / `revoke` | v0.2 | Unified OAuth 2.1 PKCE login + post-login identity verification + RFC 7009 revocation |
-| `mcpgear auth unlock` | 0.4 | Let macOS ask you to unlock the keychain or approve an updated `mcpgear` build to read its OAuth tokens |
+| `mcpgear auth unlock` | 0.4 | After an install or update on a personal Mac: unlock the keychain, stop the previous daemon and take over the OAuth tokens. macOS may ask you to approve it |
 | `mcpgear diff <id>` / `lock --approve <id> --key <ssh_key>` | v0.2 | Inspect upstream catalog drift and SSH-sign `locks/<id>.json` |
 | `mcpgear approve <ticket>` | v0.2 | Trigger OS human-presence dialog for a `confirm`-tier tool ticket (`control.sock`) |
 | `mcpgear permissions export --for <agent>` | v0.2 | Emit Claude Code `PreToolUse` / Codex `hooks.json` advisory guardrails |
